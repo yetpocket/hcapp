@@ -170,6 +170,18 @@
         }
       ]
     },
+    "hide_spaces": {
+      "kind": "switch",
+      "label": "Hide Spaces",
+      "description": "Show only the Agents list in the sidebar, including when folded to the rail.",
+      "default": false,
+      "set": {
+        "on": {
+          "spaces": { "hidden": true },
+          "agents": { "size": { "weight": 1 } }
+        }
+      }
+    },
     "space_marks": {
       "kind": "choice",
       "label": "Space marks",
