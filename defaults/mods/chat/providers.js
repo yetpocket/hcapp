@@ -38,52 +38,92 @@ export function stripAnsi(text) {
   return String(text ?? "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
 }
 
-export function parseClaudeSettings(raw) {
-  if (!raw || typeof raw !== "string") {
-    return { defaultModel: "", defaultMode: "", models: [] };
+const ENV_MODEL_KEYS = [
+  ["ANTHROPIC_MODEL", "Default model"],
+  ["ANTHROPIC_DEFAULT_OPUS_MODEL", "Opus default"],
+  ["ANTHROPIC_DEFAULT_SONNET_MODEL", "Sonnet default"],
+  ["ANTHROPIC_DEFAULT_HAIKU_MODEL", "Haiku default"],
+  ["ANTHROPIC_DEFAULT_FABLE_MODEL", "Fable default"],
+  ["CLAUDE_CODE_SUBAGENT_MODEL", "Subagent default"],
+];
+
+export function parseClaudeSettings(raw, extraRaws = []) {
+  const raws = (Array.isArray(raw) ? raw : [raw, ...(Array.isArray(extraRaws) ? extraRaws : [])])
+    .filter(r => typeof r === "string" && r.trim());
+  if (!raws.length) {
+    return { defaultModel: "", defaultMode: "", defaultEffort: "", hasExplicitList: false, models: [] };
   }
-  try {
-    const data = JSON.parse(raw);
-    const defaultModel = typeof data?.model === "string" ? data.model.trim() : "";
-    const defaultMode = typeof data?.permissions?.defaultMode === "string" ? data.permissions.defaultMode.trim() : "";
-    const models = [];
-    const seen = new Set();
-    const push = (id, label, description = "") => {
-      if (typeof id !== "string" || !id.trim() || seen.has(id.trim())) return;
-      const cleanId = id.trim();
-      seen.add(cleanId);
-      models.push({
-        id: cleanId,
-        label: (typeof label === "string" && label.trim()) || cleanId,
-        description: typeof description === "string" ? description.trim() : "",
-        efforts: DEFAULT_EFFORTS,
-        defaultEffort: "high",
-      });
-    };
-    const pickerOpts = data?.modelPicker?.options;
-    if (Array.isArray(pickerOpts)) {
-      for (const opt of pickerOpts) {
-        if (typeof opt === "string") push(opt, opt);
-        else if (opt && typeof opt === "object") {
-          push(opt.model ?? opt.id, opt.label ?? opt.name ?? opt.model, opt.description);
-        }
+  let defaultModel = "";
+  let defaultMode = "";
+  let defaultEffort = "";
+  let hasExplicitList = false;
+  const models = [];
+  const seen = new Set();
+  const push = (id, label, description = "") => {
+    if (typeof id !== "string" || !id.trim() || seen.has(id.trim())) return;
+    const cleanId = id.trim();
+    seen.add(cleanId);
+    models.push({
+      id: cleanId,
+      label: (typeof label === "string" && label.trim()) || cleanId,
+      description: typeof description === "string" ? description.trim() : "",
+      efforts: DEFAULT_EFFORTS,
+      defaultEffort: "high",
+    });
+  };
+  const pushList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === "string") push(item, item);
+      else if (item && typeof item === "object") {
+        push(item.model ?? item.id ?? item.slug, item.label ?? item.name ?? item.display_name ?? item.model ?? item.id, item.description);
       }
     }
-    if (Array.isArray(data?.availableModels)) {
-      for (const m of data.availableModels) {
-        if (typeof m === "string") push(m, m);
-        else if (m && typeof m === "object") {
-          push(m.model ?? m.id, m.label ?? m.name ?? m.model, m.description);
-        }
+  };
+  for (const text of raws) {
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (!data || typeof data !== "object") continue;
+    if (typeof data.model === "string" && data.model.trim()) defaultModel = data.model.trim();
+    if (typeof data.permissions?.defaultMode === "string" && data.permissions.defaultMode.trim()) {
+      defaultMode = data.permissions.defaultMode.trim();
+    }
+    if (typeof data.effortLevel === "string" && data.effortLevel.trim()) {
+      defaultEffort = data.effortLevel.trim().toLowerCase();
+    }
+    const pickerOpts = data.modelPicker?.options;
+    if (Array.isArray(pickerOpts) && pickerOpts.length) {
+      hasExplicitList = true;
+      pushList(pickerOpts);
+    }
+    if (Array.isArray(data.availableModels) && data.availableModels.length) {
+      hasExplicitList = true;
+      pushList(data.availableModels);
+    }
+    if (Array.isArray(data.models) && data.models.length) {
+      hasExplicitList = true;
+      pushList(data.models);
+    }
+    if (data.modelOverrides && typeof data.modelOverrides === "object") {
+      for (const [alias, target] of Object.entries(data.modelOverrides)) {
+        if (typeof target === "string" && target.trim()) push(target, target, `Override for ${alias}`);
       }
     }
-    if (defaultModel && !seen.has(defaultModel)) {
-      push(defaultModel, defaultModel);
+    if (data.env && typeof data.env === "object") {
+      for (const [envKey, desc] of ENV_MODEL_KEYS) {
+        const val = data.env[envKey];
+        if (typeof val === "string" && val.trim()) push(val, val, desc);
+      }
     }
-    return { defaultModel, defaultMode, models };
-  } catch {
-    return { defaultModel: "", defaultMode: "", models: [] };
   }
+  if (defaultModel && !seen.has(defaultModel)) {
+    push(defaultModel, defaultModel);
+  }
+  return { defaultModel, defaultMode, defaultEffort, hasExplicitList, models };
 }
 
 export function parseCodexToml(raw) {
@@ -147,6 +187,7 @@ export function parseCodexCatalog(raw) {
 
 export function buildCatalog({
   claudeSettingsRaw = null,
+  claudeExtraSettingsRaws = [],
   codexConfigRaw = null,
   codexCatalogRaw = null,
   knownAgentsList = [],
@@ -155,10 +196,20 @@ export function buildCatalog({
   const claudeAgent = byKey.get("claude");
   const codexAgent = byKey.get("codex");
 
-  const claudeCfg = parseClaudeSettings(claudeSettingsRaw);
-  const claudeModels = claudeCfg.models.length
-    ? claudeCfg.models
-    : FALLBACK_CLAUDE_MODELS.map(m => ({ ...m, efforts: DEFAULT_EFFORTS, defaultEffort: "high" }));
+  const claudeCfg = parseClaudeSettings(claudeSettingsRaw, claudeExtraSettingsRaws);
+  const claudeModels = [...claudeCfg.models];
+  if (!claudeCfg.hasExplicitList) {
+    for (const m of FALLBACK_CLAUDE_MODELS) {
+      if (!claudeModels.some(existing => existing.id === m.id)) {
+        claudeModels.push({ ...m, efforts: DEFAULT_EFFORTS, defaultEffort: "high" });
+      }
+    }
+  }
+  if (!claudeModels.length) {
+    for (const m of FALLBACK_CLAUDE_MODELS) {
+      claudeModels.push({ ...m, efforts: DEFAULT_EFFORTS, defaultEffort: "high" });
+    }
+  }
 
   const codexToml = parseCodexToml(codexConfigRaw);
   const codexParsed = parseCodexCatalog(codexCatalogRaw);
@@ -183,7 +234,7 @@ export function buildCatalog({
       tint: Boolean(claudeAgent?.tint),
       installed: claudeAgent ? Boolean(claudeAgent.installed) : true,
       defaultModel: claudeCfg.defaultModel || claudeModels[0]?.id || "claude-sonnet-4-6",
-      defaultEffort: "high",
+      defaultEffort: claudeCfg.defaultEffort || "high",
       defaultMode: claudeCfg.defaultMode || "acceptEdits",
       models: claudeModels,
     },

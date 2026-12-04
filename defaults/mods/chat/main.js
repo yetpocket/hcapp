@@ -11,7 +11,7 @@ import {
 } from "herdr";
 import {
   DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath,
-  buildCatalog, findModelInfo, buildTurnInvocation,
+  parseCodexToml, buildCatalog, findModelInfo, buildTurnInvocation,
   createTurnState, applyStreamLine, finalizeTurnState,
 } from "./providers.js";
 import {
@@ -54,6 +54,21 @@ function formatPath(cwd) {
 function baseName(path) {
   const norm = String(path ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   return norm.split("/").pop() || norm;
+}
+
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function plainTextHtml(text) {
+  return `<span>${escapeHtml(text).replace(/\r?\n/g, "<br/>")}</span>`;
+}
+
+function preTextHtml(text) {
+  return `<pre>${escapeHtml(text)}</pre>`;
 }
 
 const STAGEABLE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|tiff?|ico|heic|avif)$/i;
@@ -107,11 +122,14 @@ export default class Chat extends View {
 
     this.catalog = buildCatalog();
     this.catalogLoadedFor = null;
+    this.catalogSeq = 0;
+    this.remoteHomes = new Map(); // machine -> remote $HOME
     this.activeStreams = new Map(); // threadId -> streamId (fallback when no terminal)
     this.termSync = new Map(); // terminalId -> live transcript & screen sync state
     this.lastTermSignal = ""; // detects turn/status/terminal changes for immediate refresh
     this.expandedWork = new Set(); // messageId -> expanded
     this.copiedId = null;
+    this.selectedText = "";
 
     this.draft = "";
     this.attachments = [];
@@ -524,24 +542,53 @@ export default class Chat extends View {
     savePrefs(this.prefs);
   }
 
-  loadCatalog(cx, machine) {
-    const key = machine ?? "";
-    if (this.catalogLoadedFor === key) return;
+  async resolveMachineHome(machine) {
+    if (!machine) return (home() ?? "").replace(/\/+$/, "");
+    if (this.remoteHomes.has(machine)) return this.remoteHomes.get(machine);
+    const r = await exec("sh", ["-c", 'printf "%s" "$HOME"'], { on: machine }).catch(() => null);
+    const resolved = r?.code === 0 ? (r.stdout ?? "").trim().replace(/\/+$/, "") : "";
+    if (resolved) this.remoteHomes.set(machine, resolved);
+    return resolved || null;
+  }
+
+  loadCatalog(cx, machine, cwd = "", force = false) {
+    const cleanCwd = (cwd ?? "").replace(/\/+$/, "");
+    const key = `${machine ?? ""}\n${cleanCwd}`;
+    if (!force && this.catalogLoadedFor === key) return;
     this.catalogLoadedFor = key;
+    const seq = ++this.catalogSeq;
+    const readOpts = machine ? { on: machine } : undefined;
 
     cx.spawn(async cx => {
-      const h = machine ? null : (home() ?? "").replace(/\/+$/, "");
-      const [agentsRes, claudeRaw, codexTomlRaw] = await Promise.all([
+      const h = await this.resolveMachineHome(machine);
+      const projectDiffers = Boolean(cleanCwd && cleanCwd !== h);
+      const readOpt = (path) => (path ? readTextFile(path, readOpts).catch(() => null) : Promise.resolve(null));
+      const [agentsRes, claudeRaw, claudeLocalRaw, projClaudeRaw, projClaudeLocalRaw, codexTomlRaw] = await Promise.all([
         knownAgents({ on: machine }).catch(() => []),
-        h ? readTextFile(`${h}/.claude/settings.json`).catch(() => null) : Promise.resolve(null),
-        h ? readTextFile(`${h}/.codex/config.toml`).catch(() => null) : Promise.resolve(null),
+        h ? readOpt(`${h}/.claude/settings.json`) : Promise.resolve(null),
+        h ? readOpt(`${h}/.claude/settings.local.json`) : Promise.resolve(null),
+        projectDiffers ? readOpt(`${cleanCwd}/.claude/settings.json`) : Promise.resolve(null),
+        projectDiffers ? readOpt(`${cleanCwd}/.claude/settings.local.json`) : Promise.resolve(null),
+        h ? readOpt(`${h}/.codex/config.toml`) : Promise.resolve(null),
       ]);
       let codexCatalogRaw = null;
       if (h) {
-        codexCatalogRaw = await readTextFile(`${h}/.codex/models.json`).catch(() => null);
+        const parsedToml = parseCodexToml(codexTomlRaw);
+        const rawCatalogPath = parsedToml.catalogPath
+          ? (parsedToml.catalogPath.startsWith("~/") ? `${h}/${parsedToml.catalogPath.slice(2)}` : parsedToml.catalogPath)
+          : `${h}/.codex/models.json`;
+        codexCatalogRaw = await readOpt(rawCatalogPath);
+        if (!codexCatalogRaw && parsedToml.catalogPath) {
+          codexCatalogRaw = await readOpt(`${h}/.codex/models.json`);
+        }
       }
+      if (seq !== this.catalogSeq) return;
+      // If a remote machine wasn't reachable yet, allow retrying later.
+      if (machine && !h) this.catalogLoadedFor = null;
+
       this.catalog = buildCatalog({
         claudeSettingsRaw: claudeRaw,
+        claudeExtraSettingsRaws: [claudeLocalRaw, projClaudeRaw, projClaudeLocalRaw],
         codexConfigRaw: codexTomlRaw,
         codexCatalogRaw,
         knownAgentsList: agentsRes,
@@ -1312,10 +1359,41 @@ export default class Chat extends View {
       this.pasteFromClipboard(cx);
       cx.stop_propagation();
     }
+    if (!this.inputFocused && e.key === "c" && (e.modifiers?.platform || e.modifiers?.control) && this.selectedText) {
+      cx.write_to_clipboard(this.selectedText);
+      cx.stop_propagation();
+    }
+  }
+
+  copyText(id, text, cx) {
+    if (!text) return;
+    cx.write_to_clipboard(text);
+    this.copiedId = id;
+    cx.notify();
+    cx.timer.after(1500, cx => {
+      if (this.copiedId === id) { this.copiedId = null; cx.notify(); }
+    });
+  }
+
+  copyButton(t, id, text, tooltip = "Copy") {
+    const copied = this.copiedId === id;
+    return h_flex().id(`copy-${id}`).px(5).h(20).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+      .text_size(11).text_color(copied ? t.done : t.dim)
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tooltip)
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        this.copyText(id, text, cx);
+      })
+      .child(svg(copied ? "mods/chat/check.svg" : "mods/chat/copy.svg").size(11))
+      .child(copied ? "Copied" : "Copy");
+  }
+
+  trackSelection(s) {
+    this.selectedText = s?.text || "";
   }
 
   renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, cx) {
-    const modeInfo = PERMISSION_MODES.find(m => m.id === thread.permissionMode) ?? PERMISSION_MODES[0];
     const iconBtn = (id, icon, tip, active, onClick) =>
       div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .when(active, el => el.bg(t.selected).text_color(t.foreground))
@@ -1335,21 +1413,8 @@ export default class Chat extends View {
           div().flex_none().ml(4).px(6).h(19).flex().items_center().rounded(5)
             .bg(t.raised).text_size(11).text_color(t.dim).child(ctx.branch)
         )))
-      // Right controls: permission mode pill, thread history, new chat, clear
+      // Right controls: thread history, new chat, clear
       .child(h_flex().gap(4).flex_none().items_center()
-        .child(h_flex().id("chat-mode-btn").h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer()
-          .text_size(11.5)
-          .when(this.modeOpen, el => el.bg(t.selected).text_color(t.foreground))
-          .when(!this.modeOpen, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
-          .tooltip(`Permission mode: ${modeInfo.label}`)
-          .on_click((_e, cx) => {
-            this.modeOpen = !this.modeOpen;
-            this.pickerOpen = false;
-            this.historyOpen = false;
-            cx.notify();
-          })
-          .child(svg("mods/chat/sliders.svg").size(12))
-          .child(modeInfo.label))
         .when(allSpaceThreads.length > 1, el => el.child(
           iconBtn("chat-history-btn", "mods/chat/history.svg", `Threads (${allSpaceThreads.length})`, this.historyOpen, (_e, cx) => {
             this.historyOpen = !this.historyOpen;
@@ -1365,23 +1430,6 @@ export default class Chat extends View {
   }
 
   renderHeaderPopovers(t, ctx, thread, allScopeThreads) {
-    if (this.modeOpen) {
-      return div().id("chat-mode-popover").px(16).pt(6).flex_none()
-        .child(h_flex().justify_end()
-          .child(v_flex().w(270).p(6).gap(2).rounded(10).bg(t.popover).border(1).border_color(t.border).shadow_md()
-            .child(div().px(8).py(4).text_size(11).font_medium().text_color(t.dim).child("Permission mode"))
-            .children(PERMISSION_MODES.map(m => {
-              const active = thread.permissionMode === m.id;
-              return h_flex().id(`chat-mode-${m.id}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
-                .when(active, el => el.bg(t.selected))
-                .hover(s => s.bg(t.hover))
-                .on_click((_e, cx) => this.selectPermissionMode(m.id, cx))
-                .child(v_flex().flex_1().min_w(0).gap(1)
-                  .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(m.label))
-                  .child(div().text_size(11).text_color(t.dim).child(m.description)))
-                .when(active, el => el.child(svg("mods/chat/check.svg").size(13).text_color(t.accent)));
-            }))));
-    }
     if (this.historyOpen) {
       return div().id("chat-history-popover").px(16).pt(6).flex_none()
         .child(h_flex().justify_end()
@@ -1461,8 +1509,9 @@ export default class Chat extends View {
             this.expandedWork.delete(msg.id);
             cx.notify();
           })
-          .children(items.map((w, idx) =>
-            v_flex().id(`work-${msg.id}-${idx}`).p(8).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.border)
+          .children(items.map((w, idx) => {
+            const stepText = [w.title, w.detail, w.output].filter(Boolean).join("\n");
+            return v_flex().id(`work-${msg.id}-${idx}`).p(8).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.border)
               .hover(s => s.border_color(t.input))
               .child(h_flex().gap(6).items_center().text_size(11.5)
                 .child(w.status === "running"
@@ -1471,16 +1520,15 @@ export default class Chat extends View {
                     ? svg("mods/chat/alert-circle.svg").size(11).text_color(t.blocked)
                     : svg(w.kind === "thinking" ? "mods/chat/sparkles.svg" : "mods/chat/check.svg").size(11).text_color(t.done))
                 .child(div().font_medium().text_color(t.foreground).child(w.title))
-                .when(Boolean(w.detail && w.kind !== "thinking"), el => el.child(
-                  div().flex_1().min_w(0).truncate().text_color(t.muted).child(w.detail)
-                )))
+                .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(w.detail && w.kind !== "thinking" ? w.detail : ""))
+                .when(Boolean(stepText), el => el.child(this.copyButton(t, `work-${msg.id}-${idx}`, stepText, "Copy step"))))
               .when(Boolean(w.detail && w.kind === "thinking"), el => el.child(
                 div().text_size(11.5).text_color(t.muted).child(w.detail)
               ))
               .when(Boolean(w.output), el => el.child(
                 div().mt(2).p(6).rounded(6).bg(t.background).text_size(11).text_color(t.dim).child(w.output)
-              ))
-          ))
+              ));
+          }))
       ));
   }
 
@@ -1516,7 +1564,12 @@ export default class Chat extends View {
           ))
           .when(Boolean(msg.text), el => el.child(
             div().px(14).py(9).rounded(18).bg(t.raised).border(1).border_color(t.border)
-              .text_size(13.5).text_color(t.foreground).child(msg.text)
+              .text_size(13.5).text_color(t.foreground)
+              .child(TextView.html(`u-txt-${msg.id}`, plainTextHtml(msg.text)).selectable(true).on_selection_change(s => this.trackSelection(s)))
+          ))
+          .when(Boolean(msg.text), el => el.child(
+            h_flex().gap(6).items_center()
+              .child(this.copyButton(t, `u-${msg.id}`, msg.text, "Copy message"))
           )));
     }
 
@@ -1528,21 +1581,23 @@ export default class Chat extends View {
           .child(h_flex().gap(8).items_center()
             .child(svg("mods/chat/alert-circle.svg").size(15).flex_none().text_color(t.blocked))
             .child(div().text_size(13).font_medium().text_color(t.blocked).child("Provider error")))
-          .child(div().text_size(11.5).text_color(t.dim).child(formatClock(msg.at))))
-        .child(div().pl(23).text_size(13).text_color(t.foreground).child(msg.error))
+          .child(h_flex().gap(8).items_center()
+            .child(this.copyButton(t, `err-${msg.id}`, msg.error, "Copy error"))
+            .child(div().text_size(11.5).text_color(t.dim).child(formatClock(msg.at)))))
+        .child(div().pl(23).text_size(13).text_color(t.foreground)
+          .child(TextView.html(`err-txt-${msg.id}`, plainTextHtml(msg.error)).selectable(true).on_selection_change(s => this.trackSelection(s))))
         .when(errWork !== null, el => el.child(div().pl(23).mt(4).child(errWork)));
     }
 
     // Standard assistant row: work log + markdown body + optional trailing error + action strip.
     const workLog = this.renderWorkLog(t, msg);
     const prevUser = idx > 0 && messages[idx - 1]?.role === "user" ? messages[idx - 1] : null;
-    const copied = this.copiedId === msg.id;
 
     return v_flex().id(`chat-msg-${msg.id}`).w_full().py(8).gap(6)
       .when(workLog !== null, el => el.child(workLog))
       .when(Boolean(msg.text), el => el.child(
         div().w_full().text_size(13.5).text_color(t.foreground)
-          .child(TextView.markdown(`md-${msg.id}`, msg.text).selectable(true))
+          .child(TextView.markdown(`md-${msg.id}`, msg.text).selectable(true).on_selection_change(s => this.trackSelection(s)))
       ))
       .when(msg.streaming && !msg.text, el => el.child(
         h_flex().gap(8).items_center().py(2).text_size(12.5).text_color(t.muted)
@@ -1551,30 +1606,20 @@ export default class Chat extends View {
       ))
       .when(Boolean(msg.error && msg.text), el => el.child(
         v_flex().mt(4).p(10).gap(4).rounded(10).bg(alpha(t.blocked, "14")).border(1).border_color(alpha(t.blocked, "55"))
-          .child(h_flex().gap(6).items_center().text_size(12).font_medium().text_color(t.blocked)
-            .child(svg("mods/chat/alert-circle.svg").size(13))
-            .child("Provider error"))
-          .child(div().text_size(12.5).text_color(t.foreground).child(msg.error))
+          .child(h_flex().items_center().justify_between().gap(6)
+            .child(h_flex().gap(6).items_center().text_size(12).font_medium().text_color(t.blocked)
+              .child(svg("mods/chat/alert-circle.svg").size(13))
+              .child("Provider error"))
+            .child(this.copyButton(t, `err-${msg.id}`, msg.error, "Copy error")))
+          .child(div().text_size(12.5).text_color(t.foreground)
+            .child(TextView.html(`err-tail-${msg.id}`, plainTextHtml(msg.error)).selectable(true).on_selection_change(s => this.trackSelection(s))))
       ))
       .when(!msg.streaming, el => el.child(
         h_flex().mt(2).gap(8).items_center().text_size(11).text_color(t.dim)
           .when(Boolean(msg.model), el => el.child(div().child(msg.model)))
           .child(div().child(formatClock(msg.at)))
           .when(Boolean(msg.durationMs), el => el.child(div().child(formatDuration(msg.durationMs))))
-          .when(Boolean(msg.text), el => el.child(
-            h_flex().id(`copy-${msg.id}`).px(5).h(20).gap(4).items_center().rounded(5).cursor_pointer()
-              .hover(s => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => {
-                cx.write_to_clipboard(msg.text);
-                this.copiedId = msg.id;
-                cx.notify();
-                cx.timer.after(1500, cx => {
-                  if (this.copiedId === msg.id) { this.copiedId = null; cx.notify(); }
-                });
-              })
-              .child(svg(copied ? "mods/chat/check.svg" : "mods/chat/copy.svg").size(11))
-              .child(copied ? "Copied" : "Copy")
-          ))
+          .when(Boolean(msg.text), el => el.child(this.copyButton(t, msg.id, msg.text, "Copy response")))
           .when(Boolean(prevUser && !running), el => el.child(
             h_flex().id(`retry-${msg.id}`).px(5).h(20).gap(4).items_center().rounded(5).cursor_pointer()
               .hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -1602,10 +1647,13 @@ export default class Chat extends View {
             .child(h_flex().gap(6).items_center()
               .child(svg("mods/chat/terminal.svg").size(12))
               .child("Terminal output"))
-            .child(div().id("chat-open-term").text_color(t.accent).cursor_pointer()
-              .on_click(() => run("layout.select", { stack: "work-mode", child: "main" }))
-              .child("Open terminal")))
-          .child(div().w_full().text_size(12).text_color(t.muted).child(previewLines))
+            .child(h_flex().gap(8).items_center()
+              .child(this.copyButton(t, "empty-term", previewLines, "Copy output"))
+              .child(div().id("chat-open-term").text_color(t.accent).cursor_pointer()
+                .on_click(() => run("layout.select", { stack: "work-mode", child: "main" }))
+                .child("Open terminal"))))
+          .child(div().w_full().text_size(12).text_color(t.muted)
+            .child(TextView.html("empty-term-preview", preTextHtml(previewLines)).selectable(true).on_selection_change(s => this.trackSelection(s))))
       ))
       .child(div().size(38).rounded(12).bg(t.raised).border(1).border_color(t.border).flex().items_center().justify_center()
         .child(svg("mods/chat/chat.svg").size(18).text_color(t.muted)))
@@ -1668,6 +1716,7 @@ export default class Chat extends View {
       .child(h_flex().gap(6).items_center()
         .children(this.catalog.providers.map(p => {
           const active = p.id === activeProv?.id;
+          const count = p.models?.length ?? 0;
           return h_flex().id(`pick-prov-${p.id}`).h(28).px(10).gap(6).items_center().rounded(8).cursor_pointer()
             .text_size(12)
             .when(active, el => el.bg(t.selected).text_color(t.foreground).font_medium())
@@ -1678,6 +1727,7 @@ export default class Chat extends View {
             })
             .child(providerIcon(p, 14, active ? t.foreground : t.muted))
             .child(p.name)
+            .when(count > 0, el => el.child(div().text_size(10.5).text_color(t.dim).child(String(count))))
             .when(!p.installed, el => el.child(div().text_size(10.5).text_color(t.blocked).child("(not installed)")));
         }))
         .child(div().flex_1())
@@ -1690,33 +1740,35 @@ export default class Chat extends View {
         .child(Input.new(this.pickerInput).w_full()))
       // Two columns: models list (left) + reasoning effort column (right, like t3code's ModelPickerContent)
       .child(h_flex().gap(10).items_start()
-        .child(v_flex().id("pick-models-list").flex_1().min_w(0).max_h(210).gap(2).overflow_y_scrollbar().track_scroll(this.pickerScroll)
-          .when(Boolean(exactTyped), el => el.child(
-            h_flex().id("pick-custom-model").px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
-              .hover(s => s.bg(t.hover))
-              .on_click((_e, cx) => {
-                this.selectModel(activeProv.id, this.pickerFilter.trim(), thread.effort, cx);
-                this.pickerOpen = false;
-              })
-              .child(div().text_size(12.5).font_medium().text_color(t.accent).child(`Use "${this.pickerFilter.trim()}"`))
-          ))
-          .children(models.map(m => {
-            const active = thread.provider === activeProv.id && thread.model === m.id;
-            return h_flex().id(`pick-m-${activeProv.id}-${m.id}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
-              .when(active, el => el.bg(t.selected))
-              .hover(s => s.bg(t.hover))
-              .on_click((_e, cx) => {
-                const nextEffort = m.efforts?.includes(thread.effort) ? thread.effort : (m.defaultEffort || "high");
-                this.selectModel(activeProv.id, m.id, nextEffort, cx);
-                this.pickerOpen = false;
-              })
-              .child(v_flex().flex_1().min_w(0).gap(1)
-                .child(div().truncate().text_size(12.5).font_medium().text_color(t.foreground).child(m.label))
-                .when(Boolean(m.description), el => el.child(
-                  div().truncate().text_size(11).text_color(t.dim).child(m.description)
-                )))
-              .when(active, el => el.child(svg("mods/chat/check.svg").size(13).text_color(t.accent)));
-          })))
+        .child(div().relative().flex_1().min_w(0).max_h(280)
+          .child(v_flex().id("pick-models-list").w_full().max_h(280).min_h(0).pr(10).gap(2).overflow_y_scroll().track_scroll(this.pickerScroll)
+            .when(Boolean(exactTyped), el => el.child(
+              h_flex().id("pick-custom-model").flex_none().px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+                .hover(s => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  this.selectModel(activeProv.id, this.pickerFilter.trim(), thread.effort, cx);
+                  this.pickerOpen = false;
+                })
+                .child(div().text_size(12.5).font_medium().text_color(t.accent).child(`Use "${this.pickerFilter.trim()}"`))
+            ))
+            .children(models.map(m => {
+              const active = thread.provider === activeProv.id && thread.model === m.id;
+              return h_flex().id(`pick-m-${activeProv.id}-${m.id}`).flex_none().px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+                .when(active, el => el.bg(t.selected))
+                .hover(s => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  const nextEffort = m.efforts?.includes(thread.effort) ? thread.effort : (m.defaultEffort || "high");
+                  this.selectModel(activeProv.id, m.id, nextEffort, cx);
+                  this.pickerOpen = false;
+                })
+                .child(v_flex().flex_1().min_w(0).gap(1)
+                  .child(div().truncate().text_size(12.5).font_medium().text_color(t.foreground).child(m.label))
+                  .when(Boolean(m.description), el => el.child(
+                    div().truncate().text_size(11).text_color(t.dim).child(m.description)
+                  )))
+                .when(active, el => el.child(svg("mods/chat/check.svg").size(13).text_color(t.accent)));
+            })))
+          .child(Scrollbar.vertical("pick-models-list").viewport_from_layout().absolute().top(0).bottom(0).right(0).w(6)))
         .child(v_flex().w(124).flex_none().pl(10).border_l(1).border_color(t.border).gap(3)
           .child(div().px(6).pb(3).text_size(11).font_medium().text_color(t.dim).child("Effort"))
           .children(efforts.map(eff => {
@@ -1731,15 +1783,38 @@ export default class Chat extends View {
           }))));
   }
 
+  renderModePicker(t, thread) {
+    return div().id("chat-mode-popover").w_full().max_w(780).mb(8)
+      .child(v_flex().w(310).p(8).gap(2).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
+        .child(div().px(8).py(4).text_size(11).font_medium().text_color(t.dim).child("Permission mode"))
+        .children(PERMISSION_MODES.map(m => {
+          const active = thread.permissionMode === m.id;
+          const danger = m.id === "bypassPermissions";
+          return h_flex().id(`chat-mode-${m.id}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+            .when(active, el => el.bg(t.selected))
+            .hover(s => s.bg(t.hover))
+            .on_click((_e, cx) => this.selectPermissionMode(m.id, cx))
+            .child(svg(danger ? "mods/chat/alert-circle.svg" : "mods/chat/sliders.svg").size(13).flex_none()
+              .text_color(danger ? t.blocked : active ? t.accent : t.dim))
+            .child(v_flex().flex_1().min_w(0).gap(1)
+              .child(div().text_size(12.5).font_medium().text_color(danger ? t.blocked : t.foreground).child(m.label))
+              .child(div().text_size(11).text_color(t.dim).child(m.description)))
+            .when(active, el => el.child(svg("mods/chat/check.svg").size(13).text_color(danger ? t.blocked : t.accent)));
+        })));
+  }
+
   renderComposer(t, thread, modelInfo, running) {
     const atts = this.attachments.map(normalizeAttachment).filter(Boolean);
     const canSend = Boolean(this.draft.trim() || atts.length);
     const modelLabel = modelInfo?.model?.label || thread.model || "Select model";
     const effortLabel = formatEffort(thread.effort);
+    const modeInfo = PERMISSION_MODES.find(m => m.id === thread.permissionMode) ?? PERMISSION_MODES[0];
+    const dangerMode = modeInfo.id === "bypassPermissions";
 
     return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
       .when(Boolean(this.trigger && this.currentMenuItems().length > 0), el => el.child(this.renderAutocompletePopup(t)))
       .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread)))
+      .when(this.modeOpen, el => el.child(this.renderModePicker(t, thread)))
       // Composer card matching t3code
       .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
         .rounded(16).bg(t.surface).border(1)
@@ -1788,14 +1863,29 @@ export default class Chat extends View {
         // Multi-line auto-growing textarea
         .child(div().w_full().text_size(13.5).text_color(t.foreground)
           .child(Textarea.new(this.input).w_full()))
-        // Bottom controls strip (paperclip left; model + effort pill + send/stop button right)
+        // Bottom controls strip (paperclip + permission mode left; model + effort pill + send/stop button right)
         .child(h_flex().items_center().justify_between().gap(8).pt(2)
-          .child(h_flex().gap(4).items_center()
+          .child(h_flex().gap(6).items_center()
             .child(div().id("chat-attach-btn").size(28).flex().items_center().justify_center().rounded(7).cursor_pointer()
               .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
               .tooltip("Attach images or files (or paste / drop)")
               .on_click((_e, cx) => this.attachFiles(cx))
-              .child(svg("mods/chat/paperclip.svg").size(15))))
+              .child(svg("mods/chat/paperclip.svg").size(15)))
+            .child(h_flex().id("chat-mode-pill").h(28).px(9).gap(5).items_center().rounded(8).cursor_pointer()
+              .text_size(12)
+              .when(this.modeOpen, el => el.bg(t.selected).text_color(dangerMode ? t.blocked : t.foreground))
+              .when(!this.modeOpen && dangerMode, el => el.bg(alpha(t.blocked, "18")).text_color(t.blocked).hover(s => s.bg(alpha(t.blocked, "28"))))
+              .when(!this.modeOpen && !dangerMode, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+              .tooltip(`Permission mode: ${modeInfo.label} — ${modeInfo.description}`)
+              .on_click((_e, cx) => {
+                this.modeOpen = !this.modeOpen;
+                this.pickerOpen = false;
+                this.historyOpen = false;
+                cx.notify();
+              })
+              .child(svg(dangerMode ? "mods/chat/alert-circle.svg" : "mods/chat/sliders.svg").size(12))
+              .child(div().font_medium().child(modeInfo.label))
+              .child(svg("mods/workspace-chrome/chevron-down.svg").size(11).text_color(dangerMode ? t.blocked : t.dim))))
           .child(h_flex().gap(8).items_center()
             // Model + Effort selector pill (matches Image #1 `DeepSeek-Flash High`)
             .child(h_flex().id("chat-model-pill").h(28).px(10).gap(6).items_center().rounded(8).cursor_pointer()
@@ -1808,6 +1898,11 @@ export default class Chat extends View {
                 this.historyOpen = false;
                 this.modeOpen = false;
                 this.pickerProvider = thread.provider || this.prefs.provider;
+                if (this.pickerOpen) {
+                  const ctx = this.currentContext();
+                  this.loadCatalog(cx, ctx.machine, ctx.cwd, true);
+                  this.pickerInput.focus();
+                }
                 cx.notify();
               })
               .child(providerIcon(modelInfo?.provider, 15, t.muted))
@@ -1833,7 +1928,7 @@ export default class Chat extends View {
     this.syncScope(ctx);
     const termInfo = this.getTerminalInfo(ctx.terminalId);
     if (!checking()) {
-      this.loadCatalog(cx, ctx.machine);
+      this.loadCatalog(cx, ctx.machine, ctx.cwd);
       this.ensureWorkspaceIndex(cx, ctx);
       const signal = `${ctx.terminalId ?? ""}:${termInfo?.status ?? ""}:${termInfo?.turn ?? ""}:${termInfo?.program?.key ?? ""}`;
       if (ctx.terminalId && signal !== this.lastTermSignal) {

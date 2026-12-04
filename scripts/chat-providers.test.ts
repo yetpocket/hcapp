@@ -384,7 +384,7 @@ test("chat threads are isolated per terminal even within the same space", async 
       }),
     },
     Textarea: { new: noopProxy },
-    TextView: { markdown: noopProxy },
+    TextView: { markdown: noopProxy, html: noopProxy },
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     Scrollbar: { vertical: noopProxy },
     spaces: () => [{
@@ -431,6 +431,7 @@ test("chat threads are isolated per terminal even within the same space", async 
     formatEffort: (e: string) => e,
     stripAnsi,
     isImagePath,
+    parseCodexToml,
     buildCatalog, findModelInfo: () => null, buildTurnInvocation, createTurnState, applyStreamLine, finalizeTurnState,
     BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
     makeId: (() => { let i = 0; return (p: string) => `${p}-${++i}`; })(),
@@ -620,7 +621,7 @@ test("chat supports image paste, staged previews, remote hc put upload, and tran
       }),
     },
     Textarea: { new: noopProxy },
-    TextView: { markdown: noopProxy },
+    TextView: { markdown: noopProxy, html: noopProxy },
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     Scrollbar: { vertical: noopProxy },
     spaces: () => [{ id: "sp1", name: "remote", active: true, folder: "/data00/repo", machine: "devbox", tabs: [{ id: "tab1", name: "1", active: true }] }],
@@ -662,6 +663,7 @@ test("chat supports image paste, staged previews, remote hc put upload, and tran
     formatEffort: (e: string) => e,
     stripAnsi,
     isImagePath,
+    parseCodexToml,
     buildCatalog, findModelInfo: () => null, buildTurnInvocation, createTurnState, applyStreamLine, finalizeTurnState,
     BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
     makeId: (() => { let i = 0; return (p: string) => `${p}-${++i}`; })(),
@@ -708,6 +710,46 @@ test("chat supports image paste, staged previews, remote hc put upload, and tran
   expect(sends[0][3]).toContain("[Attached image: /tmp/remote-paste.png]");
   expect(sends[0][3]).toContain("align this");
   expect(chat.previewCache.get("/tmp/remote-paste.png")).toBe("data/attachments/img-drop.png");
+});
+
+test("Claude model discovery merges modelPicker, env models, local settings, and preserves fallbacks", () => {
+  // When only `model` is set (no modelPicker/availableModels), keep fallback Claude models alongside it.
+  const minimal = buildCatalog({
+    claudeSettingsRaw: JSON.stringify({
+      model: "custom/model-a",
+      env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "custom/opus-env" },
+    }),
+  });
+  const minIds = minimal.providers.find(p => p.id === "claude")!.models.map(m => m.id);
+  expect(minIds).toContain("custom/model-a");
+  expect(minIds).toContain("custom/opus-env");
+  expect(minIds).toContain("claude-opus-4-6");
+  expect(minIds).toContain("claude-sonnet-4-6");
+  expect(minIds).toContain("claude-haiku-4-5");
+
+  // When modelPicker.options has many models plus settings.local.json adds more, merge all cleanly.
+  const rich = buildCatalog({
+    claudeSettingsRaw: JSON.stringify({
+      model: "cjadk/gemini-4-neon",
+      effortLevel: "medium",
+      modelPicker: {
+        options: Array.from({ length: 40 }, (_, i) => ({
+          model: `prov/model-${i}`,
+          label: `Model ${i}`,
+          description: `Desc ${i}`,
+        })),
+      },
+    }),
+    claudeExtraSettingsRaws: [
+      JSON.stringify({ availableModels: ["local/extra-model"] }),
+    ],
+  });
+  const claude = rich.providers.find(p => p.id === "claude")!;
+  expect(claude.defaultModel).toBe("cjadk/gemini-4-neon");
+  expect(claude.defaultEffort).toBe("medium");
+  expect(claude.models.length).toBe(42);
+  expect(claude.models.some(m => m.id === "local/extra-model")).toBe(true);
+  expect(claude.models.some(m => m.id === "cjadk/gemini-4-neon")).toBe(true);
 });
 
 

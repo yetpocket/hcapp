@@ -1410,6 +1410,46 @@ fn settings_machines_offers_ssh_and_mosh_selector_for_existing_machines(cx: &mut
 }
 
 #[gpui::test]
+fn chat_supports_copying_content_and_switching_permission_mode_at_bottom(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let setup = r#"
+        const ctx = this.currentContext();
+        const th = this.activeThread(ctx);
+        th.permissionMode = "acceptEdits";
+        th.messages = [
+            { id: "u1", role: "user", text: "check status", at: 1000 },
+            {
+                id: "a1",
+                role: "assistant",
+                text: "All good.",
+                model: "claude",
+                at: 2000,
+                work: [{ kind: "tool", title: "Bash", detail: "git status", output: "clean", status: "done" }],
+            },
+            { id: "e1", role: "assistant", text: "", error: "rate limited", at: 3000 },
+        ];
+        this.expandedWork.add("a1");
+        this.modeOpen = true;
+    "#;
+    let tree = describe(cx, &staged, "mods/chat", false, props(), updates("current", "current"), Some(setup)).unwrap();
+    assert!(tree.contains("chat-mode-pill"), "{tree}");
+    assert!(tree.contains("chat-mode-popover"), "{tree}");
+    assert!(tree.contains("chat-mode-default"), "{tree}");
+    assert!(tree.contains("chat-mode-acceptEdits"), "{tree}");
+    assert!(tree.contains("chat-mode-plan"), "{tree}");
+    assert!(tree.contains("chat-mode-bypassPermissions"), "{tree}");
+    assert!(tree.contains("u-txt-u1"), "{tree}");
+    assert!(tree.contains("copy-u-u1"), "{tree}");
+    assert!(tree.contains("md-a1"), "{tree}");
+    assert!(tree.contains("copy-a1"), "{tree}");
+    assert!(tree.contains("work-body-a1"), "{tree}");
+    assert!(tree.contains("copy-work-a1-0"), "{tree}");
+    assert!(tree.contains("err-txt-e1"), "{tree}");
+    assert!(tree.contains("copy-err-e1"), "{tree}");
+}
+
+#[gpui::test]
 fn palette_lists_the_entries_mods_declare_in_their_mod_json(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
