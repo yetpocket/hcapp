@@ -6,6 +6,11 @@ maintains it.
 
 If AGENTS.local.md exists, read it too: the maintainer's local rules.
 
+## Remotes and upstream sync
+
+- **`origin`**: `https://github.com/taikulawo/hcapp` (the only configured git remote; changes stay here and are never pushed or PR'd back upstream).
+- **Upstream reference**: `https://github.com/herdrdev/herdr-app`. Do not add it as a permanent remote unless asked, but when asked to sync upstream updates into `hcapp`, fetch from `https://github.com/herdrdev/herdr-app` (e.g. `git fetch https://github.com/herdrdev/herdr-app master`) and merge/cherry-pick into this repo.
+
 ## Compatibility
 
 Preserve compatibility with released versions and installed user data.
