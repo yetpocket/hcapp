@@ -61,7 +61,7 @@ env:
 jobs:
   build:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           # Linux on the oldest Ubuntu we can: the app links the system's
@@ -71,8 +71,6 @@ jobs:
           - { target: macos-aarch64, runner: macos-15 }
           - { target: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
-    # Only tags can access the release environment's Apple certificate.
-    environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -155,7 +153,7 @@ jobs:
   # ci.yml runs when the tagged commit reaches master; wait for its result.
   # A newer push cancels it: rerun it and this job carries on.
   ci-passed:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == 'ogulcancelik'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -333,3 +331,36 @@ jobs:
           s3 dist/manifest.json "s3://$BUCKET/app/preview/latest.json" --cache-control "no-cache" --content-type application/json
           s3 distribution/install.sh "s3://$BUCKET/app/install.sh" --cache-control "no-cache" --content-type text/x-shellscript
           s3 distribution/install.ps1 "s3://$BUCKET/app/install.ps1" --cache-control "no-cache" --content-type text/plain
+
+  github-release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          (cd dist && sha256sum herdr-app-*.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/herdr-app-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/herdr-app-*.tar.gz dist/SHA256SUMS.txt \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi
+

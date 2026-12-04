@@ -1,5 +1,12 @@
 # Herdr changelog
 
+## [0.1.19] - 2026-12-04
+
+### New
+- **Chat mode and clipboard image attachments.** Switch the workspace between Chat and Terminal, paste or stage images directly in Chat, and click anywhere on an expanded step to collapse it.
+- **SSH and Mosh connection switcher for remote machines.** Pick a host in Add machine and choose SSH or Mosh, or switch existing machines between SSH and Mosh in Settings → Machines.
+- **Agent task notes, sidebar dialogs, and light theme improvements.** Nest working agent tabs under their spaces, show task notes in tabs and pane headers, and delete idle agents from the sidebar.
+
 ## [0.1.18] - 2026-11-24
 
 ### New

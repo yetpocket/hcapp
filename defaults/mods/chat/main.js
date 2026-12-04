@@ -1456,9 +1456,14 @@ export default class Chat extends View {
         .child(div().max_w(520).truncate().text_size(11.5).text_color(t.muted).child(summary))
         .child(svg(`mods/workspace-chrome/chevron-${expanded ? "down" : "right"}.svg`).size(12).text_color(t.dim)))
       .when(expanded, el => el.child(
-        v_flex().pl(10).gap(6).border_l(2).border_color(t.border)
+        v_flex().id(`work-body-${msg.id}`).pl(10).gap(6).border_l(2).border_color(t.border).cursor_pointer()
+          .on_click((_e, cx) => {
+            this.expandedWork.delete(msg.id);
+            cx.notify();
+          })
           .children(items.map((w, idx) =>
             v_flex().id(`work-${msg.id}-${idx}`).p(8).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.border)
+              .hover(s => s.border_color(t.input))
               .child(h_flex().gap(6).items_center().text_size(11.5)
                 .child(w.status === "running"
                   ? svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)
