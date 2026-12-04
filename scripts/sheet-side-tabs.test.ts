@@ -42,7 +42,7 @@ function walk(node: unknown, visit: (el: any) => void) {
   for (const child of state.nodes) walk(child, visit);
 }
 
-function harness({ spaces = [], panes = [], agents = [], machines = [{ name: null, layout: "ready" }] as any[], options = {} as Record<string, unknown>, homeDir = "/Users/dev" } = {}) {
+function harness({ spaces = [], panes = [], agents = [], machines = [{ name: null, layout: "ready" }] as any[], options = {} as Record<string, unknown>, homeDir = "/Users/dev", settingsValue = {} as Record<string, unknown> } = {}) {
   const calls: unknown[][] = [];
   const overlays: unknown[] = [];
   const storage = new Map<string, string>();
@@ -51,6 +51,7 @@ function harness({ spaces = [], panes = [], agents = [], machines = [{ name: nul
     spaces: () => spaces, machines: () => machines, panes: () => panes,
     agents: () => agents, home: () => homeDir, run: (...args: unknown[]) => calls.push(args),
     openOverlay: (opts: unknown) => overlays.push(opts), exec: async () => ({ code: 1, stdout: "", stderr: "" }), hc: async () => ({ code: 1, stdout: "", stderr: "" }),
+    settings: () => settingsValue,
     shared: () => ({}), setShared() {}, watchFolder: () => Promise.resolve([]),
     window: () => ({ visible: true, platform: "linux" }), checking: () => false, layoutOptions: () => options,
     localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },

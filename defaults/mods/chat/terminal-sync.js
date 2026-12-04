@@ -56,13 +56,19 @@ export function detectTerminalProvider(termInfo) {
   return null;
 }
 
+function attachmentPath(item) {
+  if (typeof item === "string") return item.trim();
+  if (item && typeof item === "object" && typeof item.path === "string") return item.path.trim();
+  return "";
+}
+
 export function formatPromptForTerminal(prompt, attachments = []) {
   const files = Array.isArray(attachments)
-    ? attachments.filter(p => typeof p === "string" && p.trim())
+    ? attachments.map(attachmentPath).filter(Boolean)
     : [];
   const trimmed = String(prompt ?? "").trim();
   if (!files.length) return trimmed;
-  const prefix = files.map(f => `[Attached file: ${f}]`).join("\n");
+  const prefix = files.map(f => `[Attached ${isImagePath(f) ? "image" : "file"}: ${f}]`).join("\n");
   return trimmed ? `${prefix}\n\n${trimmed}` : prefix;
 }
 
@@ -77,7 +83,7 @@ export function buildInteractiveLaunchCommand({
 }) {
   const q = s => shellQuote(s, isFish);
   const files = Array.isArray(attachments)
-    ? attachments.filter(p => typeof p === "string" && p.trim())
+    ? attachments.map(attachmentPath).filter(Boolean)
     : [];
   const trimmed = String(prompt ?? "").trim();
 
@@ -162,6 +168,26 @@ function cleanUserText(raw) {
   return s.trim();
 }
 
+function extractUserAttachments(raw) {
+  const attachments = [];
+  const kept = [];
+  for (const line of String(raw ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const attached = trimmed.match(/^\[Attached (?:image|file):\s*(.+?)\]$/);
+    if (attached && attached[1].trim()) {
+      attachments.push(attached[1].trim());
+      continue;
+    }
+    const source = trimmed.match(/^\[Image:\s*source:\s*(.+?)\]$/);
+    if (source && source[1].trim()) {
+      attachments.push(source[1].trim());
+      continue;
+    }
+    kept.push(line);
+  }
+  return { text: kept.join("\n").trim(), attachments };
+}
+
 function parseTimestamp(ts) {
   if (typeof ts === "number" && Number.isFinite(ts)) return ts;
   if (typeof ts === "string" && ts) {
@@ -212,13 +238,15 @@ export function appendClaudeTranscriptLines(state, chunk) {
 
     if (type === "user") {
       if (typeof content === "string") {
-        const text = cleanUserText(content);
-        if (!text) continue;
+        const cleaned = cleanUserText(content);
+        if (!cleaned) continue;
+        const { text, attachments } = extractUserAttachments(cleaned);
+        if (!text && !attachments.length) continue;
         state.messages.push({
           id: obj.uuid || `tu-${++state._seq}`,
           role: "user",
           text,
-          attachments: [],
+          attachments,
           at,
         });
         state._assistant = null;
@@ -227,6 +255,7 @@ export function appendClaudeTranscriptLines(state, chunk) {
       }
       if (Array.isArray(content)) {
         const userTextParts = [];
+        const userAttachments = [];
         for (const block of content) {
           if (!block || typeof block !== "object") continue;
           if (block.type === "tool_result" && block.tool_use_id) {
@@ -238,18 +267,21 @@ export function appendClaudeTranscriptLines(state, chunk) {
             }
           } else if (block.type === "text" && typeof block.text === "string") {
             const cleaned = cleanUserText(block.text);
-            if (cleaned && !/^\[Image: source: /.test(cleaned)) {
-              userTextParts.push(cleaned);
+            if (!cleaned) continue;
+            const { text, attachments } = extractUserAttachments(cleaned);
+            for (const a of attachments) {
+              if (!userAttachments.includes(a)) userAttachments.push(a);
             }
+            if (text) userTextParts.push(text);
           }
         }
         const combined = userTextParts.join("\n").trim();
-        if (combined) {
+        if (combined || userAttachments.length) {
           state.messages.push({
             id: obj.uuid || `tu-${++state._seq}`,
             role: "user",
             text: combined,
-            attachments: [],
+            attachments: userAttachments,
             at,
           });
           state._assistant = null;

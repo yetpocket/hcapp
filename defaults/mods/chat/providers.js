@@ -236,7 +236,11 @@ export function buildTurnInvocation({
   prompt = "",
   attachments = [],
 }) {
-  const files = Array.isArray(attachments) ? attachments.filter(p => typeof p === "string" && p.trim()) : [];
+  const files = Array.isArray(attachments)
+    ? attachments
+        .map(item => (typeof item === "string" ? item.trim() : typeof item?.path === "string" ? item.path.trim() : ""))
+        .filter(Boolean)
+    : [];
   const trimmedPrompt = String(prompt ?? "").trim();
 
   if (provider === "codex") {
@@ -296,7 +300,7 @@ export function buildTurnInvocation({
     args.push("--resume", sessionId);
   }
   const prefix = files.length
-    ? `${files.map(f => `[Attached file: ${f}]`).join("\n")}\n\n`
+    ? `${files.map(f => `[Attached ${isImagePath(f) ? "image" : "file"}: ${f}]`).join("\n")}\n\n`
     : "";
   return {
     command: "claude",

@@ -222,7 +222,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             })
         });
     }
-    for name in ["feedbackPasteImage", "feedbackClearImages", "feedbackAttachImages"] {
+    for name in ["feedbackPasteImage", "feedbackClearImages", "feedbackAttachImages", "pasteClipboard", "stageImage"] {
         module = module.function(name, |_| Ok(HostValue::Null));
     }
     module = module.async_function("feedbackPickImages", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
@@ -1374,6 +1374,39 @@ fn machine_add_needing_input_keeps_the_picker_and_shows_instructions(cx: &mut Te
     let calls = calls.borrow();
     assert!(calls.unexpected.is_empty(), "{:?}", calls.unexpected);
     assert!(!calls.effects.iter().any(|(name, _)| name == "openOverlay" || name == "closeOverlay"), "the picker stays open without a setup dialog");
+}
+
+#[gpui::test]
+fn machine_add_shows_ssh_mosh_select_after_selecting_host(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let setup = "this.hosts = [{alias: 'devbox', aliases: [], hostname: '10.0.0.2', user: 'dev'}]; this.selected = 'devbox';";
+    let tree = describe(cx, &staged, "mods/machine-add", false, props(), updates("current", "current"), Some(setup)).unwrap();
+    assert!(tree.contains("ma-connect-bar"), "{tree}");
+    assert!(tree.contains("ma-conn-new"), "{tree}");
+    assert!(tree.contains("ma-conn-opt-new-ssh"), "{tree}");
+    assert!(tree.contains("ma-conn-opt-new-mosh"), "{tree}");
+    assert!(tree.contains("Selected"), "{tree}");
+}
+
+#[gpui::test]
+fn settings_machines_offers_ssh_and_mosh_selector_for_existing_machines(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("machines");
+    let setup = r#"
+        this.machineList = [{ name: "devbox", target: "devbox", state: "connected", version: "0.1.23" }];
+        this.person = { machines: { vps: { connection: "mosh", target: "me@vps:2222" } } };
+    "#;
+    let tree = describe(cx, &staged, "frame/settings", false, p, updates("current", "current"), Some(setup)).unwrap();
+    assert!(tree.contains("st-m-conn-devbox"), "{tree}");
+    assert!(tree.contains("st-m-conn-devbox-ssh"), "{tree}");
+    assert!(tree.contains("st-m-conn-devbox-mosh"), "{tree}");
+    assert!(tree.contains("st-m-conn-vps"), "{tree}");
+    assert!(tree.contains("st-m-conn-vps-ssh"), "{tree}");
+    assert!(tree.contains("st-m-conn-vps-mosh"), "{tree}");
+    assert!(tree.contains("st-m-connect-vps"), "{tree}");
 }
 
 #[gpui::test]

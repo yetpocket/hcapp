@@ -6,11 +6,11 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   spaces, panes, terminals, focused, home, checking, theme, settings, window, run, exec, hc,
-  readTextFile, knownAgents, pickFiles, streamStart, streamNext, streamStop,
+  readTextFile, knownAgents, pickFiles, pasteClipboard, stageImage, streamStart, streamNext, streamStop,
   nextCommand, notify,
 } from "herdr";
 import {
-  DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi,
+  DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath,
   buildCatalog, findModelInfo, buildTurnInvocation,
   createTurnState, applyStreamLine, finalizeTurnState,
 } from "./providers.js";
@@ -56,6 +56,25 @@ function baseName(path) {
   return norm.split("/").pop() || norm;
 }
 
+const STAGEABLE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|tiff?|ico|heic|avif)$/i;
+
+function normalizeAttachment(item) {
+  if (typeof item === "string" && item.trim()) {
+    const path = item.trim();
+    return { path, preview: null, name: baseName(path), isImage: isImagePath(path) || STAGEABLE_IMAGE_RE.test(path) };
+  }
+  if (item && typeof item === "object" && typeof item.path === "string" && item.path.trim()) {
+    const path = item.path.trim();
+    return {
+      path,
+      preview: typeof item.preview === "string" && item.preview ? item.preview : null,
+      name: item.name || baseName(path),
+      isImage: Boolean(item.isImage ?? (item.preview || isImagePath(path) || STAGEABLE_IMAGE_RE.test(path))),
+    };
+  }
+  return null;
+}
+
 function alpha(hex, aa) {
   if (typeof hex !== "string" || !hex.startsWith("#")) return hex;
   if (hex.length === 7) return hex + aa;
@@ -96,6 +115,7 @@ export default class Chat extends View {
 
     this.draft = "";
     this.attachments = [];
+    this.previewCache = new Map(); // local or remote path -> staged relative preview | null
     this.lastScopeKey = null;
     this.draftsByScope = new Map(); // scopeKey -> { draft, attachments }
     this.inputFocused = false;
@@ -126,6 +146,9 @@ export default class Chat extends View {
       this.draft = this.input.value();
       this.refreshTrigger();
       cx.notify();
+    });
+    this.input.on("paste_other", (_e, cx) => {
+      this.pasteFromClipboard(cx);
     });
     this.input.on("submit", (_e, cx) => {
       const items = this.currentMenuItems();
@@ -907,7 +930,7 @@ export default class Chat extends View {
 
     const rawPrompt = overridePrompt !== null ? overridePrompt : this.draft;
     const text = String(rawPrompt ?? "").trim();
-    const files = overridePrompt !== null ? [] : [...this.attachments];
+    const files = overridePrompt !== null ? [] : this.attachments.map(normalizeAttachment).filter(Boolean);
     if (!text && !files.length) return;
 
     // Handle bare built-in slash command typed directly.
@@ -934,7 +957,7 @@ export default class Chat extends View {
     thread.machine = ctx.machine ?? thread.machine ?? null;
     thread.bannerError = null;
     if (!thread.messages.length || thread.title === "New chat") {
-      thread.title = deriveThreadTitle(text || baseName(files[0]));
+      thread.title = deriveThreadTitle(text || files[0]?.name || baseName(files[0]?.path));
     }
 
     const now = Date.now();
@@ -947,18 +970,6 @@ export default class Chat extends View {
       const termInfo = this.getTerminalInfo(terminalId);
       const sync = this.ensureTermSync(terminalId);
       const runningProvider = sync.provider || detectTerminalProvider(termInfo);
-
-      const toSend = runningProvider
-        ? formatPromptForTerminal(text, files)
-        : buildInteractiveLaunchCommand({
-            provider,
-            model,
-            effort,
-            permissionMode,
-            prompt: text,
-            attachments: files,
-            isFish: isFishShell(termInfo),
-          });
 
       sync.pendingPrompt = {
         id: makeId("u"),
@@ -976,6 +987,20 @@ export default class Chat extends View {
 
       cx.spawn(async cx => {
         try {
+          const resolvedFiles = terminalId.includes("/") && files.length
+            ? await this.uploadRemoteAttachments(terminalId, files)
+            : files;
+          const toSend = runningProvider
+            ? formatPromptForTerminal(text, resolvedFiles)
+            : buildInteractiveLaunchCommand({
+                provider,
+                model,
+                effort,
+                permissionMode,
+                prompt: text,
+                attachments: resolvedFiles,
+                isFish: isFishShell(termInfo),
+              });
           const r = await hc(["send", "--force", terminalId, toSend]);
           if (r.code !== 0) {
             sync.pendingPrompt = null;
@@ -1119,17 +1144,118 @@ export default class Chat extends View {
     });
   }
 
+  resolvePreview(att) {
+    if (!att) return null;
+    if (att.preview) return att.preview;
+    if (this.previewCache.has(att.path)) return this.previewCache.get(att.path);
+    if (checking() || !att.isImage || typeof stageImage !== "function") return null;
+    try {
+      const staged = stageImage(att.path);
+      const preview = staged && typeof staged.preview === "string" ? staged.preview : null;
+      this.previewCache.set(att.path, preview);
+      return preview;
+    } catch {
+      this.previewCache.set(att.path, null);
+      return null;
+    }
+  }
+
+  addAttachmentPaths(paths, cx) {
+    if (!Array.isArray(paths) || !paths.length) return;
+    const next = this.attachments.map(normalizeAttachment).filter(Boolean);
+    const seen = new Set(next.map(a => a.path));
+    let added = false;
+    for (const raw of paths) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const p = raw.trim();
+      if (seen.has(p)) continue;
+      if (STAGEABLE_IMAGE_RE.test(p) && typeof stageImage === "function" && !checking()) {
+        try {
+          const res = stageImage(p);
+          if (res?.error) {
+            notify({ title: "Image not attached", body: res.error, level: "warning" });
+            continue;
+          }
+          if (res && typeof res.path === "string" && typeof res.preview === "string") {
+            if (seen.has(res.path)) continue;
+            seen.add(res.path);
+            seen.add(p);
+            this.previewCache.set(res.path, res.preview);
+            this.previewCache.set(p, res.preview);
+            next.push({ path: res.path, preview: res.preview, name: res.name || baseName(p), isImage: true });
+            added = true;
+            continue;
+          }
+        } catch {}
+      }
+      seen.add(p);
+      next.push({ path: p, preview: null, name: baseName(p), isImage: isImagePath(p) });
+      added = true;
+    }
+    if (added) {
+      this.attachments = next;
+      cx?.notify();
+    }
+  }
+
+  pasteFromClipboard(cx) {
+    if (checking() || typeof pasteClipboard !== "function") return;
+    try {
+      const clip = pasteClipboard();
+      if (!clip) return;
+      if (clip.kind === "error") {
+        notify({ title: "Image not pasted", body: clip.error, level: "warning" });
+        return;
+      }
+      if (clip.kind === "files" && Array.isArray(clip.paths)) {
+        this.addAttachmentPaths(clip.paths, cx);
+        return;
+      }
+      if (clip.kind === "image" && typeof clip.path === "string" && clip.path) {
+        const next = this.attachments.map(normalizeAttachment).filter(Boolean);
+        if (!next.some(a => a.path === clip.path)) {
+          if (clip.preview) this.previewCache.set(clip.path, clip.preview);
+          next.push({
+            path: clip.path,
+            preview: clip.preview || null,
+            name: clip.name || baseName(clip.path),
+            isImage: true,
+          });
+          this.attachments = next;
+          cx?.notify();
+        }
+      }
+    } catch {}
+  }
+
+  async uploadRemoteAttachments(terminalId, files) {
+    const out = [];
+    for (const att of files) {
+      const r = await hc(["put", "--json", terminalId, att.path]);
+      let remotePath = "";
+      if (r.code === 0) {
+        try {
+          remotePath = JSON.parse(r.stdout || "{}")?.path || "";
+        } catch {}
+      }
+      if (!remotePath) {
+        let why = "";
+        try { why = JSON.parse(r.stderr || "{}")?.error?.message || ""; } catch {}
+        throw new Error(why || (r.stderr || r.stdout || `Failed to upload ${att.name} to ${terminalId}`).trim());
+      }
+      const preview = this.resolvePreview(att);
+      if (preview) this.previewCache.set(remotePath, preview);
+      out.push({ ...att, path: remotePath });
+    }
+    return out;
+  }
+
   attachFiles(cx) {
     cx.spawn(async cx => {
       try {
         const picked = await pickFiles({ prompt: "Attach", multiple: true });
         if (!Array.isArray(picked) || !picked.length) return;
-        const next = [...this.attachments];
-        for (const p of picked) {
-          if (typeof p === "string" && p && !next.includes(p)) next.push(p);
-        }
-        this.attachments = next;
-        cx.notify();
+        this.addAttachmentPaths(picked, cx);
       } catch {}
     });
   }
@@ -1180,6 +1306,10 @@ export default class Chat extends View {
     }
     if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control)) {
       this.sendCurrent(cx);
+      cx.stop_propagation();
+    }
+    if (!this.inputFocused && e.key === "v" && (e.modifiers?.platform || e.modifiers?.control)) {
+      this.pasteFromClipboard(cx);
       cx.stop_propagation();
     }
   }
@@ -1351,15 +1481,32 @@ export default class Chat extends View {
 
   renderMessage(t, msg, thread, messages, idx, running) {
     if (msg.role === "user") {
-      // Right-aligned user bubble matching Image #1.
+      // Right-aligned user bubble matching t3code.
+      const atts = Array.isArray(msg.attachments) ? msg.attachments.map(normalizeAttachment).filter(Boolean) : [];
+      const imgAtts = [];
+      const fileAtts = [];
+      for (const att of atts) {
+        const preview = this.resolvePreview(att);
+        if (att.isImage && preview) imgAtts.push({ ...att, preview });
+        else fileAtts.push(att);
+      }
       return h_flex().id(`chat-msg-${msg.id}`).w_full().justify_end().py(4)
         .child(v_flex().max_w(600).gap(6).items_end()
-          .when(Array.isArray(msg.attachments) && msg.attachments.length > 0, el => el.child(
-            h_flex().gap(6).flex_wrap().justify_end().children(msg.attachments.map((p, i) =>
+          .when(imgAtts.length > 0, el => el.child(
+            h_flex().gap(8).flex_wrap().justify_end().children(imgAtts.map((att, i) =>
+              div().id(`u-img-${msg.id}-${i}`).size(96).rounded(10).overflow_hidden()
+                .bg(t.surface).border(1).border_color(t.border)
+                .flex().items_center().justify_center()
+                .tooltip(att.name)
+                .child(image(att.preview).size(96))
+            ))
+          ))
+          .when(fileAtts.length > 0, el => el.child(
+            h_flex().gap(6).flex_wrap().justify_end().children(fileAtts.map((att, i) =>
               h_flex().id(`u-att-${msg.id}-${i}`).px(8).py(3).gap(5).items_center().rounded(8)
                 .bg(t.surface).border(1).border_color(t.border).text_size(11.5).text_color(t.muted)
                 .child(svg("mods/chat/paperclip.svg").size(11).text_color(t.dim))
-                .child(baseName(p))
+                .child(att.name)
             ))
           ))
           .when(Boolean(msg.text), el => el.child(
@@ -1580,41 +1727,58 @@ export default class Chat extends View {
   }
 
   renderComposer(t, thread, modelInfo, running) {
-    const canSend = Boolean(this.draft.trim() || this.attachments.length);
+    const atts = this.attachments.map(normalizeAttachment).filter(Boolean);
+    const canSend = Boolean(this.draft.trim() || atts.length);
     const modelLabel = modelInfo?.model?.label || thread.model || "Select model";
     const effortLabel = formatEffort(thread.effort);
 
     return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
       .when(Boolean(this.trigger && this.currentMenuItems().length > 0), el => el.child(this.renderAutocompletePopup(t)))
       .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread)))
-      // Composer card matching t3code / Image #1
+      // Composer card matching t3code
       .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
         .rounded(16).bg(t.surface).border(1)
         .border_color(this.inputFocused ? t.input : t.border)
         .on_drop((e, cx) => {
           const paths = Array.isArray(e?.paths) ? e.paths : [];
           if (!paths.length) return;
-          const next = [...this.attachments];
-          for (const p of paths) {
-            if (typeof p === "string" && p && !next.includes(p)) next.push(p);
-          }
-          this.attachments = next;
-          cx.notify();
+          cx.stop_propagation();
+          this.addAttachmentPaths(paths, cx);
         })
-        // Attachment chips strip
-        .when(this.attachments.length > 0, el => el.child(
-          h_flex().gap(6).flex_wrap().children(this.attachments.map((p, i) =>
-            h_flex().id(`att-${i}`).h(24).px(8).gap(6).items_center().rounded(8)
+        // Attachment preview strip: square image thumbnails with floating top-right X (t3code style) + file chips
+        .when(atts.length > 0, el => el.child(
+          h_flex().gap(8).flex_wrap().items_center().children(atts.map((att, i) => {
+            const preview = this.resolvePreview(att);
+            if (att.isImage && preview) {
+              return div().id(`att-img-${i}`).relative().size(64).rounded(10).overflow_hidden()
+                .bg(t.background).border(1).border_color(t.border)
+                .flex().items_center().justify_center()
+                .tooltip(att.name)
+                .child(image(preview).size(64))
+                .child(div().id(`att-x-${i}`).absolute().top(4).right(4).size(20).rounded(6)
+                  .bg("#000000b3").border(1).border_color("#ffffff33").text_color("#ffffff")
+                  .flex().items_center().justify_center().cursor_pointer()
+                  .hover(s => s.bg("#000000e6"))
+                  .tooltip("Remove")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.attachments = this.attachments.filter((_, idx) => idx !== i);
+                    cx.notify();
+                  })
+                  .child(svg("mods/workspace-chrome/x.svg").size(11)));
+            }
+            return h_flex().id(`att-${i}`).h(26).px(8).gap(6).items_center().rounded(8)
               .bg(t.raised).border(1).border_color(t.border).text_size(11.5).text_color(t.foreground)
               .child(svg("mods/chat/paperclip.svg").size(11).text_color(t.dim))
-              .child(div().max_w(180).truncate().child(baseName(p)))
+              .child(div().max_w(180).truncate().child(att.name))
               .child(div().id(`att-x-${i}`).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
                 .on_click((_e, cx) => {
+                  cx.stop_propagation();
                   this.attachments = this.attachments.filter((_, idx) => idx !== i);
                   cx.notify();
                 })
-                .child(svg("mods/workspace-chrome/x.svg").size(11)))
-          ))
+                .child(svg("mods/workspace-chrome/x.svg").size(11)));
+          }))
         ))
         // Multi-line auto-growing textarea
         .child(div().w_full().text_size(13.5).text_color(t.foreground)
@@ -1624,7 +1788,7 @@ export default class Chat extends View {
           .child(h_flex().gap(4).items_center()
             .child(div().id("chat-attach-btn").size(28).flex().items_center().justify_center().rounded(7).cursor_pointer()
               .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("Attach files or images")
+              .tooltip("Attach images or files (or paste / drop)")
               .on_click((_e, cx) => this.attachFiles(cx))
               .child(svg("mods/chat/paperclip.svg").size(15))))
           .child(h_flex().gap(8).items_center()
@@ -1691,6 +1855,10 @@ export default class Chat extends View {
     return v_flex().id("chat-root").size_full().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
+      .on_drop((e, cx) => {
+        const paths = Array.isArray(e?.paths) ? e.paths : [];
+        if (paths.length) this.addAttachmentPaths(paths, cx);
+      })
       .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, cx))
       .when(headerPopover !== null, el => el.child(headerPopover))
       .when(banner !== null, el => el.child(banner))

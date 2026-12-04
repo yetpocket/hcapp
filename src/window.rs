@@ -1636,6 +1636,22 @@ impl AppWindow {
         self.shown_chrome().visible_blocks().iter().any(|n| matches!(n.content(), Some(Content::Context { .. })))
     }
 
+    fn shows_chat(&self) -> bool {
+        self.shown_chrome().visible_blocks().iter().any(|n| matches!(n.content(), Some(Content::Mod { name, .. }) if name == "chat"))
+    }
+
+    /// The terminal the Chat mod shows (focused pane's terminal, else the active tab's first terminal).
+    fn chat_terminal(&self) -> Option<String> {
+        self.model
+            .focused_pane()
+            .and_then(|p| self.model.address_of(&p))
+            .or_else(|| {
+                self.model
+                    .active_tab()
+                    .and_then(|t| t.shown().visible_blocks().into_iter().find_map(|n| n.terminal().map(str::to_owned)))
+            })
+    }
+
     fn agent_block(&self) -> Option<String> {
         self.shown_chrome().visible_blocks().iter().find(|n| matches!(n.content(), Some(Content::Agent { .. }))).map(|n| n.id.clone())
     }
@@ -1674,6 +1690,9 @@ impl AppWindow {
         let mut out: Vec<String> = terms.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).map(|(_, a)| a.clone()).collect();
         if self.shows_agent() {
             out.extend(self.shown_agent());
+        }
+        if !self.shows_tab() && self.shows_chat() {
+            out.extend(self.chat_terminal());
         }
         out
     }
@@ -2560,6 +2579,7 @@ impl AppWindow {
                 let slot = self.documents.entry(name.to_owned()).or_default();
                 slot.connection(state == "connected", machine["since_ms"].as_u64(), reason);
                 slot.legacy_child_lifetime = crate::hc::legacy_child_lifetime(&machine["version"]);
+                slot.target = machine["target"].as_str().map(str::to_owned);
             }
             if self.model.spaces.iter().any(|s| s.machine.as_deref().is_some_and(|m| !states.contains_key(m))) {
                 let mut view = crate::mirror::View::capture(&self.model);
@@ -3057,10 +3077,37 @@ impl AppWindow {
         })
     }
 
+    /// If `machine` is configured to connect over mosh in settings.json, return its mosh target.
+    fn mosh_target(&self, machine: &str) -> Option<String> {
+        let cfg = self.person.machines.get(machine)?;
+        if cfg.connection != crate::settings::MachineConnection::Mosh {
+            return None;
+        }
+        Some(
+            cfg.target
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| self.documents.get(machine).and_then(|s| s.target.clone()))
+                .unwrap_or_else(|| machine.to_owned()),
+        )
+    }
+
     /// A space with its first tab and terminal, shown at once unless focus is false.
     /// `machine`: another machine (`hc machine ls`). Without `folder`, it starts in the
     /// focused pane's folder when that pane is on the same machine, else in that machine's home.
     fn new_space(&mut self, name: &str, folder: Option<String>, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, focus: bool, window: &Window) -> Result<Value, String> {
+        if let Some(m) = machine.as_deref()
+            && let Some(target) = self.mosh_target(m)
+        {
+            let mut cmd = argv.filter(|a| !a.is_empty());
+            if let (Some(c), Some(t)) = (cmd.as_mut(), task.map(str::trim).filter(|t| !t.is_empty())) {
+                c.push(t.to_owned());
+            }
+            let mosh_argv = crate::mosh::argv_with(&target, folder.as_deref(), cmd.as_deref())?;
+            let space_name = if name.trim().is_empty() { m } else { name.trim() };
+            let tab_name = ctx_name.filter(|s| !s.trim().is_empty()).unwrap_or(m);
+            return self.new_space(space_name, None, Some(tab_name), Some(mosh_argv), None, None, focus, window);
+        }
         let follow = folder.is_none();
         let on = machine.as_deref();
         // The focused pane's folder only means something on its own machine.
@@ -3480,7 +3527,9 @@ impl AppWindow {
         if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
-            let machine = if name == "space.new" { Self::arg(&args, "machine") }
+            let machine = if name == "space.new" {
+                Self::arg(&args, "machine").filter(|m| !m.is_empty() && self.mosh_target(m).is_none())
+            }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
                 else { target.and_then(|s| s.machine.as_deref()) };
             if let Err(error) = self.require_document(machine) { return json!({"error":error}); }
@@ -3770,13 +3819,21 @@ impl AppWindow {
             }
             "machine.mosh" => {
                 let target = Self::arg(a, "target").unwrap_or_default();
-                match crate::mosh::argv(target) {
+                let folder = Self::arg(a, "folder");
+                match crate::mosh::argv_with(target, folder, None) {
                     Ok(argv) => {
-                        // The host part, for the tab: "me@box:2222" is "box".
-                        let host = target.trim().trim_start_matches("ssh://").trim_start_matches("mosh://").trim_end_matches('/');
-                        let host = host.rsplit('@').next().unwrap_or(host);
-                        let name = Self::owned(a, "name").unwrap_or_else(|| host.trim_matches(['[', ']']).split(':').next().unwrap_or(host).to_owned());
-                        let r = self.new_tab(None, &name, None, Some(argv), None, true, window);
+                        let name = Self::owned(a, "name").unwrap_or_else(|| crate::mosh::default_name(target));
+                        // Always run `mosh` locally (never inside a remote machine's space).
+                        let local_space = self
+                            .model
+                            .active_space()
+                            .filter(|s| s.machine.is_none())
+                            .or_else(|| self.model.spaces.iter().find(|s| s.machine.is_none()))
+                            .map(|s| s.id.clone());
+                        let r = match local_space {
+                            Some(space) => self.new_tab(Some(space), &name, None, Some(argv), None, true, window),
+                            None => self.new_space(&name, None, Some(&name), Some(argv), None, None, true, window),
+                        };
                         self.answer(r);
                     }
                     Err(e) => self.fail(e),
@@ -8610,6 +8667,54 @@ export default class TestSettings extends Settings {
         cx.update(|_, cx| {
             assert_eq!(view.read(cx).model.focused_pane().as_deref(), Some("p1"));
         });
+    }
+
+    #[test]
+    fn chat_mode_marks_done_agent_seen() {
+        in_own_process("chat_mode_marks_done_agent_seen_inner");
+    }
+
+    #[gpui::test]
+    fn chat_mode_marks_done_agent_seen_inner(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("chat_mode_marks_done_agent_seen_inner") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "chat", "", json!({
+            "id": "work-mode",
+            "type": "stack",
+            "active": "chat",
+            "children": [
+                { "id": "chat", "type": "block", "content": { "mod": "chat" } },
+                { "id": "main", "type": "block", "content": { "tab": "active" } }
+            ]
+        }));
+        cx.update(|window, _| window.activate_window());
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.window_active = true;
+            this.model = crate::model::Model::default();
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.model.add_tab("sp1", crate::model::Tab::new("tb2", "", "p2", "t2"));
+            this.model.focus_pane("p2");
+            // t1 finished while t2 was focused -> t1 is "done".
+            this.model.set_word("t1", Some("working".into()), Some("claude".into()), false);
+            this.model.set_word("t1", Some("idle".into()), Some("claude".into()), false);
+            this.model.set_word("t2", Some("idle".into()), Some("claude".into()), true);
+            this.sync(window, cx);
+            assert!(!this.shows_tab());
+            assert!(this.shows_chat());
+            assert_eq!(this.model.status("t1"), Some("done"));
+            assert_eq!(this.visible_addresses(), vec!["t2".to_owned()]);
+
+            // Clicking t1 in Chat mode marks it seen -> model status becomes "idle".
+            this.run("pane.focus", json!({ "pane": "p1" }), window, cx);
+            assert_eq!(this.visible_addresses(), vec!["t1".to_owned()]);
+            assert_eq!(this.model.status("t1"), Some("idle"));
+
+            // Switching to t2 leaves t1 as "idle" (never stuck in "done").
+            this.run("pane.focus", json!({ "pane": "p2" }), window, cx);
+            assert_eq!(this.model.status("t1"), Some("idle"));
+        }));
     }
 
     #[test]

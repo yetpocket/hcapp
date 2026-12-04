@@ -14,6 +14,7 @@ pub struct Slot {
     pub read_attempted: bool,
     pub connected: bool,
     pub legacy_child_lifetime: bool,
+    pub target: Option<String>,
     connected_since: Option<u64>,
     pub pending: Option<mpsc::Receiver<Outcome>>,
     pub dirty: bool,

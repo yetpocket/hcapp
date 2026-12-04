@@ -1757,6 +1757,53 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 picked_files(paths)
             })
         })
+        .function("pasteClipboard", |_| {
+            let entry = herdr_shell::with_current_app(|cx| {
+                let item = cx.read_from_clipboard()?;
+                if let Some(paths) = item.entries().iter().find_map(|e| match e {
+                    gpui::ClipboardEntry::ExternalPaths(p) if !p.paths().is_empty() => Some(p.paths().to_vec()),
+                    _ => None,
+                }) {
+                    let strings: Vec<String> = paths.into_iter().filter_map(|p| p.into_os_string().into_string().ok()).collect();
+                    if !strings.is_empty() {
+                        return Some(json!({ "kind": "files", "paths": strings }));
+                    }
+                }
+                let bytes = item.entries().iter().find_map(|e| match e {
+                    gpui::ClipboardEntry::Image(i) => Some(i.bytes.clone()),
+                    _ => None,
+                })?;
+                Some(match stage_pasted_image(&bytes) {
+                    Ok((path, preview, name)) => json!({
+                        "kind": "image",
+                        "path": path.to_string_lossy(),
+                        "preview": preview,
+                        "name": name,
+                    }),
+                    Err(error) => json!({ "kind": "error", "error": error }),
+                })
+            }).flatten();
+            Ok(match entry {
+                Some(v) => to_host(&v),
+                None => HostValue::Null,
+            })
+        })
+        .function("stageImage", |a| {
+            let raw = a.string(0)?;
+            if raw.trim().is_empty() {
+                return Ok(HostValue::Null);
+            }
+            let out = match stage_image_file(Path::new(raw)) {
+                None => HostValue::Null,
+                Some(Ok((path, preview, name))) => to_host(&json!({
+                    "path": path.to_string_lossy(),
+                    "preview": preview,
+                    "name": name,
+                })),
+                Some(Err(error)) => to_host(&json!({ "error": error })),
+            };
+            Ok(out)
+        })
         .function("feedbackClearImages", move |_| {
             if feedback_frame { crate::feedback::clear_shots(); }
             Ok(HostValue::Null)
@@ -2073,6 +2120,91 @@ fn picked_files(paths: Option<Vec<PathBuf>>) -> herdr_shell::HostResult {
     }).collect::<Result<Vec<_>, _>>().map(HostValue::Array)
 }
 
+const MAX_STAGED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn normalize_image_bytes(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, &'static str, bool), String> {
+    if let Some(ext) = sniff_image_ext(bytes) {
+        if bytes.len() > MAX_STAGED_IMAGE_BYTES {
+            return Err("Image is over 16 MB.".into());
+        }
+        return Ok((std::borrow::Cow::Borrowed(bytes), ext, false));
+    }
+    let img = image::load_from_memory(bytes).map_err(|_| "Unsupported image format.".to_owned())?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).map_err(|_| "Could not convert image to PNG.".to_owned())?;
+    let out = png.into_inner();
+    if out.len() > MAX_STAGED_IMAGE_BYTES {
+        return Err("Image is over 16 MB.".into());
+    }
+    Ok((std::borrow::Cow::Owned(out), "png", true))
+}
+
+fn attachments_dir() -> PathBuf {
+    app_dir().join("data").join("attachments")
+}
+
+fn stage_pasted_image(bytes: &[u8]) -> Result<(PathBuf, String, String), String> {
+    let (data, ext, _) = normalize_image_bytes(bytes)?;
+    let dir = attachments_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let filename = format!("paste-{stamp}.{ext}");
+    let full = dir.join(&filename);
+    std::fs::write(&full, data.as_ref()).map_err(|e| e.to_string())?;
+    Ok((full, format!("data/attachments/{filename}"), format!("pasted-image.{ext}")))
+}
+
+fn stage_image_file(source: &Path) -> Option<Result<(PathBuf, String, String), String>> {
+    let meta = std::fs::metadata(source).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > (MAX_STAGED_IMAGE_BYTES as u64) * 2 {
+        return Some(Err("Image is over 16 MB.".into()));
+    }
+    let raw = std::fs::read(source).ok()?;
+    let (data, ext, converted) = match normalize_image_bytes(&raw) {
+        Ok(ok) => ok,
+        Err(e) if e.contains("16 MB") => return Some(Err(e)),
+        Err(_) => return None,
+    };
+    let dir = attachments_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return Some(Err(e.to_string()));
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.as_ref().hash(&mut hasher);
+    let hash = hasher.finish();
+    let filename = format!("img-{hash:016x}.{ext}");
+    let full = dir.join(&filename);
+    if !full.is_file()
+        && let Err(e) = std::fs::write(&full, data.as_ref())
+    {
+        return Some(Err(e.to_string()));
+    }
+    let name = source.file_name().and_then(|n| n.to_str()).unwrap_or(&filename).to_owned();
+    let send_path = if converted { full } else { source.to_path_buf() };
+    Some(Ok((send_path, format!("data/attachments/{filename}"), name)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2284,6 +2416,28 @@ mod tests {
         assert_eq!(from_host(&picked), json!(["/b/2.txt", "/a/1.txt"]));
         assert_eq!(picked_files(None).unwrap(), HostValue::Null);
         assert_eq!(picked_files(Some(vec![])).unwrap(), HostValue::Null);
+    }
+
+    #[test]
+    fn normalize_image_bytes_keeps_png_and_converts_bmp_to_png() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let (_, ext, converted) = normalize_image_bytes(png.get_ref()).unwrap();
+        assert_eq!(ext, "png");
+        assert!(!converted);
+
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]))
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let (out, ext, converted) = normalize_image_bytes(bmp.get_ref()).unwrap();
+        assert_eq!(ext, "png");
+        assert!(converted);
+        assert!(out.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        assert!(normalize_image_bytes(b"plain text file").is_err());
     }
 
     #[cfg(unix)]

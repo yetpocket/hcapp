@@ -861,9 +861,9 @@ The main ones:
   children with a pane or `herdr.space` label.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
-  `machine.mosh {target, name?}` (a local tab running `mosh user@host[:port]`,
+  `machine.mosh {target, name?, folder?}` (a local tab running `mosh user@host[:port]`,
   which stays connected across sleep and network changes; `name` defaults to
-  the host),
+  the host, and `folder` starts the remote shell there),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a
   pane or `herdr.space` label; core still applies parent-lifetime rules),
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
@@ -923,7 +923,7 @@ The main ones:
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
-  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
+  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames, removes and switches connection mode (`ssh` / `mosh`) on remote machines; settings edit the same files you do).
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
@@ -978,6 +978,11 @@ What's about the user, never a look:
   equals the declared default. Unknown keys and outdated values stay in
   the file. Missing or invalid choices use the layout’s declared defaults.
   Updating, resetting or re-syncing the layout keeps these settings.
+- `machines`: per-machine connection preferences keyed by machine name, e.g.
+  `{ "vps": { "connection": "mosh", "target": "user@vps:2222" } }`.
+  `connection` is `"ssh"` (default, via herdr-core) or `"mosh"` (local terminal
+  running `mosh` over UDP). Managed by the SSH / Mosh selector in Add machine
+  and Settings → Machines; spaces opened on a `"mosh"` machine connect via `mosh`.
 - `zoom` scales the whole app: terminals, mods, the layout's px sizes
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
@@ -1495,6 +1500,8 @@ All of it is in `herdr.d.ts`. In short:
   `pickFiles({ prompt, multiple })`: the system's file picker (here only),
   resolves with the files' paths or null on cancel, and rejects if the picker fails
   or a path cannot be represented as a string.
+  `pasteClipboard()`: reads non-text clipboard content (pasted images saved under `data/attachments/` with `{ kind: "image", path, preview, name }`, or copied file paths `{ kind: "files", paths }`).
+  `stageImage(path)`: stages a local image file under `data/attachments/` for `image(preview)` and returns `{ path, preview, name }`, `{ error }`, or null for non-images.
 - Files: `readTextFile(path, { on })` (here, or on that machine),
   `writeTextFile(path, text, expected)` (here only), and
   `watchFolder(dir)` (here only; poll a remote space's folder): resolves with the changed paths the next time anything

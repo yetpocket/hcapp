@@ -8,7 +8,14 @@
 /// `user@host:2222` or an `ssh://` / `mosh://` URL. `--ssh="ssh -p N"` is
 /// added for a port, and `--` separates the target so neither it nor a remote
 /// command is read as an option.
+#[cfg(test)]
 pub fn argv(target: &str) -> Result<Vec<String>, String> {
+    argv_with(target, None, None)
+}
+
+/// Like [`argv`], optionally starting in `folder` and/or running `command` on the remote host
+/// inside the user's login shell (staying open in an interactive shell after `command` exits).
+pub fn argv_with(target: &str, folder: Option<&str>, command: Option<&[String]>) -> Result<Vec<String>, String> {
     let target = target.trim();
     if target.is_empty() {
         return Err("machine.mosh needs a target (user@host[:port])".into());
@@ -47,7 +54,53 @@ pub fn argv(target: &str) -> Result<Vec<String>, String> {
     }
     argv.push("--".into());
     argv.push(destination);
+
+    let folder = folder.map(str::trim).filter(|f| !f.is_empty());
+    let command = command.filter(|c| !c.is_empty());
+    if folder.is_some() || command.is_some() {
+        let cd_prefix = match folder {
+            Some("~") => "cd \"$HOME\" || true\n".to_owned(),
+            Some(f) if f.starts_with("~/") => format!("cd \"$HOME\"/{} || true\n", sh_quote(&f[2..])),
+            Some(f) => format!("cd {} || true\n", sh_quote(f)),
+            None => String::new(),
+        };
+        if let Some(cmd) = command {
+            let mut launch = crate::remote_shell::launch(cmd.to_vec());
+            if !cd_prefix.is_empty()
+                && let Some(script) = launch.get_mut(2)
+            {
+                *script = format!("{cd_prefix}{script}");
+            }
+            argv.extend(launch);
+        } else {
+            let script = format!("{cd_prefix}exec \"${{SHELL:-/bin/sh}}\" -l");
+            argv.extend(["sh".into(), "-lc".into(), script]);
+        }
+    }
     Ok(argv)
+}
+
+/// Default tab/space name for a mosh target: `"me@box:2222"` → `"box"`.
+pub fn default_name(target: &str) -> String {
+    let body = target
+        .trim()
+        .trim_start_matches("ssh://")
+        .trim_start_matches("mosh://")
+        .trim_end_matches('/');
+    let host_part = body.rsplit('@').next().unwrap_or(body);
+    if let Some(rest) = host_part.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        return host.to_owned();
+    }
+    if host_part.matches(':').count() > 1 {
+        return host_part.to_owned();
+    }
+    host_part.split(':').next().unwrap_or(host_part).to_owned()
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// `host`, `host:port`, `[v6]` or `[v6]:port`; `None` when there is no port.
@@ -83,7 +136,7 @@ fn port_number(port: &str, target: &str) -> Result<u16, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::argv;
+    use super::{argv, argv_with, default_name};
 
     #[test]
     fn a_target_becomes_a_mosh_command_with_the_port_on_ssh() {
@@ -94,6 +147,32 @@ mod tests {
         assert_eq!(argv("mosh://box").unwrap(), ["mosh", "--", "box"]);
         assert_eq!(argv("[::1]:2222").unwrap(), ["mosh", "--ssh=ssh -p 2222", "--", "::1"]);
         assert_eq!(argv("::1").unwrap(), ["mosh", "--", "::1"]);
+    }
+
+    #[test]
+    fn argv_with_folder_and_command() {
+        let with_dir = argv_with("vps", Some("/srv/my app"), None).unwrap();
+        assert_eq!(&with_dir[..5], ["mosh", "--", "vps", "sh", "-lc"]);
+        assert!(with_dir[5].contains("cd '/srv/my app' || true"));
+        assert!(with_dir[5].contains("exec \"${SHELL:-/bin/sh}\" -l"));
+
+        let with_tilde = argv_with("vps", Some("~/code/a'b"), None).unwrap();
+        assert!(with_tilde[5].contains("cd \"$HOME\"/'code/a'\\''b' || true"));
+
+        let cmd = vec!["claude".to_owned(), "fix bug".to_owned()];
+        let with_cmd = argv_with("me@box:2222", Some("/srv/api"), Some(&cmd)).unwrap();
+        assert_eq!(&with_cmd[..6], ["mosh", "--ssh=ssh -p 2222", "--", "me@box", "sh", "-c"]);
+        assert!(with_cmd[6].starts_with("cd '/srv/api' || true\n"));
+        assert_eq!(&with_cmd[7..], ["sh", "claude", "fix bug"]);
+    }
+
+    #[test]
+    fn default_name_extracts_host() {
+        assert_eq!(default_name("vps"), "vps");
+        assert_eq!(default_name("me@box:2222"), "box");
+        assert_eq!(default_name("ssh://me@box:2222/"), "box");
+        assert_eq!(default_name("[::1]:2222"), "::1");
+        assert_eq!(default_name("::1"), "::1");
     }
 
     #[test]

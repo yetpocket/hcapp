@@ -5,18 +5,25 @@ import { join } from "node:path";
 
 const source = await readFile(new URL("../defaults/mods/machine-add/main.js", import.meta.url), "utf8");
 
-function setup(result: any) {
+function setup(result: any, savedSettings: Record<string, any> = {}) {
   const calls: string[][] = [];
   const overlays: unknown[] = [];
+  const ran: [string, any][] = [];
   const machines: any[] = [];
   const probes: unknown[] = [];
   const timers: ((cx: any) => void)[] = [];
+  let settingsRaw: string | null = Object.keys(savedSettings).length ? JSON.stringify(savedSettings) : null;
+  let closed = false;
   let task: Promise<void>;
   const values = {
     View: class {}, div() {}, svg() {}, TextView: {}, v_flex() {}, h_flex() {},
-    InputState: { new: () => ({ on() {}, focus() {}, set_value() {} }) }, Input: {},
-    home: () => "/home/test", readTextFile: async () => null,
-    theme() {}, props: () => ({}), closeOverlay() {},
+    InputState: { new: () => ({ on() {}, focus() {}, set_value() {} }) }, Input: {}, Popup: {},
+    home: () => "/home/test", appHome: () => "/home/test/.config/herdr-app",
+    readTextFile: async (path: string) => (path.endsWith("/settings.json") ? settingsRaw : null),
+    writeTextFile: async (path: string, text: string) => { if (path.endsWith("/settings.json")) settingsRaw = text; },
+    settings: () => (settingsRaw ? JSON.parse(settingsRaw) : {}),
+    theme() {}, props: () => ({}), closeOverlay: () => { closed = true; },
+    run: (cmd: string, args: any) => { ran.push([cmd, args]); },
     openOverlay: (...args: unknown[]) => overlays.push(args),
     exec: async (_cmd: string, _args: string[], options: any) => {
       probes.push(options.on);
@@ -25,7 +32,11 @@ function setup(result: any) {
     hc: async (args: string[]) => {
       calls.push(args);
       if (args[1] === "add") {
-        if (result.code === 0) machines.push({ target: args[2], name: args[2] });
+        if (result.code === 0) {
+          const nameIdx = args.indexOf("--name");
+          const name = nameIdx >= 0 ? args[nameIdx + 1] : args[2];
+          machines.push({ target: args[2], name });
+        }
         return result;
       }
       return { code: 0, stdout: JSON.stringify({ machines }) };
@@ -34,12 +45,15 @@ function setup(result: any) {
   const MachineAdd = new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class MachineAdd", "return class MachineAdd"))(...Object.values(values));
   const view = new MachineAdd();
   const cx = {
-    notify() {}, focus_handle() {}, spawn(fn: any) { task = fn(cx); },
+    notify() {}, focus_handle: () => ({ focus() {} }), spawn(fn: any) { task = fn(cx); },
     timer: { after() {}, every(_ms: number, fn: any) { timers.push(fn); } },
   };
   view.init({}, cx);
   return {
-    view, calls, overlays, machines, probes,
+    view, calls, overlays, ran, machines, probes, cx,
+    isClosed: () => closed,
+    readSettings: () => (settingsRaw ? JSON.parse(settingsRaw) : {}),
+    async wait() { await task; },
     async add(target = "my-host") {
       await task;
       view.typed = target;
@@ -137,8 +151,9 @@ async function hostsUnder(prefix: string) {
     await writeFile(join(home, ".ssh", "config.d", "a-work"), "Host work\n  HostName 10.0.0.1\n");
     await writeFile(join(home, ".ssh", "config.d", "b-lab"), "Host lab\n");
     const values = {
-      View: class {}, div() {}, svg() {}, TextView: {}, v_flex() {}, h_flex() {}, InputState: {}, Input: {},
-      hc() {}, theme() {}, props: () => ({}), closeOverlay() {}, openOverlay() {},
+      View: class {}, div() {}, svg() {}, TextView: {}, v_flex() {}, h_flex() {}, InputState: {}, Input: {}, Popup: {},
+      hc() {}, theme() {}, props: () => ({}), closeOverlay() {}, openOverlay() {}, run() {},
+      appHome: () => `${home}/.config/herdr-app`, writeTextFile: async () => {}, settings: () => ({}),
       home: () => home,
       readTextFile: (file: string) => readFile(file, "utf8"),
       exec: async (program: string, args: string[]) => {
@@ -160,4 +175,47 @@ test("every file a wildcard Include matches is listed", async () => {
 
 test("a wildcard Include is listed under a home with a space", async () => {
   expect(await hostsUnder("herdr ssh ")).toEqual([["work", "10.0.0.1"], ["lab", null], ["direct", null]]);
+});
+
+test("selecting a host and connecting with mosh saves settings and opens mosh", async () => {
+  const s = setup({ code: 0, stdout: "{}" });
+  await s.wait();
+  s.view.selectHost("devbox", s.cx);
+  expect(s.view.selected).toBe("devbox");
+  expect(s.view.activeTarget()).toBe("devbox");
+  s.view.connection = "mosh";
+  s.view.connect(s.view.activeTarget(), s.cx);
+  await s.wait();
+  expect(s.readSettings()).toEqual({ machines: { devbox: { connection: "mosh", target: "devbox" } } });
+  expect(s.ran).toEqual([["machine.mosh", { target: "devbox", name: "devbox" }]]);
+  expect(s.isClosed()).toBe(true);
+});
+
+test("existing hc machine switches between ssh and mosh in settings.json", async () => {
+  const s = setup({ code: 0, stdout: "{}" });
+  s.machines.push({ name: "devbox", target: "me@devbox" });
+  await s.wait();
+  const [entry] = s.view.allAdded();
+  expect(entry.connection).toBe("ssh");
+  s.view.setMachineConnection(entry, "mosh", s.cx);
+  await s.wait();
+  expect(s.readSettings()).toEqual({ machines: { devbox: { connection: "mosh", target: "me@devbox" } } });
+  const [updated] = s.view.allAdded();
+  expect(updated.connection).toBe("mosh");
+  s.view.setMachineConnection(updated, "ssh", s.cx);
+  await s.wait();
+  expect(s.readSettings()).toEqual({});
+  expect(s.view.allAdded()[0].connection).toBe("ssh");
+});
+
+test("mosh-only machine switching to ssh adds it to hc and clears mosh override", async () => {
+  const s = setup({ code: 0, stdout: "{}" }, { machines: { vps: { connection: "mosh", target: "me@vps:2222" } } });
+  await s.wait();
+  const [entry] = s.view.allAdded();
+  expect(entry).toMatchObject({ name: "vps", target: "me@vps:2222", hc: false, connection: "mosh" });
+  s.view.setMachineConnection(entry, "ssh", s.cx);
+  await s.wait();
+  expect(s.calls.some((args) => args[0] === "machine" && args[1] === "add" && args[2] === "me@vps:2222" && args.includes("--name") && args.includes("vps"))).toBe(true);
+  expect(s.readSettings()).toEqual({});
+  expect(s.view.allAdded()[0]).toMatchObject({ name: "vps", hc: true, connection: "ssh" });
 });

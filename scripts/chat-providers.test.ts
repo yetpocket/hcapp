@@ -10,6 +10,7 @@ import {
   applyStreamLine,
   finalizeTurnState,
   stripAnsi,
+  isImagePath,
 } from "../defaults/mods/chat/providers.js";
 import {
   detectTrigger,
@@ -413,6 +414,8 @@ test("chat threads are isolated per terminal even within the same space", async 
     readTextFile: async () => null,
     knownAgents: async () => [],
     pickFiles: async () => null,
+    pasteClipboard: () => null,
+    stageImage: () => null,
     streamStart: () => "s1",
     streamNext: async () => null,
     streamStop: () => {},
@@ -427,6 +430,7 @@ test("chat threads are isolated per terminal even within the same space", async 
     PERMISSION_MODES: [{ id: "acceptEdits", label: "Auto-edit", description: "" }],
     formatEffort: (e: string) => e,
     stripAnsi,
+    isImagePath,
     buildCatalog, findModelInfo: () => null, buildTurnInvocation, createTurnState, applyStreamLine, finalizeTurnState,
     BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
     makeId: (() => { let i = 0; return (p: string) => `${p}-${++i}`; })(),
@@ -547,5 +551,164 @@ test("terminal-sync builds interactive launch commands and parses Claude/Codex t
   expect(cxState.messages[1].text).toBe("It generates default assets.");
   expect(cxState.messages[1].model).toBe("deepseek-flash");
 });
+
+test("chat supports image paste, staged previews, remote hc put upload, and transcript image extraction", async () => {
+  // 1. formatPromptForTerminal & Claude transcript extraction round-trip image attachments cleanly.
+  const formatted = formatPromptForTerminal("Check this UI", [
+    { path: "/tmp/shot.png", preview: "data/attachments/img-1.png", name: "shot.png", isImage: true },
+    { path: "/tmp/notes.md", preview: null, name: "notes.md", isImage: false },
+  ]);
+  expect(formatted).toBe("[Attached image: /tmp/shot.png]\n[Attached file: /tmp/notes.md]\n\nCheck this UI");
+
+  const st = createTranscriptState("claude");
+  const chunk = [
+    JSON.stringify({ type: "user", uuid: "u-img", timestamp: "2026-12-04T07:00:00Z", message: { role: "user", content: formatted } }),
+    JSON.stringify({
+      type: "user", uuid: "u-term-img", timestamp: "2026-12-04T07:01:00Z",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: "look at this" },
+          { type: "text", text: "[Image: source: /tmp/pasted.png]" },
+        ],
+      },
+    }),
+  ].join("\n");
+  expect(appendClaudeTranscriptLines(st, chunk)).toBe(true);
+  expect(st.messages[0]).toMatchObject({
+    role: "user",
+    text: "Check this UI",
+    attachments: ["/tmp/shot.png", "/tmp/notes.md"],
+  });
+  expect(st.messages[1]).toMatchObject({
+    role: "user",
+    text: "look at this",
+    attachments: ["/tmp/pasted.png"],
+  });
+
+  // 2. Chat view handles paste_other clipboard image + staged drop + remote hc put upload.
+  const mainSrc = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export default /gm, "");
+
+  const hcCalls: string[][] = [];
+  const tasks: Promise<void>[] = [];
+  const inputHandlers = new Map<string, (e: unknown, cx: unknown) => void>();
+  let inputValue = "";
+  const noopProxy = (): any => new Proxy(function () {} as any, {
+    get: (_t, k) => k === "then" || k === "catch" ? undefined : () => noopProxy(),
+    apply: () => noopProxy(),
+  });
+  const cx = {
+    focus_handle: () => ({}),
+    notify() {},
+    spawn(fn: (cx: unknown) => Promise<void>) { tasks.push(fn(cx)); },
+    timer: { every() {}, after() {} },
+  };
+  const values = {
+    View: class {},
+    div: noopProxy, svg: noopProxy, image: noopProxy, h_flex: noopProxy, v_flex: noopProxy,
+    InputState: { new: () => ({ on() {}, value: () => "" }) },
+    Input: { new: noopProxy },
+    TextareaState: {
+      new: () => ({
+        set_auto_grow() {}, set_soft_wrap() {}, set_submit_on_enter() {},
+        on: (ev: string, fn: (e: unknown, cx: unknown) => void) => inputHandlers.set(ev, fn),
+        value: () => inputValue,
+        set_value: (v: string) => { inputValue = v; },
+        focus() {},
+      }),
+    },
+    Textarea: { new: noopProxy },
+    TextView: { markdown: noopProxy },
+    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    Scrollbar: { vertical: noopProxy },
+    spaces: () => [{ id: "sp1", name: "remote", active: true, folder: "/data00/repo", machine: "devbox", tabs: [{ id: "tab1", name: "1", active: true }] }],
+    panes: () => [{ pane: "p1", tab: "tab1", terminal: "devbox/t7", cwd: "/data00/repo", focused: true }],
+    terminals: () => [{ address: "devbox/t7", state: "live", status: "idle", program: { key: "claude", name: "Claude", agent: true }, pid: 2001 }],
+    focused: () => ({ space: "sp1", tab: "tab1", pane: "p1", terminal: "devbox/t7", cwd: "/data00/repo" }),
+    home: () => "/Users/dev",
+    checking: () => false,
+    theme: () => new Proxy({}, { get: () => "#000000" }),
+    settings: () => ({ zoom: 1 }),
+    window: () => ({ visible: true }),
+    run: () => {},
+    exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    hc: async (args: string[]) => {
+      hcCalls.push(args);
+      if (args[0] === "put") return { code: 0, stdout: JSON.stringify({ path: "/tmp/remote-paste.png" }), stderr: "" };
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+    readTextFile: async () => null,
+    knownAgents: async () => [],
+    pickFiles: async () => null,
+    pasteClipboard: () => ({
+      kind: "image",
+      path: "/Users/dev/.config/herdr-app/data/attachments/paste-1.png",
+      preview: "data/attachments/paste-1.png",
+      name: "pasted-image.png",
+    }),
+    stageImage: (p: string) => p.endsWith(".png")
+      ? { path: p, preview: "data/attachments/img-drop.png", name: p.split("/").pop() }
+      : null,
+    streamStart: () => "s1",
+    streamNext: async () => null,
+    streamStop: () => {},
+    nextCommand: () => new Promise(() => {}),
+    notify: () => {},
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    DEFAULT_EFFORTS: ["low", "medium", "high", "max"],
+    PERMISSION_MODES: [{ id: "acceptEdits", label: "Auto-edit", description: "" }],
+    formatEffort: (e: string) => e,
+    stripAnsi,
+    isImagePath,
+    buildCatalog, findModelInfo: () => null, buildTurnInvocation, createTurnState, applyStreamLine, finalizeTurnState,
+    BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
+    makeId: (() => { let i = 0; return (p: string) => `${p}-${++i}`; })(),
+    loadPrefs: () => null, savePrefs: () => {},
+    loadThreads: () => [], saveThreads: () => {},
+    loadActiveMap: () => ({}), saveActiveMap: () => {},
+    createThread, deriveThreadTitle: (s: string) => s, threadScopeKey,
+    isFishShell, detectTerminalProvider, formatPromptForTerminal,
+    buildInteractiveLaunchCommand, createTranscriptState,
+    appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+  };
+
+  const Chat = new Function(...Object.keys(values), `${mainSrc}\nreturn Chat;`)(...Object.values(values));
+  const chat = new Chat();
+  chat.init({}, cx);
+  tasks.length = 0;
+
+  // Trigger paste_other on textarea -> attaches clipboard image with preview.
+  expect(inputHandlers.has("paste_other")).toBe(true);
+  inputHandlers.get("paste_other")!({}, cx);
+  expect(chat.attachments).toHaveLength(1);
+  expect(chat.attachments[0]).toEqual({
+    path: "/Users/dev/.config/herdr-app/data/attachments/paste-1.png",
+    preview: "data/attachments/paste-1.png",
+    name: "pasted-image.png",
+    isImage: true,
+  });
+
+  // Dropping a local PNG stages its preview cleanly.
+  chat.addAttachmentPaths(["/Users/dev/Desktop/ui.png"], cx);
+  expect(chat.attachments).toHaveLength(2);
+  expect(chat.attachments[1].preview).toBe("data/attachments/img-drop.png");
+
+  // Sending on remote terminal uploads via `hc put --json` and maps remote path -> local preview.
+  chat.draft = "align this";
+  chat.sendCurrent(cx);
+  while (tasks.length) await Promise.all(tasks.splice(0));
+
+  const puts = hcCalls.filter(a => a[0] === "put");
+  expect(puts).toHaveLength(2);
+  expect(puts[0]).toEqual(["put", "--json", "devbox/t7", "/Users/dev/.config/herdr-app/data/attachments/paste-1.png"]);
+  const sends = hcCalls.filter(a => a[0] === "send");
+  expect(sends).toHaveLength(1);
+  expect(sends[0][3]).toContain("[Attached image: /tmp/remote-paste.png]");
+  expect(sends[0][3]).toContain("align this");
+  expect(chat.previewCache.get("/tmp/remote-paste.png")).toBe("data/attachments/img-drop.png");
+});
+
 
 

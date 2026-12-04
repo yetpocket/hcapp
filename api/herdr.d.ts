@@ -70,6 +70,22 @@ export function pickFolder(options?: { prompt?: string }): Promise<string | null
  *  (default false). */
 export function pickFiles(options?: { prompt?: string; multiple?: boolean }): Promise<string[] | null>;
 
+/** Reads non-text clipboard content (a pasted image or copied file paths).
+ *  Pasted images are saved under `data/attachments/` (TIFF/BMP converted to PNG, max 16 MB)
+ *  with `path` (absolute file path) and `preview` (relative path for `image()`). */
+export function pasteClipboard():
+  | { kind: "image"; path: string; preview: string; name: string }
+  | { kind: "files"; paths: string[] }
+  | { kind: "error"; error: string }
+  | null;
+
+/** Stages a local image file under `data/attachments/` so `image(preview)` can display it.
+ *  Returns `{ path, preview, name }`, `{ error }`, or `null` when the file is not an image. */
+export function stageImage(path: string):
+  | { path: string; preview: string; name: string }
+  | { error: string }
+  | null;
+
 /** Plays "done" or "blocked" (the attention sounds, or the files settings.json names), or an MP3
  *  file (absolute, or relative to ~/.config/herdr-app). */
 export function playSound(sound: string): null;
