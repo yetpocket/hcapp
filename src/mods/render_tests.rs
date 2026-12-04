@@ -665,6 +665,91 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn agents_only_sidebar_keeps_new_agent_available_on_macos(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (width, fullscreen, show_search) in [(268, false, true), (268, true, false), (76, false, false)] {
+        let mut values = fixture(true, json!({"part":"agents"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        values.insert("layoutOptions".into(), json!({"hide_spaces":true}));
+        values.insert("window".into(), json!({"platform":"macos","fullscreen":fullscreen}));
+        values.get_mut("layout").unwrap()["children"][0]["size"]["px"] = json!(width);
+        let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
+        assert!(tree.contains("sheet-agents"), "{tree}");
+        assert!(!tree.contains("sheet-agents-toggle"), "{tree}");
+        assert_eq!(tree.contains("sheet-new-agent"), show_search, "{tree}");
+    }
+}
+
+#[gpui::test]
+fn new_agent_model_list_contains_scroll_only_when_it_overflows(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, VisualTestContext, point, px};
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View, div } from "gpui-kit";
+import { v_flex } from "gpui-base";
+import { theme } from "herdr";
+import { NewAgentDialog } from "./mods/sheet-side/new-agent.js";
+export default class extends View {
+  init(props, cx) {
+    this.dialog = new NewAgentDialog(props, cx);
+    this.dialog.claudeByMachine[""] = { models: Array.from({ length: 30 }, (_, i) => ({ model: `model-${i}`, label: `Model ${i}` })) };
+  }
+  render() {
+    const d = this.dialog;
+    const t = theme();
+    return v_flex().w(400)
+      .child(v_flex().id("outer").h(320).overflow_y_scrollbar().track_scroll(d.bodyScroll)
+        .child(d.renderModelPanel(t, { key: "claude", name: "Claude" }))
+        .child(v_flex().h(600).flex_none()))
+      .child(div().id("filter").h(24).on_click((_e, cx) => {
+        d.modelFilter = "model-29";
+        cx.notify();
+      }).child(`offsets ${d.modelScroll.offset().y} ${d.bodyScroll.offset().y}`));
+  }
+}
+"#).unwrap();
+    let mut values = fixture(false, Value::Null, updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    let policy = Policy::new().with_host_module(module(values, Default::default())).unwrap();
+    herdr_shell::policy::set_default(policy);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let view: gpui::Entity<herdr_shell::ScriptView> = window.root(&mut context).unwrap()
+        .read_with(&context, |root, cx| root.0.read(cx).content().clone().downcast().unwrap());
+    let scroll = |context: &mut VisualTestContext, y, delta, expected| {
+        context.simulate_event(ScrollEvent {
+            position: point(px(150.), px(y)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        });
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        // The script reads the offsets on render; give native layout a frame to clamp them first.
+        context.update(|_, cx| view.update(cx, |view, cx| {
+            view.invalidate();
+            cx.notify();
+        }));
+        let tree = context.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.read(cx).snapshot().unwrap().debug_tree()
+        });
+        let report = tree.lines().find(|line| line.contains("offsets ")).unwrap();
+        assert!(report.contains(expected), "at y={y}, delta={delta}: expected {expected}, got {report}");
+    };
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    scroll(&mut context, 165., -36., "offsets 36 0");
+    scroll(&mut context, 165., 36., "offsets 0 0");
+    scroll(&mut context, 300., -36., "offsets 0 36"); // Outside the model list.
+    scroll(&mut context, 165., 36., "offsets 0 36"); // At the top of the model list, with the body already scrolled.
+    context.simulate_click(point(px(150.), px(330.)), gpui::Modifiers::default());
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    scroll(&mut context, 165., -36., "offsets 0 72"); // Filtered to one model; the outer body scrolls.
+}
+
 /// A mod's localStorage write lands on the executor; one that lands after the
 /// staged folder's drop recreates it, and the folder outlives the test.
 #[gpui::test]

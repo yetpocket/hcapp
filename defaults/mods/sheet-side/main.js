@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { NewAgentDialog } from "./new-agent.js";
@@ -71,6 +71,12 @@ export default class SheetSide extends View {
       .child(this.search(t, mac, width, false))
       .child(this.newAgentButton(t, width < 240))
       .child(toggle);
+  }
+
+  searchRow(t, mac, width) {
+    return h_flex().flex_none().px(8).gap(6).items_center()
+      .child(this.search(t, mac, width, false))
+      .child(this.newAgentButton(t, width < 215));
   }
 
   // "Agents 12": the window has no status row to count them. Grouped by space
@@ -152,9 +158,7 @@ export default class SheetSide extends View {
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
       })
-      .when(searchRow, el => el.child(h_flex().flex_none().px(8).gap(6).items_center()
-        .child(this.search(t, mac, width, false))
-        .child(this.newAgentButton(t, width < 215))))
+      .when(searchRow, el => el.child(this.searchRow(t, mac, width)))
       .child(this.heading(t, narrow ? "" : this.sectionToggle(
         t, "sheet-spaces-toggle", "Spaces", this.spacesTitle(t, allSpaces.length, folded), folded,
         () => toggleSection("spaces", collapsedPx),
@@ -173,22 +177,29 @@ export default class SheetSide extends View {
         .children(spaceRows)));
   }
 
-  agentList(t, narrow) {
+  agentList(t, narrow, mac, width) {
+    const agentsOnly = layoutOptions().hide_spaces === true;
     const collapsedPx = 34;
-    const folded = !narrow && sectionCollapsed("agents");
-    if (!checking()) syncSectionCollapse("agents", narrow, collapsedPx);
+    const folded = !agentsOnly && !narrow && sectionCollapsed("agents");
+    // The option overrides the Agents size without touching its usual saved fold or split.
+    if (!agentsOnly && !checking()) syncSectionCollapse("agents", narrow, collapsedPx);
     const grouped = groupedBySpace();
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
     const rows = folded ? [] : this.agents.rows(t, narrow);
     // Fit content: the rows it shows, plus the heading (or the empty note).
-    if (!narrow && !folded) fitSplit("agents", rows.length + (agents().length === 0 ? 3 : 1));
+    if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + (agents().length === 0 ? 3 : 1));
     return v_flex().size_full().min_h(0).text_size(13)
-      .when(!narrow, el => el.child(this.heading(t, this.sectionToggle(
-        t, "sheet-agents-toggle", "Agents", this.agentsTitle(t, folded), folded,
-        () => toggleSection("agents", collapsedPx),
-      )).mx(8).mt(folded ? 2 : 6).child(sort)))
+      // On macOS these controls normally live at the top of Spaces, below the traffic lights.
+      .when(agentsOnly && mac && !narrow && !window()?.fullscreen, el => el.child(this.searchRow(t, mac, width)))
+      .when(!narrow, el => {
+        const title = this.agentsTitle(t, folded);
+        return el.child(this.heading(t, agentsOnly ? title : this.sectionToggle(
+          t, "sheet-agents-toggle", "Agents", title, folded,
+          () => toggleSection("agents", collapsedPx),
+        )).mx(8).mt(folded ? 2 : 6).child(sort));
+      })
       .when(!narrow && !folded && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
@@ -211,7 +222,7 @@ export default class SheetSide extends View {
     switch (this.part) {
       case "top": return this.top(t, narrow, window()?.platform === "macos", width);
       case "foot": return this.footer(t, narrow);
-      case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
+      case "agents": return this.agents ? this.agentList(t, narrow, window()?.platform === "macos", width) : div().size_full();
       default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
     }
   }

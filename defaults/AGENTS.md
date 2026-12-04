@@ -191,8 +191,10 @@ the new space's machine and path (with directory browsing on local and remote
 machines, plus the system picker locally), and the sidebar's New Agent button
 opens the New Agent dialog (first message, engine/model/effort, recent setups,
 computer switcher, directory breadcrumbs/browser/recent folders, permission mode
-and optional worktree). Clicking the Spaces or Agents heading collapses that section independently to
-its header (so the other takes the remaining sidebar, or both stay collapsed).
+and optional worktree). When the model list overflows, scrolling over it
+moves only that list. Clicking the Spaces or Agents heading collapses that
+section independently to its header (so the other takes the remaining sidebar,
+or both stay collapsed).
 Under a space with working agents, its row nests only those working-agent tabs
 with each tab's path (other tabs stay in the top tab bar); the space's chevron
 or a click on its row folds them. In Priority mode, Agents sections appear in
@@ -213,8 +215,11 @@ ends that agent permanently.
 
 Under Settings > Look, Pane gaps sets the space between split panes
 (off, 4, 8 or 12), and Sidebar button chooses whether the button folds
-the sidebar to a rail or hides it. Space marks shows each space as a
-color dot or as a colored square with its first letter or leading emoji,
+the sidebar to a rail or hides it. Hide Spaces removes the Spaces section
+from both the expanded sidebar and the rail, leaving Agents to use the
+list area. It does not close any spaces, and turning it off restores the
+previous split and folds. Space marks shows each space as a color dot or
+as a colored square with its first letter or leading emoji,
 also on the rail. Helpers sets whether an agent's helpers start shown or
 folded; a person's own fold per agent is kept across restarts, and a
 helper that needs you always shows. Working tabs sets whether a busy
@@ -224,7 +229,7 @@ lists share the sidebar evenly (Half) or grow with their rows (Fit content),
 leaving the other the rest; a line the person dragged stays where they put it.
 These choices are saved under
 `settings.json`'s `layouts.main` as `pane_gaps`, `sidebar_button`,
-`space_marks`, `helpers`, `working_tabs` and `sidebar_split`. The sidebar
+`hide_spaces`, `space_marks`, `helpers`, `working_tabs` and `sidebar_split`. The sidebar
 remembers its size, and machine groups remember their folds. The Idle section
 remembers whether it is open. Other agent groups fold for the current session.
 

@@ -730,6 +730,29 @@ mod tests {
     }
 
     #[test]
+    fn hide_spaces_leaves_agents_visible_without_overwriting_sidebar_sizes() {
+        use super::super::Size;
+
+        let authored: Node =
+            serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+        let mut clicks = authored.clone();
+        clicks.find_mut("spaces").unwrap().size = Some(Size::Weight { weight: 3.0 });
+        clicks.find_mut("agents").unwrap().size = Some(Size::Px { px: 34.0 });
+
+        let on = authored.resolve_options(&json!({"hide_spaces": true}));
+        let hidden = clicks.project_options(&authored, &on, |_| true).unwrap().tree;
+        assert!(hidden.find("spaces").unwrap().hidden);
+        let agents = hidden.find("agents").unwrap();
+        assert!(!agents.hidden);
+        assert_eq!(agents.size, Some(Size::Weight { weight: 1.0 }));
+
+        let off = authored.resolve_options(&Value::Null);
+        let restored = clicks.project_options(&authored, &off, |_| true).unwrap().tree;
+        assert!(!restored.find("spaces").unwrap().hidden);
+        assert_eq!(restored, clicks);
+    }
+
+    #[test]
     fn a_default_that_hides_a_missing_mod_blocks_switching_it_off() {
         let mut source = layout();
         source["children"][1]["hidden"] = json!(false);

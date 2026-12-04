@@ -789,29 +789,34 @@ export class NewAgentDialog {
         .child(div().text_size(11).text_color(t.dim).child("模型"))
         .child(Input.new(this.modelFilterInput).h(32).px(9).rounded(7).border_1().border_color(t.input)
           .bg(t.background).text_size(12).text_color(t.foreground))
-        .child(v_flex().id("na-model-list").h(isClaude ? 132 : 64).p(3).rounded(7).border_1().border_color(t.border).bg(t.background)
-          .overflow_y_scrollbar().mode("hover").track_scroll(this.modelScroll)
-          .child(h_flex().id("na-model-default").h(28).px(8).gap(6).flex_none().items_center().rounded(6)
-            .when(!this.model, r => r.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-            .on_click((_e, cx) => { this.model = ""; this.modelOpen = false; cx.notify(); })
-            .child(div().flex_1().truncate().text_size(12).text_color(t.foreground).child("跟随模型配置"))
-            .when(Boolean(info.defaultModel) && isClaude, r => r.child(div().flex_none().max_w(180).truncate().text_size(11).text_color(t.dim).child(this.modelDisplayLabel(info.defaultModel))))
-            .when(!this.model, r => r.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent))))
-          .when(Boolean(exactTyped), listEl => listEl.child(
-            h_flex().id("na-model-typed").h(28).px(8).gap(6).flex_none().items_center().rounded(6)
-              .hover(s => s.bg(t.hover)).cursor_pointer()
-              .on_click((_e, cx) => { this.model = this.modelFilter.trim(); this.modelOpen = false; cx.notify(); })
-              .child(div().flex_1().truncate().text_size(12).text_color(t.accent).child(`使用手输模型：${this.modelFilter.trim()}`)),
-          ))
-          .when(isClaude, listEl => listEl.children(options.map((opt, idx) => {
-            const active = this.model === opt.model;
-            return h_flex().id(`na-model-opt-${idx}`).h(28).px(8).gap(6).flex_none().items_center().rounded(6)
-              .when(active, r => r.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-              .on_click((_e, cx) => { this.model = opt.model; this.modelOpen = false; cx.notify(); })
-              .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(opt.label))
-              .when(opt.label !== opt.model, r => r.child(div().flex_none().max_w(160).truncate().text_size(10.5).text_color(t.dim).child(opt.model)))
-              .when(active, r => r.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent)));
-          }))))))
+        .child(v_flex().id("na-model-scroll-boundary").flex_none()
+          // Let the native scroller handle the wheel before stopping it at this wrapper.
+          .on_scroll_wheel((_e, cx) => {
+            if (this.modelScroll.content_size().height > this.modelScroll.viewport_size().height) cx.stop_propagation();
+          })
+          .child(v_flex().id("na-model-list").h(isClaude ? 132 : 64).p(3).rounded(7).border_1().border_color(t.border).bg(t.background)
+            .overflow_y_scrollbar().mode("hover").track_scroll(this.modelScroll)
+            .child(h_flex().id("na-model-default").h(28).px(8).gap(6).flex_none().items_center().rounded(6)
+              .when(!this.model, r => r.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+              .on_click((_e, cx) => { this.model = ""; this.modelOpen = false; cx.notify(); })
+              .child(div().flex_1().truncate().text_size(12).text_color(t.foreground).child("跟随模型配置"))
+              .when(Boolean(info.defaultModel) && isClaude, r => r.child(div().flex_none().max_w(180).truncate().text_size(11).text_color(t.dim).child(this.modelDisplayLabel(info.defaultModel))))
+              .when(!this.model, r => r.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent))))
+            .when(Boolean(exactTyped), listEl => listEl.child(
+              h_flex().id("na-model-typed").h(28).px(8).gap(6).flex_none().items_center().rounded(6)
+                .hover(s => s.bg(t.hover)).cursor_pointer()
+                .on_click((_e, cx) => { this.model = this.modelFilter.trim(); this.modelOpen = false; cx.notify(); })
+                .child(div().flex_1().truncate().text_size(12).text_color(t.accent).child(`使用手输模型：${this.modelFilter.trim()}`)),
+            ))
+            .when(isClaude, listEl => listEl.children(options.map((opt, idx) => {
+              const active = this.model === opt.model;
+              return h_flex().id(`na-model-opt-${idx}`).h(28).px(8).gap(6).flex_none().items_center().rounded(6)
+                .when(active, r => r.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+                .on_click((_e, cx) => { this.model = opt.model; this.modelOpen = false; cx.notify(); })
+                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(opt.label))
+                .when(opt.label !== opt.model, r => r.child(div().flex_none().max_w(160).truncate().text_size(10.5).text_color(t.dim).child(opt.model)))
+                .when(active, r => r.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent)));
+            })))))))
       .when(isClaude, el => el.child(v_flex().gap(6)
         .child(div().text_size(11).text_color(t.dim).child("思考深度"))
         .child(h_flex().gap(6).flex_wrap().children(EFFORT_LEVELS.map(lvl => {

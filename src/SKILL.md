@@ -171,10 +171,12 @@ those files or the generated guide. The app rewrites them on start.
   that same color to round each pane. The focus line and program fill follow
   the curve. A lone pane still rounds when its frame is hidden.
   An enclosing container cover takes precedence.
-- Herdr (`main`) offers Pane gaps, Sidebar button, Space marks and Helpers
-  in Settings > Look.
+- Herdr (`main`) offers Pane gaps, Sidebar button, Hide Spaces, Space marks
+  and Helpers in Settings > Look.
   Pane gaps can be off or 4, 8 or 12 pixels. The sidebar button can fold
-  the sidebar to a narrow rail or hide it. Space marks use colors or letters.
+  the sidebar to a narrow rail or hide it. Hide Spaces leaves only the
+  Agents list in the sidebar without closing any spaces. Space marks use
+  colors or letters.
   Helpers start shown or folded in the agents list, and Herdr remembers your
   own folds.
 - A layout can declare switches and short choices with root `options`.
