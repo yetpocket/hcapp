@@ -12,6 +12,7 @@ import { expandHome, filterDirs, joinPath, listDirectories, parentDir } from "./
 const KNOWN_KEY = "new-menu.agents";
 const RECENTS_KEY = "new-agent.recents";
 const DRAFT_KEY = "new-agent.draft";
+const LAST_MODE_KEY = "new-agent.mode";
 const MAX_RECENTS = 20;
 const MAX_RECENT_CARDS = 3;
 const AGENT_DEBOUNCE_MS = 120;
@@ -114,6 +115,22 @@ export function isCodexAgent(agent) {
   return key === "codex" || key.startsWith("codex-") || cmd === "codex";
 }
 
+export function modesForAgent(agent) {
+  if (isClaudeAgent(agent)) return CLAUDE_MODES;
+  if (isCodexAgent(agent)) return CODEX_MODES;
+  return [];
+}
+
+export function normalizeMode(mode, agent) {
+  if (typeof mode !== "string") return "";
+  return modesForAgent(agent).some(m => m.id === mode) ? mode : "";
+}
+
+function isKnownMode(mode) {
+  return typeof mode === "string"
+    && (CLAUDE_MODES.some(m => m.id === mode) || CODEX_MODES.some(m => m.id === mode));
+}
+
 export function buildAgentArgv(agent, { model = "", mode = "", effort = "" } = {}) {
   const base = Array.isArray(agent?.run) && agent.run.length ? [...agent.run] : ["claude"];
   const m = (model ?? "").trim();
@@ -203,7 +220,7 @@ export class NewAgentDialog {
     this.attachments = [];
     this.agentKey = "";
     this.model = "";
-    this.mode = "";
+    this.mode = this.loadLastMode();
     this.effort = "";
     this.modelOpen = false;
     this.modelFilter = "";
@@ -313,6 +330,20 @@ export class NewAgentDialog {
     } catch {}
   }
 
+  loadLastMode() {
+    if (checking()) return "";
+    const saved = shared(LAST_MODE_KEY);
+    if (typeof saved === "string") return isKnownMode(saved) ? saved : "";
+    const recentMode = this.recents[0]?.mode;
+    if (typeof recentMode === "string") return isKnownMode(recentMode) ? recentMode : "";
+    return "";
+  }
+
+  saveLastMode(mode) {
+    if (checking()) return;
+    setShared(LAST_MODE_KEY, isKnownMode(mode) ? mode : "");
+  }
+
   defaultFolder(machine) {
     const on = machine || null;
     const f = focused();
@@ -367,9 +398,11 @@ export class NewAgentDialog {
   ensureSelectedAgent() {
     const list = this.machineAgents();
     if (!list.length) return;
-    if (this.agentKey && list.some(a => a.key === this.agentKey)) return;
-    const pick = list.find(a => a.installed && isClaudeAgent(a)) ?? list.find(a => a.installed) ?? list[0];
-    if (pick) this.agentKey = pick.key;
+    if (!this.agentKey || !list.some(a => a.key === this.agentKey)) {
+      const pick = list.find(a => a.installed && isClaudeAgent(a)) ?? list.find(a => a.installed) ?? list[0];
+      if (pick) this.agentKey = pick.key;
+    }
+    this.mode = normalizeMode(this.mode, this.selectedAgent());
   }
 
   claudeInfo() {
@@ -665,6 +698,7 @@ export class NewAgentDialog {
           effort: this.effort,
         };
         this.saveRecents(recordSetup(this.recents, setup));
+        if (modesForAgent(agent).length) this.saveLastMode(this.mode);
         this.saveDraft("");
 
         const ps = panes();
@@ -742,6 +776,8 @@ export class NewAgentDialog {
                 this.model = "";
                 this.mode = "";
                 this.effort = "";
+              } else {
+                this.mode = normalizeMode(this.mode, a);
               }
               this.pickedRecent = "";
               cx.notify();
@@ -815,7 +851,7 @@ export class NewAgentDialog {
     const crumbs = breadcrumbs(this.currentDir);
     const up = parentDir(this.currentDir);
     const recentDirs = this.dirTab === "recent" ? this.recentFolders() : [];
-    const modes = isClaude ? CLAUDE_MODES : isCodex ? CODEX_MODES : [];
+    const modes = modesForAgent(agent);
 
     const footerButton = (id, text, primary, disabled, action) => h_flex().id(id).h(34).px(16).items_center().justify_center().rounded(9)
       .border_1().border_color(primary ? t.solid : t.border)
@@ -1056,7 +1092,7 @@ export class NewAgentDialog {
                   .text_size(12).when(active, x => x.font_medium())
                   .text_color(m.bypass && active ? t.blocked : active ? t.foreground : t.muted)
                   .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-                  .on_click((_e, cx) => { this.mode = m.id; this.pickedRecent = ""; cx.notify(); })
+                  .on_click((_e, cx) => { this.mode = m.id; this.saveLastMode(m.id); this.pickedRecent = ""; cx.notify(); })
                   .child(m.bypass ? `⚠ ${m.title}` : m.title);
               })))
               .child(div().text_size(11).text_color(this.mode === "bypassPermissions" ? t.blocked : t.dim)

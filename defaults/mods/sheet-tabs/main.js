@@ -175,6 +175,10 @@ export default class Tabs extends View {
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
+    const workModeNode = findNode(root, "work-mode");
+    const hasWorkMode = Boolean(workModeNode);
+    const workMode = workModeNode?.active ?? "chat";
+    const inChat = hasWorkMode && workMode === "chat";
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
@@ -185,12 +189,17 @@ export default class Tabs extends View {
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
-    // Keep room for the active tab before giving any of it to the panels.
+    // Keep room for the active tab before giving any of it to the mode toggle and panels.
     const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
     const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes").length * 32;
-    const panelLabels = tabRoom >= 110 + panelWidths;
+    const modeFullWidth = hasWorkMode ? 154 : 0;
+    const modeIconWidth = hasWorkMode ? 62 : 0;
+    const panelLabels = tabRoom >= 110 + panelWidths + modeFullWidth;
+    const modeLabels = hasWorkMode && (panelLabels || tabRoom >= 110 + modeFullWidth + iconWidths);
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
-    const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
+    const modeIcons = hasWorkMode && (modeLabels || tabRoom >= 90 + modeIconWidth);
+    const modeUsed = modeLabels ? modeFullWidth : modeIcons ? modeIconWidth : 0;
+    const tabWidth = tabRoom - modeUsed - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
     const narrowTab = tabWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -200,7 +209,9 @@ export default class Tabs extends View {
     // A full-screen program that paints its own background (black, say) fills the sheet under the
     // active tab: the tab takes that color too, so it still reads as part of the sheet.
     const onSheet = allPanes.filter(p => p.tab === selected);
-    const sheetColor = (onSheet.find(p => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
+    const sheetColor = inChat
+      ? null
+      : (onSheet.find(p => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
     const sheetInk = sheetColor && inkOn(sheetColor);
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const foot = side => svg(`mods/sheet-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
@@ -250,6 +261,26 @@ export default class Tabs extends View {
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     };
+    const modeToggle = () => {
+      const seg = (child, label, icon) => {
+        const on = workMode === child;
+        return h_flex().id(`mode-${child}`).h(24).px(modeLabels ? 9 : 7).gap(5).flex_none().items_center().rounded(6)
+          .cursor_pointer().accessibility_label(label).when(!modeLabels, el => el.tooltip(label))
+          .text_size(12).when(on, el => el.bg(t.background).font_medium().text_color(t.foreground))
+          .when(!on, el => el.text_color(t.muted).hover(s => s.text_color(t.foreground)))
+          .on_mouse_down("left", stop)
+          .on_click(() => {
+            run("layout.select", { stack: "work-mode", child });
+            setShared("work.mode", child);
+          })
+          .child(svg(icon).size(13))
+          .when(modeLabels, el => el.child(label));
+      };
+      return h_flex().id("work-mode-toggle").h(28).p(2).gap(2).mr(6).flex_none().items_center().rounded(8)
+        .bg(t.raised).border(1).border_color(t.border)
+        .child(seg("chat", "Chat", "mods/chat/chat.svg"))
+        .child(seg("main", "Terminal", "mods/chat/terminal.svg"));
+    };
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
@@ -275,6 +306,7 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+        .when(modeIcons, el => el.child(modeToggle()))
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()

@@ -98,7 +98,16 @@ fn initial_pane_size(cx: &mut gpui::TestAppContext) {
             "header": {"height": 23, "content": {"mod": "size-probe"}}
         }}
     });
-    let main: serde_json::Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    let mut main: serde_json::Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    fn select_terminal_mode(node: &mut serde_json::Value) {
+        if node.get("id").and_then(|v| v.as_str()) == Some("work-mode") {
+            node["active"] = json!("main");
+        }
+        if let Some(children) = node.get_mut("children").and_then(|v| v.as_array_mut()) {
+            for child in children { select_terminal_mode(child); }
+        }
+    }
+    select_terminal_mode(&mut main);
     let (view, cx) = open_window(cx, "size-probe", "export default () => null;", plain.clone());
     for (label, layout, steps) in [
         ("lone", plain.clone(), vec![]),
@@ -172,6 +181,15 @@ fn hidden_tabs_follow(cx: &mut gpui::TestAppContext) {
     use gpui::{px, size};
     if !running_alone("hidden_tabs_follow") { return; }
     let mut main: serde_json::Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    fn select_terminal_mode(node: &mut serde_json::Value) {
+        if node.get("id").and_then(|v| v.as_str()) == Some("work-mode") {
+            node["active"] = serde_json::json!("main");
+        }
+        if let Some(children) = node.get_mut("children").and_then(|v| v.as_array_mut()) {
+            for child in children { select_terminal_mode(child); }
+        }
+    }
+    select_terminal_mode(&mut main);
     main["options"] = serde_json::json!({"gap":{"kind":"switch","label":"Wide gap","default":false,
         "set":{"on":{"main":{"content":{"pane":{"gap":120}}}}}}});
     main["children"].as_array_mut().unwrap().push(serde_json::json!({

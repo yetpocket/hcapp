@@ -1,0 +1,599 @@
+// Bidirectional sync helpers between Herdr's Chat view and a live terminal
+// running Claude Code, Codex, or a plain shell via herdr-core (`hc`).
+
+import { isImagePath } from "./providers.js";
+
+export function shellQuote(str, isFish = false) {
+  const s = String(str ?? "");
+  if (isFish) {
+    return `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+  }
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+export function isFishShell(termInfo) {
+  if (!termInfo) return false;
+  if (termInfo.program?.key === "fish") return true;
+  const argv0 = String(termInfo.argv?.[0] ?? "");
+  const fgName = String(termInfo.foreground?.name ?? "");
+  return /(?:^|\/)fish$/.test(argv0) || fgName === "fish";
+}
+
+export function detectTerminalProvider(termInfo) {
+  if (!termInfo) return null;
+  const app = String(termInfo.report?.app ?? "").toLowerCase();
+  const progKey = String(termInfo.program?.key ?? "").toLowerCase();
+  const progName = String(termInfo.program?.name ?? "").toLowerCase();
+  const fgName = String(termInfo.foreground?.name ?? "").toLowerCase();
+  const fgArgv = Array.isArray(termInfo.foreground?.argv)
+    ? termInfo.foreground.argv.join(" ").toLowerCase()
+    : "";
+  const argv = Array.isArray(termInfo.argv) ? termInfo.argv.join(" ").toLowerCase() : "";
+
+  if (
+    app.includes("claude") ||
+    progKey === "claude" ||
+    progName.includes("claude") ||
+    /(?:^|\/|\s)claude(?:\s|$)/.test(fgName) ||
+    /(?:^|\/|\s)claude(?:\s|$)/.test(fgArgv)
+  ) {
+    return "claude";
+  }
+  if (
+    app.includes("codex") ||
+    progKey === "codex" ||
+    progName.includes("codex") ||
+    /(?:^|\/|\s)codex(?:\s|$)/.test(fgName) ||
+    /(?:^|\/|\s)codex(?:\s|$)/.test(fgArgv)
+  ) {
+    return "codex";
+  }
+  if (termInfo.status && termInfo.program?.agent) {
+    return "agent";
+  }
+  if (termInfo.status && /(?:^|\/|\s)claude(?:\s|$)/.test(argv)) return "claude";
+  if (termInfo.status && /(?:^|\/|\s)codex(?:\s|$)/.test(argv)) return "codex";
+  return null;
+}
+
+export function formatPromptForTerminal(prompt, attachments = []) {
+  const files = Array.isArray(attachments)
+    ? attachments.filter(p => typeof p === "string" && p.trim())
+    : [];
+  const trimmed = String(prompt ?? "").trim();
+  if (!files.length) return trimmed;
+  const prefix = files.map(f => `[Attached file: ${f}]`).join("\n");
+  return trimmed ? `${prefix}\n\n${trimmed}` : prefix;
+}
+
+export function buildInteractiveLaunchCommand({
+  provider = "claude",
+  model = "",
+  effort = "",
+  permissionMode = "acceptEdits",
+  prompt = "",
+  attachments = [],
+  isFish = false,
+}) {
+  const q = s => shellQuote(s, isFish);
+  const files = Array.isArray(attachments)
+    ? attachments.filter(p => typeof p === "string" && p.trim())
+    : [];
+  const trimmed = String(prompt ?? "").trim();
+
+  if (provider === "codex") {
+    const images = files.filter(isImagePath);
+    const otherFiles = files.filter(f => !isImagePath(f));
+    const parts = ["codex", "--no-daemon"];
+    if (model) parts.push("-m", q(model));
+    if (effort) parts.push("-c", q(`model_reasoning_effort="${effort}"`));
+    if (permissionMode === "bypassPermissions") {
+      parts.push("--dangerously-bypass-approvals-and-sandbox");
+    } else if (permissionMode === "acceptEdits") {
+      parts.push("--full-auto");
+    } else if (permissionMode === "plan") {
+      parts.push("-s", "read-only");
+    }
+    for (const img of images) {
+      parts.push("-i", q(img));
+    }
+    const text = formatPromptForTerminal(trimmed, otherFiles);
+    if (text) parts.push(q(text));
+    return parts.join(" ");
+  }
+
+  // Claude Code interactive CLI
+  const parts = ["claude"];
+  if (model) parts.push("--model", q(model));
+  if (effort) parts.push("--effort", q(effort));
+  if (permissionMode === "bypassPermissions") {
+    parts.push("--dangerously-skip-permissions");
+  } else if (permissionMode && permissionMode !== "default") {
+    parts.push("--permission-mode", q(permissionMode));
+  }
+  const text = formatPromptForTerminal(trimmed, files);
+  if (text) parts.push(q(text));
+  return parts.join(" ");
+}
+
+function truncateText(text, max = 1200) {
+  const s = String(text ?? "");
+  return s.length > max ? `${s.slice(0, max)}\n…` : s;
+}
+
+function summarizeToolInput(name, input) {
+  if (!input || typeof input !== "object") return "";
+  if (typeof input.command === "string") return input.command.slice(0, 120);
+  if (typeof input.file_path === "string") return input.file_path;
+  if (typeof input.path === "string") return input.path;
+  if (typeof input.pattern === "string") return input.pattern;
+  if (typeof input.query === "string") return input.query;
+  if (typeof input.url === "string") return input.url;
+  if (typeof input.description === "string") return input.description.slice(0, 100);
+  const firstStr = Object.values(input).find(v => typeof v === "string" && v.trim());
+  return typeof firstStr === "string" ? firstStr.slice(0, 100) : "";
+}
+
+function extractTextContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map(part => {
+        if (typeof part === "string") return part;
+        if (part && typeof part.text === "string") return part.text;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+function cleanUserText(raw) {
+  let s = String(raw ?? "");
+  // Strip Claude Code internal wrapper tags that are not user-typed text.
+  s = s.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "");
+  s = s.replace(/<local-command-caveat>[\s\S]*?<\/local-command-caveat>/g, "");
+  s = s.replace(/<local-command-stdout>[\s\S]*?<\/local-command-stdout>/g, "");
+  s = s.replace(/<local-command-stderr>[\s\S]*?<\/local-command-stderr>/g, "");
+  s = s.replace(/<command-name>[\s\S]*?<\/command-name>/g, "");
+  s = s.replace(/<command-message>[\s\S]*?<\/command-message>/g, "");
+  s = s.replace(/<command-args>[\s\S]*?<\/command-args>/g, "");
+  return s.trim();
+}
+
+function parseTimestamp(ts) {
+  if (typeof ts === "number" && Number.isFinite(ts)) return ts;
+  if (typeof ts === "string" && ts) {
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+export function createTranscriptState(provider = "claude") {
+  return {
+    provider,
+    model: null,
+    messages: [],
+    _assistant: null,
+    _toolById: new Map(),
+    _seenUuids: new Set(),
+    _seq: 0,
+  };
+}
+
+export function appendClaudeTranscriptLines(state, chunk) {
+  if (!chunk || typeof chunk !== "string") return false;
+  let changed = false;
+
+  for (const rawLine of chunk.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.startsWith("{")) continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== "object") continue;
+    if (obj.isMeta) continue;
+    if (typeof obj.uuid === "string" && obj.uuid) {
+      if (state._seenUuids.has(obj.uuid)) continue;
+      state._seenUuids.add(obj.uuid);
+    }
+
+    const type = obj.type;
+    if (type !== "user" && type !== "assistant") continue;
+    const msg = obj.message;
+    if (!msg || typeof msg !== "object") continue;
+    const at = parseTimestamp(obj.timestamp);
+    const content = msg.content;
+
+    if (type === "user") {
+      if (typeof content === "string") {
+        const text = cleanUserText(content);
+        if (!text) continue;
+        state.messages.push({
+          id: obj.uuid || `tu-${++state._seq}`,
+          role: "user",
+          text,
+          attachments: [],
+          at,
+        });
+        state._assistant = null;
+        changed = true;
+        continue;
+      }
+      if (Array.isArray(content)) {
+        const userTextParts = [];
+        for (const block of content) {
+          if (!block || typeof block !== "object") continue;
+          if (block.type === "tool_result" && block.tool_use_id) {
+            const item = state._toolById.get(block.tool_use_id);
+            if (item) {
+              item.status = block.is_error ? "error" : "done";
+              item.output = truncateText(extractTextContent(block.content));
+              changed = true;
+            }
+          } else if (block.type === "text" && typeof block.text === "string") {
+            const cleaned = cleanUserText(block.text);
+            if (cleaned && !/^\[Image: source: /.test(cleaned)) {
+              userTextParts.push(cleaned);
+            }
+          }
+        }
+        const combined = userTextParts.join("\n").trim();
+        if (combined) {
+          state.messages.push({
+            id: obj.uuid || `tu-${++state._seq}`,
+            role: "user",
+            text: combined,
+            attachments: [],
+            at,
+          });
+          state._assistant = null;
+          changed = true;
+        }
+      }
+      continue;
+    }
+
+    // type === "assistant"
+    const model = typeof msg.model === "string" && msg.model && msg.model !== "<synthetic>"
+      ? msg.model
+      : null;
+    if (model) state.model = model;
+
+    const blocks = Array.isArray(content)
+      ? content
+      : typeof content === "string" && content.trim()
+        ? [{ type: "text", text: content }]
+        : [];
+    if (!blocks.length) continue;
+
+    let addedContent = false;
+    const ensureAssistant = () => {
+      if (!state._assistant) {
+        state._assistant = {
+          id: obj.uuid || `ta-${++state._seq}`,
+          role: "assistant",
+          text: "",
+          work: [],
+          error: null,
+          streaming: false,
+          provider: "claude",
+          model: model || state.model || "",
+          at,
+          durationMs: 0,
+        };
+        state.messages.push(state._assistant);
+      } else {
+        if (model) state._assistant.model = model;
+        state._assistant.at = at;
+      }
+      return state._assistant;
+    };
+
+    for (const block of blocks) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "thinking") {
+        const thinking = String(block.thinking ?? "").trim();
+        if (!thinking) continue;
+        const turn = ensureAssistant();
+        turn.work.push({
+          id: `think-${++state._seq}`,
+          kind: "thinking",
+          title: "Thinking",
+          detail: truncateText(thinking, 900),
+          output: "",
+          status: "done",
+        });
+        addedContent = true;
+      } else if (block.type === "tool_use") {
+        const turn = ensureAssistant();
+        const id = block.id || `tool-${++state._seq}`;
+        let item = state._toolById.get(id);
+        if (!item) {
+          item = {
+            id,
+            kind: "tool",
+            title: block.name || "Tool",
+            detail: summarizeToolInput(block.name, block.input),
+            output: "",
+            status: "running",
+          };
+          state._toolById.set(id, item);
+          turn.work.push(item);
+        } else {
+          item.detail = summarizeToolInput(block.name, block.input) || item.detail;
+        }
+        addedContent = true;
+      } else if (block.type === "text") {
+        const text = String(block.text ?? "").trim();
+        if (!text) continue;
+        const turn = ensureAssistant();
+        if (!turn.text) {
+          turn.text = text;
+        } else if (!turn.text.endsWith(text)) {
+          turn.text = `${turn.text}\n\n${text}`;
+        }
+        addedContent = true;
+      }
+    }
+    if (addedContent) changed = true;
+  }
+
+  return changed;
+}
+
+function isCodexSystemPreamble(text) {
+  const t = text.trim();
+  return (
+    t.startsWith("# AGENTS.md instructions") ||
+    t.startsWith("<environment_context>") ||
+    t.startsWith("<permissions instructions>") ||
+    t.startsWith("<INSTRUCTIONS>")
+  );
+}
+
+export function appendCodexTranscriptLines(state, chunk) {
+  if (!chunk || typeof chunk !== "string") return false;
+  let changed = false;
+
+  for (const rawLine of chunk.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.startsWith("{")) continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== "object") continue;
+    const at = parseTimestamp(obj.timestamp);
+    const p = obj.payload;
+
+    if (obj.type === "turn_context" && p && typeof p.model === "string" && p.model) {
+      state.model = p.model;
+      continue;
+    }
+
+    if (obj.type !== "response_item" || !p || typeof p !== "object") continue;
+
+    if (p.type === "message" && p.role === "user") {
+      const parts = Array.isArray(p.content) ? p.content : [];
+      const text = parts
+        .filter(c => c && (c.type === "input_text" || c.type === "text") && typeof c.text === "string")
+        .map(c => c.text)
+        .join("\n")
+        .trim();
+      if (!text || isCodexSystemPreamble(text)) continue;
+      state.messages.push({
+        id: p.id || `cu-${++state._seq}`,
+        role: "user",
+        text,
+        attachments: [],
+        at,
+      });
+      state._assistant = null;
+      changed = true;
+      continue;
+    }
+
+    const ensureAssistant = () => {
+      if (!state._assistant) {
+        state._assistant = {
+          id: p.id || `ca-${++state._seq}`,
+          role: "assistant",
+          text: "",
+          work: [],
+          error: null,
+          streaming: false,
+          provider: "codex",
+          model: state.model || "codex",
+          at,
+          durationMs: 0,
+        };
+        state.messages.push(state._assistant);
+      } else {
+        if (state.model) state._assistant.model = state.model;
+        state._assistant.at = at;
+      }
+      return state._assistant;
+    };
+
+    if (p.type === "message" && p.role === "assistant") {
+      const parts = Array.isArray(p.content) ? p.content : [];
+      const text = parts
+        .filter(c => c && (c.type === "output_text" || c.type === "text") && typeof c.text === "string")
+        .map(c => c.text)
+        .join("\n")
+        .trim();
+      if (!text) continue;
+      const turn = ensureAssistant();
+      if (!turn.text) turn.text = text;
+      else if (!turn.text.endsWith(text)) turn.text = `${turn.text}\n\n${text}`;
+      changed = true;
+    } else if (p.type === "function_call" || p.type === "custom_tool_call") {
+      const turn = ensureAssistant();
+      const id = p.call_id || p.id || `ctool-${++state._seq}`;
+      let detail = "";
+      try {
+        const parsed = typeof p.arguments === "string" ? JSON.parse(p.arguments) : p.arguments;
+        detail = summarizeToolInput(p.name, parsed);
+      } catch {
+        detail = String(p.arguments ?? p.input ?? "").slice(0, 120);
+      }
+      const item = {
+        id,
+        kind: "tool",
+        title: p.name || "Tool",
+        detail,
+        output: "",
+        status: "running",
+      };
+      state._toolById.set(id, item);
+      turn.work.push(item);
+      changed = true;
+    } else if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
+      const item = p.call_id ? state._toolById.get(p.call_id) : null;
+      if (item) {
+        item.status = "done";
+        item.output = truncateText(typeof p.output === "string" ? p.output : JSON.stringify(p.output ?? ""));
+        changed = true;
+      }
+    } else if (p.type === "reasoning") {
+      const summary = Array.isArray(p.summary)
+        ? p.summary.map(s => s?.text ?? "").filter(Boolean).join("\n").trim()
+        : "";
+      if (summary) {
+        const turn = ensureAssistant();
+        turn.work.push({
+          id: `creason-${++state._seq}`,
+          kind: "thinking",
+          title: "Reasoning",
+          detail: truncateText(summary, 900),
+          output: "",
+          status: "done",
+        });
+        changed = true;
+      }
+    }
+  }
+
+  return changed;
+}
+
+// POSIX shell script run via `exec("sh", ["-c", SESSION_POLL_SCRIPT, "sh", pid, cwd, hintPath, byteOffset, providerHint], { on: machine })`.
+// Resolves the live Claude Code or Codex transcript file for a terminal PID and returns only new bytes.
+export const SESSION_POLL_SCRIPT = `
+pid="$1"
+cwd="$2"
+hint="$3"
+offset="\${4:-0}"
+prov_hint="$5"
+
+file=""
+provider=""
+session_id=""
+
+# 1. Walk descendant PIDs of the terminal's PTY process to find a live Claude Code session.
+if [ -n "$pid" ] && [ -d "$HOME/.claude/sessions" ]; then
+  pids=$(ps -eo pid=,ppid= 2>/dev/null | awk -v root="$pid" '
+    { children[$2] = children[$2] " " $1 }
+    END {
+      q[1] = root; h = 1; t = 1
+      while (h <= t) {
+        cur = q[h++]
+        print cur
+        n = split(children[cur], arr, " ")
+        for (i = 1; i <= n; i++) if (arr[i] != "") q[++t] = arr[i]
+      }
+    }
+  ')
+  for p in $pids; do
+    sf="$HOME/.claude/sessions/$p.json"
+    if [ -f "$sf" ]; then
+      sid=$(sed -n 's/.*"sessionId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$sf" | head -n 1)
+      scwd=$(sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$sf" | head -n 1)
+      if [ -n "$sid" ]; then
+        session_id="$sid"
+        provider="claude"
+        if [ -n "$scwd" ]; then
+          enc=$(printf '%s' "$scwd" | sed 's/[^a-zA-Z0-9-]/-/g')
+          cand="$HOME/.claude/projects/$enc/$sid.jsonl"
+          if [ -f "$cand" ]; then file="$cand"; fi
+        fi
+        if [ -z "$file" ]; then
+          for cand in "$HOME/.claude/projects"/*/"$sid.jsonl"; do
+            if [ -f "$cand" ]; then file="$cand"; break; fi
+          done
+        fi
+        break
+      fi
+    fi
+  done
+fi
+
+# 2. For Codex terminals, check open rollout JSONL files via lsof or /proc.
+if [ -z "$file" ] && [ "$prov_hint" = "codex" ] && [ -n "$pid" ]; then
+  pids=$(ps -eo pid=,ppid= 2>/dev/null | awk -v root="$pid" '
+    { children[$2] = children[$2] " " $1 }
+    END {
+      q[1] = root; h = 1; t = 1
+      while (h <= t) {
+        cur = q[h++]
+        print cur
+        n = split(children[cur], arr, " ")
+        for (i = 1; i <= n; i++) if (arr[i] != "") q[++t] = arr[i]
+      }
+    }
+  ')
+  for p in $pids; do
+    if [ -d "/proc/$p/fd" ]; then
+      cand=$(readlink "/proc/$p/fd"/* 2>/dev/null | grep '/\\.codex/sessions/.*\\.jsonl$' | tail -n 1)
+    elif command -v lsof >/dev/null 2>&1; then
+      cand=$(lsof -p "$p" -Fn 2>/dev/null | sed -n 's/^n//p' | grep '/\\.codex/sessions/.*\\.jsonl$' | tail -n 1)
+    else
+      cand=""
+    fi
+    if [ -n "$cand" ] && [ -f "$cand" ]; then
+      file="$cand"
+      provider="codex"
+      session_id=$(basename "$cand" .jsonl)
+      break
+    fi
+  done
+fi
+
+# 3. If the previously bound file still exists (e.g. agent exited to shell), keep reading it.
+if [ -z "$file" ] && [ -n "$hint" ] && [ -f "$hint" ]; then
+  file="$hint"
+  provider="\${prov_hint:-claude}"
+  session_id=$(basename "$hint" .jsonl)
+fi
+
+if [ -z "$file" ] || [ ! -f "$file" ]; then
+  printf 'NONE\\n'
+  exit 0
+fi
+
+size=$(wc -c < "$file" | tr -d '[:space:]')
+if [ "$file" = "$hint" ] && [ "$size" = "$offset" ]; then
+  printf 'UNCHANGED\\n'
+  exit 0
+fi
+
+if [ "$file" = "$hint" ] && [ "$offset" -gt 0 ] && [ "$size" -gt "$offset" ]; then
+  printf 'DELTA\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
+  tail -c +$((offset + 1)) "$file"
+else
+  printf 'FULL\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
+  if [ "$size" -gt 2500000 ]; then
+    tail -c 2500000 "$file" | sed '1d'
+  else
+    cat "$file"
+  fi
+fi
+`;

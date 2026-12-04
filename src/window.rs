@@ -572,6 +572,7 @@ pub struct AppWindow {
     /// Whether the last sync showed the tab, to hand it the keyboard back when a stack shows it again.
     tab_shown: bool,
     pane_history: Vec<String>,
+    agent_history: AgentHistory,
     window_active: bool,
     /// The system's appearance; a layout with a light and a dark theme follows it.
     system_dark: bool,
@@ -691,6 +692,7 @@ impl AppWindow {
             window_terminal: None,
             tab_shown: true,
             pane_history: Vec::new(),
+            agent_history: AgentHistory::default(),
             window_active: true,
             system_dark: is_dark(window.appearance()),
             file_events,
@@ -1685,6 +1687,76 @@ impl AppWindow {
         self.agent = Some(addr.to_owned());
     }
 
+    /// The currently focused agent, for mouse Back/Forward history.
+    fn active_agent(&self) -> Option<String> {
+        if self.shows_agent() {
+            return self.shown_agent();
+        }
+        if let Some(block) = terminal_block(self.shown_chrome(), self.focused_pane.as_deref()) {
+            return block.terminal().filter(|a| self.model.status(a).is_some()).map(str::to_owned);
+        }
+        self.model
+            .focused_pane()
+            .and_then(|p| self.model.address_of(&p))
+            .filter(|a| self.model.status(a).is_some())
+    }
+
+    fn is_navigable_agent(&self, addr: &str) -> bool {
+        (self.model.pane_of(addr).is_some() && self.model.status(addr).is_some())
+            || (self.shows_agent() && self.live.contains_key(addr))
+            || (self.model.status(addr).is_some()
+                && self.shown_chrome().visible_blocks().iter().any(|n| n.terminal() == Some(addr)))
+    }
+
+    fn prune_agent_history(&mut self) {
+        let mut history = std::mem::take(&mut self.agent_history);
+        history.prune(|a| self.is_navigable_agent(a));
+        self.agent_history = history;
+    }
+
+    fn record_agent_history(&mut self) {
+        self.prune_agent_history();
+        if let Some(addr) = self.active_agent() {
+            self.agent_history.record(&addr);
+        }
+    }
+
+    /// Switches to the previous or next visited agent via mouse Back/Forward buttons.
+    fn navigate_agent_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.iter().any(|o| o.kind.modal_keys()) {
+            return;
+        }
+        self.prune_agent_history();
+        let current = self.active_agent();
+        let Some(addr) = self.agent_history.step(forward, current.as_deref()) else {
+            return;
+        };
+        if let Some(p) = self.model.pane_of(&addr) {
+            self.focused_block = None;
+            self.swapped.remove(&p);
+            self.focus_agent(&addr);
+            self.sync(window, cx);
+            return;
+        }
+        if !self.shows_agent()
+            && let Some(block) = self.shown_chrome().visible_blocks().into_iter().find(|n| n.terminal() == Some(addr.as_str()))
+        {
+            let id = block.id.clone();
+            self.focused_block = None;
+            self.focused_pane = Some(id.clone());
+            self.synced_model_pane = self.model.focused_pane();
+            if let Some(f) = self.pane_focus(&id, cx) {
+                f.focus(window, cx);
+            }
+            self.publish(cx);
+            cx.notify();
+            return;
+        }
+        self.focused_block = None;
+        self.focus_agent(&addr);
+        self.sync(window, cx);
+    }
+
     /// The parent chain's top: the agent a sub-agent belongs to in the agent order.
     fn root_agent(&self, addr: &str) -> String {
         let mut cur = addr.to_owned();
@@ -2152,6 +2224,7 @@ impl AppWindow {
     }
 
     fn publish_model(&mut self, cx: &mut Context<Self>) {
+        self.record_agent_history();
         self.sync_terminal_padding(cx);
         let m = &self.model;
         let home = home();
@@ -5168,7 +5241,10 @@ impl AppWindow {
                     let id = n.id.clone();
                     div()
                         .size_full()
-                        .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                        .on_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if matches!(ev.button, MouseButton::Navigate(_)) {
+                                return;
+                            }
                             // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
                             if this.focused_pane.as_deref() != Some(id.as_str())
                                 && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
@@ -5256,7 +5332,10 @@ impl AppWindow {
                 .key_context(key_context("Mod", "mod", &inst.name))
                 .when(in_pane, |d| {
                     let id = slot.to_owned();
-                    d.on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                    d.on_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        if matches!(ev.button, MouseButton::Navigate(_)) {
+                            return;
+                        }
                         if this.focused_pane.as_deref() != Some(id.as_str()) {
                             this.model.focus_pane(&id);
                             this.focused_pane = Some(id.clone());
@@ -5269,7 +5348,10 @@ impl AppWindow {
                 // Bare layout clicks leave the keyboard with the pane, but an input
                 // or other focusable control owns the keyboard once it takes focus.
                 .when(!in_overlay && !in_pane, |d| {
-                    d.capture_any_mouse_down(cx.listener(|_, _, window, cx| {
+                    d.capture_any_mouse_down(cx.listener(|_, ev: &MouseDownEvent, window, cx| {
+                        if matches!(ev.button, MouseButton::Navigate(_)) {
+                            return;
+                        }
                         cx.defer_in(window, |this, window, cx| this.refocus_pane(window, cx));
                     }))
                 })
@@ -5769,6 +5851,73 @@ pub(crate) fn cached<V: Render>(view: &Entity<V>) -> AnyElement {
 pub(crate) fn shown_terminal(view: &Entity<TerminalView>, cx: &App) -> AnyElement {
     view.read(cx).mark_shown();
     cached(view)
+}
+
+const MAX_AGENT_HISTORY: usize = 64;
+
+/// Browser-like back/forward visit history of focused agents.
+#[derive(Debug, Default)]
+struct AgentHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+}
+
+impl AgentHistory {
+    fn record(&mut self, addr: &str) {
+        if let Some(cursor) = self.cursor {
+            if self.entries.get(cursor).map(String::as_str) == Some(addr) {
+                return;
+            }
+            self.entries.truncate(cursor + 1);
+        } else {
+            self.entries.clear();
+        }
+        self.entries.push(addr.to_owned());
+        if self.entries.len() > MAX_AGENT_HISTORY {
+            let overflow = self.entries.len() - MAX_AGENT_HISTORY;
+            self.entries.drain(..overflow);
+        }
+        self.cursor = Some(self.entries.len() - 1);
+    }
+
+    fn prune(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let Some(old_cursor) = self.cursor else {
+            self.entries.clear();
+            return;
+        };
+        let mut next: Vec<String> = Vec::with_capacity(self.entries.len());
+        let mut new_cursor: Option<usize> = None;
+        for (i, addr) in self.entries.drain(..).enumerate() {
+            if !keep(&addr) {
+                continue;
+            }
+            let pos = if next.last().map(String::as_str) == Some(addr.as_str()) {
+                next.len() - 1
+            } else {
+                next.push(addr);
+                next.len() - 1
+            };
+            if i <= old_cursor {
+                new_cursor = Some(pos);
+            }
+        }
+        self.entries = next;
+        self.cursor = if self.entries.is_empty() { None } else { Some(new_cursor.unwrap_or(0)) };
+    }
+
+    fn step(&mut self, forward: bool, current: Option<&str>) -> Option<String> {
+        let cursor = self.cursor?;
+        let at_cursor = self.entries.get(cursor).map(String::as_str);
+        let next = if forward {
+            (cursor + 1 < self.entries.len()).then_some(cursor + 1)
+        } else if current.is_some() && current == at_cursor {
+            cursor.checked_sub(1)
+        } else {
+            Some(cursor)
+        }?;
+        self.cursor = Some(next);
+        self.entries.get(next).cloned()
+    }
 }
 
 fn remember_pane(history: &mut Vec<String>, id: &str) {
@@ -6338,6 +6487,12 @@ impl Render for AppWindow {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer = ev.position))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, window, cx| {
+                this.navigate_agent_history(false, window, cx);
+            }))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, window, cx| {
+                this.navigate_agent_history(true, window, cx);
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 this.drag_window(ev, window);
                 if this.drag.is_none() {
@@ -6429,6 +6584,55 @@ mod tests {
 
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn agent_history_back_and_forward_navigation() {
+        let mut h = super::AgentHistory::default();
+        assert_eq!(h.step(false, None), None);
+        assert_eq!(h.step(true, None), None);
+
+        h.record("a1");
+        h.record("a1"); // duplicate consecutive visit is ignored
+        h.record("a2");
+        h.record("a3");
+        assert_eq!(h.step(false, Some("a3")).as_deref(), Some("a2"));
+        assert_eq!(h.step(false, Some("a2")).as_deref(), Some("a1"));
+        assert_eq!(h.step(false, Some("a1")), None);
+        assert_eq!(h.step(true, Some("a1")).as_deref(), Some("a2"));
+        assert_eq!(h.step(true, Some("a2")).as_deref(), Some("a3"));
+        assert_eq!(h.step(true, Some("a3")), None);
+
+        // Visiting a new agent after going back truncates forward entries.
+        assert_eq!(h.step(false, Some("a3")).as_deref(), Some("a2"));
+        assert_eq!(h.step(false, Some("a2")).as_deref(), Some("a1"));
+        h.record("a4");
+        assert_eq!(h.step(true, Some("a4")), None);
+        assert_eq!(h.step(false, Some("a4")).as_deref(), Some("a1"));
+        assert_eq!(h.step(true, Some("a1")).as_deref(), Some("a4"));
+
+        // Leaving to a non-agent pane: Back returns to the last visited agent, then older ones.
+        assert_eq!(h.step(false, None).as_deref(), Some("a4"));
+        assert_eq!(h.step(false, Some("a4")).as_deref(), Some("a1"));
+
+        // Pruning dead agents collapses newly adjacent duplicates.
+        let mut h2 = super::AgentHistory::default();
+        h2.record("a1");
+        h2.record("a2");
+        h2.record("a1");
+        h2.prune(|a| a != "a2");
+        assert_eq!(h2.step(false, Some("a1")), None);
+        assert_eq!(h2.step(true, Some("a1")), None);
+
+        // Pruning the active cursor entry preserves surrounding back/forward order.
+        let mut h3 = super::AgentHistory::default();
+        h3.record("a1");
+        h3.record("a2");
+        h3.record("a3");
+        assert_eq!(h3.step(false, Some("a3")).as_deref(), Some("a2"));
+        h3.prune(|a| a != "a2");
+        assert_eq!(h3.step(false, None).as_deref(), Some("a1"));
+        assert_eq!(h3.step(true, Some("a1")).as_deref(), Some("a3"));
+    }
 
     #[test]
     fn an_agents_task_note_names_its_toast_and_its_summary_says_where_it_stands() {
@@ -8340,6 +8544,72 @@ export default class TestSettings extends Settings {
                 assert_eq!(this.model.focused_pane().as_deref(), Some("p1"), "invalid index {index} leaves focus alone");
             }
         }));
+    }
+
+    #[test]
+    fn mouse_back_and_forward_switch_visited_agents() {
+        in_own_process("mouse_back_and_forward_agent_history");
+    }
+
+    #[gpui::test]
+    fn mouse_back_and_forward_agent_history(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, NavigationDirection};
+        use serde_json::json;
+        if !running_alone("mouse_back_and_forward_agent_history") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model = crate::model::Model::default();
+            let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+            tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "split1".into());
+            tab.root.split("p2", super::Axis::Row, crate::model::pane("p3", "t3"), "split2".into());
+            this.model.add_space("sp1", "", "/tmp", tab);
+            this.model.set_word("t1", Some("idle".into()), Some("claude".into()), false);
+            this.model.set_word("t2", Some("working".into()), Some("codex".into()), false);
+            // t3 is a plain shell (not an agent).
+            this.sync(window, cx);
+            // Visit agent 1 -> agent 2.
+            this.run("pane.focus", json!({ "pane": "p1" }), window, cx);
+            assert_eq!(this.model.focused_pane().as_deref(), Some("p1"));
+            this.run("pane.focus", json!({ "pane": "p2" }), window, cx);
+            assert_eq!(this.model.focused_pane().as_deref(), Some("p2"));
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let pos = point(px(20.), px(20.));
+        let back = MouseButton::Navigate(NavigationDirection::Back);
+        let forward = MouseButton::Navigate(NavigationDirection::Forward);
+
+        // Mouse Back switches from agent 2 to agent 1.
+        cx.simulate_mouse_down(pos, back, Modifiers::default());
+        cx.simulate_mouse_up(pos, back, Modifiers::default());
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).model.focused_pane().as_deref(), Some("p1"));
+        });
+
+        // Mouse Forward switches back from agent 1 to agent 2.
+        cx.simulate_mouse_down(pos, forward, Modifiers::default());
+        cx.simulate_mouse_up(pos, forward, Modifiers::default());
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).model.focused_pane().as_deref(), Some("p2"));
+        });
+
+        // Moving to a plain shell, then pressing Back returns to agent 2, then agent 1.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.run("pane.focus", json!({ "pane": "p3" }), window, cx);
+            assert_eq!(this.model.focused_pane().as_deref(), Some("p3"));
+        }));
+        cx.simulate_mouse_down(pos, back, Modifiers::default());
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).model.focused_pane().as_deref(), Some("p2"));
+        });
+        cx.simulate_mouse_down(pos, back, Modifiers::default());
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).model.focused_pane().as_deref(), Some("p1"));
+        });
     }
 
     #[test]

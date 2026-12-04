@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
+use std::sync::{
+    Arc, LazyLock, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{Duration, SystemTime};
 
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
@@ -1075,6 +1078,10 @@ fn opt_str(v: Option<&HostValue>, key: &str) -> Option<String> {
     v.and_then(|o| o.get(key)).and_then(HostValue::as_str).map(str::to_owned)
 }
 
+fn opt_bool(v: Option<&HostValue>, key: &str) -> bool {
+    matches!(v.and_then(|o| o.get(key)), Some(HostValue::Bool(true)))
+}
+
 const EXEC_LIMIT: Duration = Duration::from_secs(30);
 const EXEC_MAX: Duration = Duration::from_secs(600);
 const EXEC_OUTPUT: u64 = 8 << 20;
@@ -1351,6 +1358,239 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
     }
 }
 
+enum StreamEvent {
+    Stdout(String),
+    Stderr(String),
+    Exit(i32),
+    Error(String),
+}
+
+struct StreamEntry {
+    rx: async_channel::Receiver<StreamEvent>,
+    stop: Arc<AtomicBool>,
+    pid: Arc<Mutex<Option<u32>>>,
+}
+
+static STREAM_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static STREAMS: LazyLock<Mutex<HashMap<String, StreamEntry>>> = LazyLock::new(Mutex::default);
+
+fn read_stream_lines(reader: Box<dyn std::io::Read + Send>, stderr: bool, tx: async_channel::Sender<StreamEvent>) {
+    use std::io::BufRead;
+    const MAX_LINE: usize = 1024 * 1024;
+    let mut br = std::io::BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if buf.len() > MAX_LINE {
+                    buf.truncate(MAX_LINE);
+                }
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                let ev = if stderr { StreamEvent::Stderr(line) } else { StreamEvent::Stdout(line) };
+                if tx.send_blocking(ev).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn stream_start(
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    on: Option<String>,
+    stdin_text: Option<String>,
+    use_shell: bool,
+) -> String {
+    let id = format!("stream-{}", STREAM_NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let (tx, rx) = async_channel::unbounded();
+    let stop = Arc::new(AtomicBool::new(false));
+    let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    STREAMS.lock().unwrap().insert(
+        id.clone(),
+        StreamEntry { rx, stop: stop.clone(), pid: pid_slot.clone() },
+    );
+
+    let id_for_thread = id.clone();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let wrap_shell = |cmd: String, a: Vec<String>| -> (String, Vec<String>) {
+            let mut full = Vec::with_capacity(a.len() + 1);
+            full.push(cmd);
+            full.extend(a);
+            let mut wrapped = crate::remote_shell::run_command(full);
+            let prog = wrapped.remove(0);
+            (prog, wrapped)
+        };
+        let local_cwd = |dir: Option<String>| -> PathBuf {
+            if let Some(raw) = dir {
+                let candidate = if raw == "~" {
+                    home()
+                } else if let Some(rest) = raw.strip_prefix("~/") {
+                    home().join(rest)
+                } else {
+                    PathBuf::from(&raw)
+                };
+                if candidate.is_dir() {
+                    return candidate;
+                }
+            }
+            home()
+        };
+        let mut cmd = if let Some(machine) = on {
+            let (prog, prog_args) = if use_shell { wrap_shell(command.clone(), args) } else { (command.clone(), args) };
+            let mut hc_args: Vec<String> = vec!["exec".into(), "--on".into(), machine, "--timeout".into(), "600".into()];
+            if let Some(c) = cwd {
+                hc_args.extend(["--cwd".into(), c]);
+            }
+            if stdin_text.is_some() {
+                hc_args.push("--stdin".into());
+            }
+            hc_args.push("--".into());
+            hc_args.push(prog);
+            hc_args.extend(prog_args);
+            let mut c = crate::spawn::detached_command(crate::core_bin::path());
+            c.args(&hc_args);
+            c
+        } else if use_shell && (cfg!(unix) || crate::wsl::active().is_some()) {
+            let (prog, prog_args) = wrap_shell(command.clone(), args);
+            if crate::wsl::active().is_some() {
+                let mut c = crate::wsl::command(PathBuf::from(&prog), cwd.as_deref());
+                c.args(&prog_args);
+                c
+            } else {
+                let bin = if cfg!(unix) && prog == "sh" && Path::new("/bin/sh").is_file() {
+                    PathBuf::from("/bin/sh")
+                } else {
+                    PathBuf::from(&prog)
+                };
+                let mut c = crate::spawn::detached_command(bin);
+                c.args(&prog_args).current_dir(local_cwd(cwd));
+                c
+            }
+        } else {
+            let program = if command == "hc" { crate::core_bin::path() } else { PathBuf::from(&command) };
+            if crate::wsl::active().is_some() {
+                let mut c = crate::wsl::command(program, cwd.as_deref());
+                c.args(&args);
+                c
+            } else {
+                let mut c = crate::spawn::detached_command(program);
+                c.args(&args).current_dir(local_cwd(cwd));
+                c
+            }
+        };
+
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin_text.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send_blocking(StreamEvent::Error(format!("cannot run {command}: {e}")));
+                return;
+            }
+        };
+
+        let child_pid = child.id();
+        *pid_slot.lock().unwrap() = Some(child_pid);
+
+        if let Some(text) = stdin_text
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(text.as_bytes());
+                let _ = stdin.flush();
+            });
+        }
+
+        let out_tx = tx.clone();
+        let out_thread = child.stdout.take().map(|r| {
+            std::thread::spawn(move || read_stream_lines(Box::new(r), false, out_tx))
+        });
+        let err_tx = tx.clone();
+        let err_thread = child.stderr.take().map(|r| {
+            std::thread::spawn(move || read_stream_lines(Box::new(r), true, err_tx))
+        });
+
+        let code = loop {
+            if stop.load(Ordering::Relaxed) {
+                #[cfg(unix)]
+                unsafe {
+                    let _ = libc::kill(-(child_pid as i32), libc::SIGTERM);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break -1;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    let _ = tx.send_blocking(StreamEvent::Error(e.to_string()));
+                    break -1;
+                }
+            }
+        };
+
+        if let Some(t) = out_thread { let _ = t.join(); }
+        if let Some(t) = err_thread { let _ = t.join(); }
+        if !stop.load(Ordering::Relaxed) {
+            let _ = tx.send_blocking(StreamEvent::Exit(code));
+        }
+        let _ = id_for_thread;
+    });
+
+    id
+}
+
+fn stream_stop(id: &str) {
+    if let Some(entry) = STREAMS.lock().unwrap().remove(id) {
+        entry.stop.store(true, Ordering::Relaxed);
+        entry.rx.close();
+        #[cfg(unix)]
+        if let Some(pid) = *entry.pid.lock().unwrap() {
+            unsafe {
+                let _ = libc::kill(-(pid as i32), libc::SIGTERM);
+            }
+        }
+    }
+}
+
+fn stream_next(id: String) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    let rx = STREAMS.lock().unwrap().get(&id).map(|e| e.rx.clone());
+    async move {
+        let Some(rx) = rx else { return Ok(HostValue::Null); };
+        match rx.recv().await {
+            Ok(StreamEvent::Stdout(line)) => Ok(HostObject::new().field("kind", "stdout").field("line", line).into()),
+            Ok(StreamEvent::Stderr(line)) => Ok(HostObject::new().field("kind", "stderr").field("line", line).into()),
+            Ok(StreamEvent::Exit(code)) => {
+                STREAMS.lock().unwrap().remove(&id);
+                Ok(HostObject::new().field("kind", "exit").field("code", code as f64).into())
+            }
+            Ok(StreamEvent::Error(message)) => {
+                STREAMS.lock().unwrap().remove(&id);
+                Ok(HostObject::new().field("kind", "error").field("message", message).into())
+            }
+            Err(_) => {
+                STREAMS.lock().unwrap().remove(&id);
+                Ok(HostValue::Null)
+            }
+        }
+    }
+}
+
 fn settings_frame_declarations() -> String {
     format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
 }
@@ -1377,13 +1617,43 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             if checking() { tracing::warn!("check: mod exec'd `{command}`; the child runs for real"); }
             Ok(exec_future(command, strings(a.get(1)), opt_str(a.get(2), "cwd"), opt_str(a.get(2), "on"), exec_limit(a.get(2))?))
         })
+        .function("streamStart", |a| {
+            let command = a.string(0)?.to_owned();
+            if checking() { tracing::warn!("check: mod streamed `{command}`; the child runs for real"); }
+            let id = stream_start(
+                command,
+                strings(a.get(1)),
+                opt_str(a.get(2), "cwd"),
+                opt_str(a.get(2), "on"),
+                opt_str(a.get(2), "stdin"),
+                opt_bool(a.get(2), "shell"),
+            );
+            Ok(id.into())
+        })
+        .async_function("streamNext", |a| {
+            Ok(stream_next(a.string(0)?.to_owned()))
+        })
+        .function("streamStop", |a| {
+            stream_stop(a.string(0)?);
+            Ok(HostValue::Null)
+        })
         .async_function("readTextFile", |a| {
             let path = a.string(0)?.to_owned();
             let on = opt_str(a.get(1), "on");
+            #[cfg(not(test))]
             let read = crate::mod_files::read_with(on, path, |on, path| match on {
                 Some(m) => read_remote(m, path),
                 None => read_local(path),
             });
+            #[cfg(test)]
+            let read = {
+                let (tx, rx) = async_channel::bounded(1);
+                let _ = tx.send_blocking(match on.as_deref() {
+                    Some(m) => read_remote(m, &path),
+                    None => read_local(&path),
+                });
+                rx
+            };
             Ok(async move {
                 let text = read.recv().await.map_err(|e| HostError::new(e.to_string()))?.map_err(HostError::new)?;
                 Ok(text.map(HostValue::from).unwrap_or(HostValue::Null))
@@ -1448,9 +1718,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             // The table is loaded on the window thread; workers have only defaults.
             let list = crate::programs::startable();
             let (tx, rx) = async_channel::bounded(1);
-            std::thread::spawn(move || {
+            let run = move || {
                 let _ = tx.send_blocking(known_agents(on, list));
-            });
+            };
+            #[cfg(not(test))]
+            std::thread::spawn(run);
+            #[cfg(test)]
+            run();
             Ok(async move {
                 let agents = rx.recv().await.map_err(|_| HostError::new("the agent check was lost"))?.map_err(HostError::new)?;
                 Ok(to_host(&agents))
@@ -2035,6 +2309,65 @@ mod tests {
             assert!(exec_limit(Some(&options(ms))).is_err());
         }
         assert!(exec_limit(Some(&HostObject::new().field("timeout", "30").into())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_start_pipes_stdin_streams_lines_and_stops_cleanly() {
+        fn block_on<F: std::future::Future>(f: F) -> F::Output {
+            use std::task::{Context, Poll, Wake, Waker};
+            struct Unpark(std::thread::Thread);
+            impl Wake for Unpark {
+                fn wake(self: Arc<Self>) { self.0.unpark(); }
+            }
+            let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+            let mut f = std::pin::pin!(f);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match f.as_mut().poll(&mut Context::from_waker(&waker)) {
+                    Poll::Ready(v) => return v,
+                    Poll::Pending => {
+                        let rem = deadline.checked_duration_since(std::time::Instant::now()).expect("stream timed out");
+                        std::thread::park_timeout(rem);
+                    }
+                }
+            }
+        }
+
+        for use_shell in [false, true] {
+            let id = stream_start(
+                "sh".into(),
+                vec!["-c".into(), "cat; echo err_line >&2".into()],
+                None,
+                None,
+                Some("hello\nworld\n".into()),
+                use_shell,
+            );
+            let mut events = Vec::new();
+            loop {
+                let v = block_on(stream_next(id.clone())).unwrap();
+                if v.is_null() {
+                    break;
+                }
+                let j = from_host(&v);
+                let done = j["kind"] == "exit" || j["kind"] == "error";
+                events.push(j);
+                if done {
+                    break;
+                }
+            }
+            assert!(events.iter().any(|e| e["kind"] == "stdout" && e["line"] == "hello"), "use_shell={use_shell}: {events:?}");
+            assert!(events.iter().any(|e| e["kind"] == "stdout" && e["line"] == "world"), "use_shell={use_shell}: {events:?}");
+            assert!(events.iter().any(|e| e["kind"] == "stderr" && e["line"] == "err_line"), "use_shell={use_shell}: {events:?}");
+            assert_eq!(events.last().unwrap()["kind"], "exit");
+            assert_eq!(events.last().unwrap()["code"], 0);
+        }
+
+        // Stopping a long-running process wakes stream_next with null.
+        let sleeper = stream_start("sh".into(), vec!["-c".into(), "sleep 30".into()], None, None, None, true);
+        stream_stop(&sleeper);
+        let after = block_on(stream_next(sleeper)).unwrap();
+        assert!(after.is_null());
     }
 
     #[test]

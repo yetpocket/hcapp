@@ -7,11 +7,33 @@ export interface ExecResult {
   stderr: string;
 }
 
+export interface StreamEvent {
+  kind: "stdout" | "stderr" | "exit" | "error";
+  line?: string;
+  code?: number;
+  message?: string;
+}
+
 /** Runs a program with the user's real environment (HOME, PATH, auth). 8 MiB output.
  *  `timeout`: milliseconds, defaults to 30,000, capped at 600,000 (10 minutes).
  *  `on`: on that machine (a space's `machine`) through herdr-core, its home by default.
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number }): Promise<ExecResult>;
+
+/** Starts a long-running program and streams its stdout and stderr line by line.
+ *  Returns a stream id for `streamNext(id)` and `streamStop(id)`.
+ *  `stdin`: optional UTF-8 text piped to the process before closing stdin.
+ *  `shell`: when true on Unix/remote machines, runs through the user's login/interactive
+ *  shell so profile PATH (nvm, mise, homebrew) and environment variables are loaded.
+ *  `on`: runs on that remote machine via `hc exec --on`. */
+export function streamStart(command: string, args?: string[], options?: { cwd?: string; on?: string | null; stdin?: string; shell?: boolean }): string;
+
+/** Waits for the next stdout/stderr line, exit, or error event from a stream started
+ *  with `streamStart`, or resolves to null once the stream has closed or been stopped. */
+export function streamNext(id: string): Promise<StreamEvent | null>;
+
+/** Stops a running stream started with `streamStart` and kills its child process group. */
+export function streamStop(id: string): null;
 
 /** Runs `hc` (herdr-core) with the given arguments. Add "--json" for machine output. */
 export function hc(args: string[]): Promise<ExecResult>;

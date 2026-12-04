@@ -100,7 +100,7 @@ class HookExtractionTests(unittest.TestCase):
 
 
 class HookFlowTests(unittest.TestCase):
-    def test_user_prompt_submit_sets_goal_once_and_never_overwrites_existing(self) -> None:
+    def test_user_prompt_submit_refreshes_goal_on_new_tasks_and_skips_trivial(self) -> None:
         written: list[tuple[str, dict[str, str]]] = []
         labels_store: dict[str, str] = {}
 
@@ -112,7 +112,7 @@ class HookFlowTests(unittest.TestCase):
             labels_store.update(labels)
             return True
 
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with mock.patch.dict(os.environ, {"HCTUI_CONTEXT_LLM": "off"}, clear=False):
             os.environ.pop("HCTUI_CONTEXT_LLM_URL", None)
             first = hook.handle_hook(
                 {"hook_event_name": "UserPromptSubmit", "prompt": "请帮我实现 OAuth 刷新重试"},
@@ -124,17 +124,27 @@ class HookFlowTests(unittest.TestCase):
             self.assertEqual(written[0][0], "t7")
             self.assertEqual(labels_store[hook.LABEL_GOAL], "实现 OAuth 刷新重试")
 
-            # Subsequent prompt must NOT overwrite existing goal (including manual edits).
-            labels_store[hook.LABEL_GOAL] = "用户手动备注"
+            # Trivial confirmation must keep the existing goal untouched.
+            ack = hook.handle_hook(
+                {"hook_event_name": "UserPromptSubmit", "prompt": "好的"},
+                terminal_id="t7",
+                get_labels_fn=fake_get,
+                set_labels_fn=fake_set,
+            )
+            self.assertEqual(ack, {})
+            self.assertEqual(len(written), 1)
+            self.assertEqual(labels_store[hook.LABEL_GOAL], "实现 OAuth 刷新重试")
+
+            # Subsequent substantive task refreshes the goal automatically.
             second = hook.handle_hook(
                 {"hook_event_name": "UserPromptSubmit", "prompt": "顺便也改一下日志格式"},
                 terminal_id="t7",
                 get_labels_fn=fake_get,
                 set_labels_fn=fake_set,
             )
-            self.assertEqual(second, {})
-            self.assertEqual(len(written), 1)
-            self.assertEqual(labels_store[hook.LABEL_GOAL], "用户手动备注")
+            self.assertEqual(second[hook.LABEL_GOAL], "顺便也改一下日志格式")
+            self.assertEqual(len(written), 2)
+            self.assertEqual(labels_store[hook.LABEL_GOAL], "顺便也改一下日志格式")
 
     def test_stop_writes_summary_and_backfills_missing_goal_from_transcript(self) -> None:
         written: dict[str, str] = {}
@@ -144,7 +154,7 @@ class HookFlowTests(unittest.TestCase):
                 json.dumps({"type": "user", "message": {"role": "user", "content": "排查连接池超时"}}) + "\n",
                 encoding="utf-8",
             )
-            with mock.patch.dict(os.environ, {}, clear=False):
+            with mock.patch.dict(os.environ, {"HCTUI_CONTEXT_LLM": "off"}, clear=False):
                 os.environ.pop("HCTUI_CONTEXT_LLM_URL", None)
                 out = hook.handle_hook(
                     {
@@ -223,9 +233,9 @@ class HookOptionalLlmTests(unittest.TestCase):
             {hook.LABEL_GOAL: "优化预览卡", hook.LABEL_SUMMARY: "支持悬停与键盘聚焦"},
         )
 
-    def test_llm_refiner_disabled_by_default_and_spawns_only_when_configured(self) -> None:
+    def test_llm_refiner_uses_claude_cli_by_default_and_respects_off(self) -> None:
         spawned: list[dict] = []
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with mock.patch.dict(os.environ, {"HCTUI_CONTEXT_LLM": "off"}, clear=False):
             os.environ.pop("HCTUI_CONTEXT_LLM_URL", None)
             hook.handle_hook(
                 {"hook_event_name": "UserPromptSubmit", "prompt": "实现标签同步"},
@@ -234,8 +244,46 @@ class HookOptionalLlmTests(unittest.TestCase):
                 set_labels_fn=lambda _t, _d: True,
                 spawn_refiner_fn=spawned.append,
             )
-            self.assertEqual(spawned, [], "LLM refiner must stay off by default")
+            self.assertEqual(spawned, [], "HCTUI_CONTEXT_LLM=off must disable refiner")
 
+        # Default (no HCTUI_CONTEXT_LLM env): automatically spawns claude-cli refiner with transcript context & model.
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "session.jsonl"
+            transcript.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "message": {"role": "user", "content": "希望当前模型自动总结任务备注"}}, ensure_ascii=False),
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "role": "assistant",
+                                    "model": "cjadk/gemini-4-neon",
+                                    "content": [{"type": "text", "text": "方案 1 直接调工具，方案 2 后台静默总结。"}],
+                                },
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(hook, "find_claude_bin", return_value="/usr/local/bin/claude"):
+                hook.handle_hook(
+                    {"hook_event_name": "UserPromptSubmit", "prompt": "方案2。是的自动刷新", "transcript_path": str(transcript)},
+                    terminal_id="t1",
+                    get_labels_fn=lambda _t: {},
+                    set_labels_fn=lambda _t, _d: True,
+                    spawn_refiner_fn=spawned.append,
+                )
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0]["session_model"], "cjadk/gemini-4-neon")
+            self.assertIn("方案 2 后台静默总结", spawned[0]["context"])
+            self.assertEqual(spawned[0]["expected_goal"], "方案2 是的自动刷新")
+
+        # Explicit URL still works.
+        spawned.clear()
         with mock.patch.dict(
             os.environ,
             {"HCTUI_CONTEXT_LLM_URL": "http://127.0.0.1:11434/v1/chat/completions", "HCTUI_CONTEXT_LLM_MODEL": "qwen2.5:3b"},
@@ -250,6 +298,69 @@ class HookOptionalLlmTests(unittest.TestCase):
             )
             self.assertEqual(len(spawned), 1)
             self.assertEqual(spawned[0]["expected_goal"], "实现标签同步")
+
+    def test_claude_cli_refiner_runs_headless_without_recursion(self) -> None:
+        import stat
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_dump = Path(tmp) / "env.json"
+            fake_claude = Path(tmp) / "claude"
+            fake_claude.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"open({json.dumps(str(env_dump))}, 'w').write(json.dumps({{\n"
+                "  'argv': sys.argv[1:],\n"
+                "  'hc_tid': os.environ.get('HC_TERMINAL_ID'),\n"
+                "  'child': os.environ.get('HCTUI_CONTEXT_HOOK_CHILD'),\n"
+                "}))\n"
+                "print('[claude-code:unrecognized_model] {\"model\":\"cjadk/gemini-4-neon\"}')\n"
+                "print(json.dumps({'goal': '后台自动总结备注'}, ensure_ascii=False))\n",
+                encoding="utf-8",
+            )
+            fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+
+            with mock.patch.dict(
+                os.environ,
+                {"HC_TERMINAL_ID": "t8", "HCTUI_CLAUDE_BIN": str(fake_claude)},
+                clear=True,
+            ):
+                cfg = hook._llm_config(session_model="cjadk/gemini-4-neon")
+                assert cfg is not None
+                self.assertEqual(cfg["style"], "claude-cli")
+                self.assertEqual(cfg["model"], "cjadk/gemini-4-neon")
+
+                writes: list[dict[str, str]] = []
+                out = hook.run_refine_worker(
+                    {
+                        "terminal_id": "t8",
+                        "prompt": "方案2。是的自动刷新",
+                        "context": "Assistant: 方案 2 后台静默复用当前会话模型总结",
+                        "reply": "",
+                        "session_model": "cjadk/gemini-4-neon",
+                        "allow_goal": True,
+                        "allow_summary": False,
+                        "expected_goal": "方案2。是的自动刷新",
+                    },
+                    get_labels_fn=lambda _tid: {hook.LABEL_GOAL: "方案2。是的自动刷新"},
+                    set_labels_fn=lambda _tid, d: (writes.append(d), True)[1],
+                )
+                self.assertEqual(out, {hook.LABEL_GOAL: "后台自动总结备注"})
+                self.assertEqual(writes, [{hook.LABEL_GOAL: "后台自动总结备注"}])
+
+                recorded = json.loads(env_dump.read_text(encoding="utf-8"))
+                self.assertIsNone(recorded["hc_tid"])
+                self.assertEqual(recorded["child"], "1")
+                self.assertIn("--safe-mode", recorded["argv"])
+                self.assertIn("--no-session-persistence", recorded["argv"])
+                self.assertIn("cjadk/gemini-4-neon", recorded["argv"])
+
+                # Inside child worker env, handle_hook is a silent no-op.
+                os.environ["HCTUI_CONTEXT_HOOK_CHILD"] = "1"
+                self.assertEqual(
+                    hook.handle_hook({"hook_event_name": "UserPromptSubmit", "prompt": "loop"}, terminal_id="t8"),
+                    {},
+                )
 
     def test_refine_worker_never_clobbers_manual_goal_edit_and_degrades_on_failure(self) -> None:
         writes: list[dict[str, str]] = []
@@ -292,8 +403,8 @@ class HookOptionalLlmTests(unittest.TestCase):
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "traex/Seed-Code[1m]",
             "ANTHROPIC_MODEL": "cjadk/gemini-4-argon",
         }
-        with mock.patch.dict(os.environ, base_env, clear=True):
-            # Default (unset): still disabled!
+        with mock.patch.dict(os.environ, base_env, clear=True), mock.patch.object(hook, "find_claude_bin", return_value=None):
+            # Default (unset, no claude CLI): disabled.
             self.assertIsNone(hook._llm_config())
 
             # `HCTUI_CONTEXT_LLM=claude`: reuses ANTHROPIC_BASE_URL/v1/messages + Bearer auth + fast haiku model.
@@ -365,6 +476,7 @@ class HookOptionalLlmTests(unittest.TestCase):
             env = os.environ.copy()
             env["HC_TERMINAL_ID"] = "t5"
             env["HCTUI_HC_BIN"] = str(fake_hc)
+            env["HCTUI_CONTEXT_LLM"] = "off"
             env.pop("HCTUI_CONTEXT_LLM_URL", None)
 
             proc = subprocess.run(

@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
 """Claude Code hook that fills an agent's task note labels (`hctui.goal` / `hctui.summary`).
 
-Zero third-party dependencies (Python 3 stdlib only), zero-latency local extraction
-by default, silent no-op outside `herdr-core` (`$HC_TERMINAL_ID` unset) or on any error.
+Zero third-party dependencies (Python 3 stdlib only), instant local extraction
+followed by silent background summarization via the current Claude Code CLI
+(`claude -p --safe-mode --no-session-persistence`), silent no-op outside
+`herdr-core` (`$HC_TERMINAL_ID` unset) or on any error.
 
 Events supported (stdin JSON from Claude Code hooks):
-  - UserPromptSubmit: extracts a concise task title into `hctui.goal` ONLY when
-                      `hctui.goal` is not yet set (never overwrites manual notes).
+  - UserPromptSubmit: refreshes `hctui.goal` on every substantive prompt
+                      (skips trivial acks like "ok"/"好的"/"继续" and meta
+                      slash commands), then refines it in the background using
+                      the active session model and recent conversation context.
   - Stop:             extracts the latest conclusion into `hctui.summary` (and
-                      backfills `hctui.goal` from the transcript if still empty).
+                      backfills `hctui.goal` from the transcript if still empty),
+                      then refines it in the background.
   - Notification:     extracts the waiting question / permission reason into
                       `hctui.summary`.
 
-Optional async LLM refinement (disabled by default):
-  - Reuse Claude Code's active dialog endpoint & model (zero local Ollama/Qwen needed):
-    Set `HCTUI_CONTEXT_LLM=claude` (uses the session's fast/haiku model via
-    `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_API_KEY`) or
-    `HCTUI_CONTEXT_LLM=session` (reuses the exact current dialog model, e.g.
-    from the transcript / `ANTHROPIC_MODEL` / `~/.claude/settings.json`).
-    Optionally pin any model with `HCTUI_CONTEXT_LLM_MODEL`.
-  - Or point to a custom local OpenAI/Anthropic-compatible server:
-    Set `HCTUI_CONTEXT_LLM_URL` (and `HCTUI_CONTEXT_LLM_MODEL`).
-  All LLM calls run in a detached background worker after instant local labels
-  are written, degrade silently on error, and never block Claude Code.
+Background summarizer modes (no configuration required by default):
+  - Default (unset / `cli` / `auto`): invokes `claude -p --safe-mode` in a
+    detached background worker using the current session's model & auth (works
+    with `apiKeyHelper`, OAuth, or API keys; never touches chat history).
+  - Disable background LLM refinement: set `HCTUI_CONTEXT_LLM=off`.
+  - Direct HTTP mode (optional): set `HCTUI_CONTEXT_LLM=claude|session` or
+    `HCTUI_CONTEXT_LLM_URL` (and `HCTUI_CONTEXT_LLM_MODEL`).
 """
 
 from __future__ import annotations
@@ -481,6 +482,63 @@ def _inspect_transcript(transcript_path: str | None) -> tuple[str | None, str | 
     return first_user, last_assistant, last_model
 
 
+def _recent_transcript_context(
+    transcript_path: str | None,
+    current_prompt: str = "",
+    max_turns: int = 2,
+    per_turn_chars: int = 320,
+) -> tuple[str, str | None]:
+    """Returns `(recent_context_text, last_assistant_model)` from transcript tail."""
+    if not transcript_path:
+        return "", None
+    path = Path(transcript_path)
+    if not path.is_file():
+        return "", None
+
+    cur_norm = clean_text_noise(current_prompt).strip()
+    turns: list[tuple[str, str]] = []
+    last_model: str | None = None
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > 131_072:
+                fh.seek(size - 131_072)
+                fh.readline()
+            tail = fh.read()
+        for raw_line in reversed(tail.decode("utf-8", errors="ignore").splitlines()):
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or rec.get("isMeta"):
+                continue
+            role, text, model = _record_role_and_text(rec)
+            if role == "assistant" and not last_model and model and model.strip():
+                last_model = model.strip()
+            if role not in ("user", "assistant"):
+                continue
+            cleaned = clean_text_noise(text).strip()
+            if not cleaned:
+                continue
+            if role == "user" and cur_norm and cleaned == cur_norm and not turns:
+                continue
+            if len(turns) < max_turns:
+                turns.append((role, cleaned[:per_turn_chars]))
+            if len(turns) >= max_turns and last_model:
+                break
+    except OSError:
+        return "", last_model
+
+    if not turns:
+        return "", last_model
+    turns.reverse()
+    lines = [f"{'User' if r == 'user' else 'Assistant'}: {t}" for r, t in turns]
+    return "\n".join(lines), last_model
+
+
 def extract_notification_summary(payload: dict[str, Any], max_width: int = SUMMARY_MAX_WIDTH) -> str | None:
     message = str(payload.get("message") or "").strip()
     title = str(payload.get("title") or "").strip()
@@ -588,11 +646,45 @@ def _read_claude_settings_model() -> str | None:
     return None
 
 
+def find_claude_bin() -> str | None:
+    override = os.environ.get("HCTUI_CLAUDE_BIN", "").strip()
+    if override:
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
+    found = shutil.which("claude")
+    if found:
+        return found
+    home = Path.home()
+    candidates = [
+        home / ".local/bin/claude",
+        home / ".claude/local/claude",
+        Path("/opt/homebrew/bin/claude"),
+        Path("/usr/local/bin/claude"),
+    ]
+    for nvm_root in (home / ".local/share/nvm", home / ".nvm/versions/node"):
+        if nvm_root.is_dir():
+            candidates.extend(sorted(nvm_root.glob("*/bin/claude"), reverse=True))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def _llm_config(session_model: str | None = None) -> dict[str, Any] | None:
-    try:
-        timeout = max(1.0, min(30.0, float(os.environ.get("HCTUI_CONTEXT_LLM_TIMEOUT", "6"))))
-    except ValueError:
-        timeout = 6.0
+    if os.environ.get("HCTUI_CONTEXT_HOOK_CHILD"):
+        return None
+    mode = os.environ.get("HCTUI_CONTEXT_LLM", "").strip().lower()
+    if mode in ("0", "false", "off", "no", "none"):
+        return None
+
+    raw_timeout = os.environ.get("HCTUI_CONTEXT_LLM_TIMEOUT", "").strip()
+
+    def _parse_timeout(default: float) -> float:
+        if not raw_timeout:
+            return default
+        try:
+            return max(1.0, min(60.0, float(raw_timeout)))
+        except ValueError:
+            return default
 
     # 1. Explicit custom endpoint (`HCTUI_CONTEXT_LLM_URL`).
     explicit_url = os.environ.get("HCTUI_CONTEXT_LLM_URL", "").strip()
@@ -609,85 +701,121 @@ def _llm_config(session_model: str | None = None) -> dict[str, Any] | None:
             "api_key": api_key,
             "auth_mode": auth_mode,
             "style": style,
-            "timeout": timeout,
+            "timeout": _parse_timeout(6.0),
         }
 
-    # 2. Reuse the active Claude Code session's own Anthropic endpoint & model
-    #    (`HCTUI_CONTEXT_LLM=claude|session|haiku|1`, or explicit `HCTUI_CONTEXT_LLM_MODEL`).
-    mode = os.environ.get("HCTUI_CONTEXT_LLM", "").strip().lower()
     explicit_model = os.environ.get("HCTUI_CONTEXT_LLM_MODEL", "").strip()
-    if mode in ("0", "false", "off", "no", "none"):
-        return None
-    if not mode and not explicit_model:
-        return None
-
-    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
-    explicit_key = os.environ.get("HCTUI_CONTEXT_LLM_API_KEY", "").strip()
-    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    anthropic_token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
-    if not base_url and not (explicit_key or anthropic_key or anthropic_token):
-        return None
-
-    url = _anthropic_messages_url(base_url or "https://api.anthropic.com")
-    if explicit_key:
-        if explicit_key.lower().startswith("bearer "):
-            api_key, auth_mode = explicit_key[7:].strip(), "bearer"
-        else:
-            api_key, auth_mode = explicit_key, "x-api-key"
-    elif anthropic_key:
-        api_key, auth_mode = anthropic_key, "x-api-key"
-    elif anthropic_token:
-        api_key, auth_mode = anthropic_token, "bearer"
-    else:
-        api_key, auth_mode = "", "none"
-
     settings_model = _read_claude_settings_model()
-    dialog_candidates = [
-        explicit_model,
-        (session_model or "").strip(),
-        os.environ.get("ANTHROPIC_MODEL", "").strip(),
-        (settings_model or "").strip(),
-        os.environ.get("ANTHROPIC_SMALL_FAST_MODEL", "").strip(),
-        os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip(),
-        os.environ.get("ANTHROPIC_DEFAULT_SONNET_MODEL", "").strip(),
-    ]
-    fast_candidates = [
-        explicit_model,
-        os.environ.get("ANTHROPIC_SMALL_FAST_MODEL", "").strip(),
-        os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip(),
-        (session_model or "").strip(),
-        os.environ.get("ANTHROPIC_MODEL", "").strip(),
-        (settings_model or "").strip(),
-        os.environ.get("ANTHROPIC_DEFAULT_SONNET_MODEL", "").strip(),
-    ]
-    candidates = dialog_candidates if mode in ("session", "dialog", "current") else fast_candidates
-    model = next((m for m in candidates if m), "")
-    if not model:
-        return None
 
+    # 2. Explicit direct HTTP mode (`HCTUI_CONTEXT_LLM=claude|session|haiku|1`,
+    #    or explicit `HCTUI_CONTEXT_LLM_MODEL` with Anthropic HTTP credentials).
+    if mode not in ("", "cli", "auto") or explicit_model:
+        base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+        explicit_key = os.environ.get("HCTUI_CONTEXT_LLM_API_KEY", "").strip()
+        anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        anthropic_token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+        if base_url or explicit_key or anthropic_key or anthropic_token:
+            url = _anthropic_messages_url(base_url or "https://api.anthropic.com")
+            if explicit_key:
+                if explicit_key.lower().startswith("bearer "):
+                    api_key, auth_mode = explicit_key[7:].strip(), "bearer"
+                else:
+                    api_key, auth_mode = explicit_key, "x-api-key"
+            elif anthropic_key:
+                api_key, auth_mode = anthropic_key, "x-api-key"
+            elif anthropic_token:
+                api_key, auth_mode = anthropic_token, "bearer"
+            else:
+                api_key, auth_mode = "", "none"
+
+            dialog_candidates = [
+                explicit_model,
+                (session_model or "").strip(),
+                os.environ.get("ANTHROPIC_MODEL", "").strip(),
+                (settings_model or "").strip(),
+                os.environ.get("ANTHROPIC_SMALL_FAST_MODEL", "").strip(),
+                os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip(),
+                os.environ.get("ANTHROPIC_DEFAULT_SONNET_MODEL", "").strip(),
+            ]
+            fast_candidates = [
+                explicit_model,
+                os.environ.get("ANTHROPIC_SMALL_FAST_MODEL", "").strip(),
+                os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip(),
+                (session_model or "").strip(),
+                os.environ.get("ANTHROPIC_MODEL", "").strip(),
+                (settings_model or "").strip(),
+                os.environ.get("ANTHROPIC_DEFAULT_SONNET_MODEL", "").strip(),
+            ]
+            candidates = dialog_candidates if mode in ("session", "dialog", "current") else fast_candidates
+            model = next((m for m in candidates if m), "")
+            if model:
+                return {
+                    "url": url,
+                    "model": model,
+                    "api_key": api_key,
+                    "auth_mode": auth_mode,
+                    "style": "anthropic",
+                    "timeout": _parse_timeout(6.0),
+                }
+        if mode not in ("", "cli", "auto"):
+            return None
+
+    # 3. Default zero-config mode: invoke the active Claude Code CLI in background
+    #    safe print mode (`claude -p --safe-mode --no-session-persistence`), reusing
+    #    the current session model and Claude Code's own auth (apiKeyHelper / OAuth / key).
+    claude_bin = find_claude_bin()
+    if not claude_bin:
+        return None
+    cli_model = next(
+        (
+            m
+            for m in (
+                explicit_model,
+                (session_model or "").strip(),
+                os.environ.get("ANTHROPIC_MODEL", "").strip(),
+                (settings_model or "").strip(),
+            )
+            if m
+        ),
+        "",
+    )
     return {
-        "url": url,
-        "model": model,
-        "api_key": api_key,
-        "auth_mode": auth_mode,
-        "style": "anthropic",
-        "timeout": timeout,
+        "style": "claude-cli",
+        "claude_bin": claude_bin,
+        "model": cli_model,
+        "timeout": _parse_timeout(20.0),
     }
 
 
-def build_llm_request(config: dict[str, Any], prompt_text: str, reply_text: str) -> tuple[dict[str, str], bytes]:
-    instruction = (
-        "Extract ultra-concise task context for a terminal sidebar. "
-        "Reply with ONLY a JSON object: {\"goal\": \"<=10 CJK chars or <=24 ASCII chars task title\", "
-        "\"summary\": \"<=30 CJK chars or <=68 ASCII chars latest result or question\"}. "
-        "Omit empty fields. Match the input language. Never include secrets or file paths."
-    )
+def _build_llm_prompt(prompt_text: str, reply_text: str) -> tuple[str, str]:
+    if prompt_text and not reply_text:
+        instruction = (
+            "Summarize what the user is asking the AI to do for a terminal sidebar task title. "
+            "Reply with ONLY a JSON object: "
+            "{\"goal\": \"<=10 CJK chars or <=24 ASCII chars concise task title\"}. "
+            "Use recent conversation context only to resolve references (like '方案2' or 'it'). "
+            "Match the user's language. Never include secrets or file paths."
+        )
+    else:
+        instruction = (
+            "Extract ultra-concise task context for a terminal sidebar. "
+            "Reply with ONLY a JSON object: {\"goal\": \"<=10 CJK chars or <=24 ASCII chars task title\", "
+            "\"summary\": \"<=30 CJK chars or <=68 ASCII chars latest result or question\"}. "
+            "Omit empty fields. Match the input language. Never include secrets or file paths."
+        )
     user_parts: list[str] = []
     if prompt_text:
-        user_parts.append(f"User task:\n{prompt_text[:800]}")
+        if prompt_text.startswith("Recent conversation context:\n"):
+            user_parts.append(prompt_text[:1400])
+        else:
+            user_parts.append(f"User task:\n{prompt_text[:800]}")
     if reply_text:
         user_parts.append(f"Latest assistant reply:\n{reply_text[:1200]}")
-    user_msg = "\n\n".join(user_parts)
+    return instruction, "\n\n".join(user_parts)
+
+
+def build_llm_request(config: dict[str, Any], prompt_text: str, reply_text: str) -> tuple[dict[str, str], bytes]:
+    instruction, user_msg = _build_llm_prompt(prompt_text, reply_text)
 
     headers = {"Content-Type": "application/json", "User-Agent": "herdr-agent-context-hook/1"}
     auth_mode = config.get("auth_mode") or ("x-api-key" if config["style"] == "anthropic" else "bearer")
@@ -719,6 +847,48 @@ def build_llm_request(config: dict[str, Any], prompt_text: str, reply_text: str)
     return headers, json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
+def _parse_llm_json_text(content: str) -> dict[str, str]:
+    if not content.strip():
+        return {}
+    candidates: list[str] = []
+    stripped = content.strip()
+    candidates.append(stripped)
+    for line in reversed(stripped.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            candidates.append(line)
+    for m in reversed(re.findall(r"\{[^{}]*\}", stripped)):
+        candidates.append(m)
+    match = re.search(r"\{[\s\S]*\}", stripped)
+    if match:
+        candidates.append(match.group(0))
+
+    parsed: dict[str, Any] | None = None
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and (isinstance(obj.get("goal"), str) or isinstance(obj.get("summary"), str)):
+            parsed = obj
+            break
+    if not parsed:
+        return {}
+
+    result: dict[str, str] = {}
+    raw_goal = parsed.get("goal")
+    if isinstance(raw_goal, str) and raw_goal.strip():
+        goal = truncate_width(_normalize_line(redact_secrets(raw_goal)), GOAL_MAX_WIDTH)
+        if goal:
+            result[LABEL_GOAL] = goal
+    raw_summary = parsed.get("summary")
+    if isinstance(raw_summary, str) and raw_summary.strip():
+        summary = truncate_width(_normalize_line(redact_secrets(raw_summary)), SUMMARY_MAX_WIDTH)
+        if summary:
+            result[LABEL_SUMMARY] = summary
+    return result
+
+
 def parse_llm_response(raw_body: bytes, style: str) -> dict[str, str]:
     try:
         data = json.loads(raw_body.decode("utf-8", errors="ignore"))
@@ -737,33 +907,58 @@ def parse_llm_response(raw_body: bytes, style: str) -> dict[str, str]:
             if isinstance(msg, dict):
                 content = str(msg.get("content") or "")
 
-    if not content.strip():
+    return _parse_llm_json_text(content)
+
+
+def call_claude_cli(config: dict[str, Any], prompt_text: str, reply_text: str) -> dict[str, str]:
+    claude_bin = str(config.get("claude_bin") or "").strip()
+    if not claude_bin:
         return {}
-    match = re.search(r"\{[\s\S]*\}", content)
-    if not match:
-        return {}
-    try:
-        parsed = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(parsed, dict):
+    instruction, user_msg = _build_llm_prompt(prompt_text, reply_text)
+    if not user_msg.strip():
         return {}
 
-    result: dict[str, str] = {}
-    raw_goal = parsed.get("goal")
-    if isinstance(raw_goal, str) and raw_goal.strip():
-        goal = truncate_width(_normalize_line(redact_secrets(raw_goal)), GOAL_MAX_WIDTH)
-        if goal:
-            result[LABEL_GOAL] = goal
-    raw_summary = parsed.get("summary")
-    if isinstance(raw_summary, str) and raw_summary.strip():
-        summary = truncate_width(_normalize_line(redact_secrets(raw_summary)), SUMMARY_MAX_WIDTH)
-        if summary:
-            result[LABEL_SUMMARY] = summary
-    return result
+    env = os.environ.copy()
+    env.pop("HC_TERMINAL_ID", None)
+    env["HCTUI_CONTEXT_HOOK_CHILD"] = "1"
+    bin_dir = str(Path(claude_bin).parent)
+    cur_path = env.get("PATH", "")
+    if bin_dir and bin_dir not in cur_path.split(os.pathsep):
+        env["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
+
+    model = str(config.get("model") or "").strip()
+    timeout = float(config.get("timeout") or 20.0)
+
+    def _run(extra_flags: list[str]) -> subprocess.CompletedProcess[str]:
+        cmd = [claude_bin, "-p", *extra_flags, "--no-session-persistence", "--tools", "", "--system-prompt", instruction]
+        if model:
+            cmd.extend(["--model", model])
+        cmd.append(user_msg)
+        return subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+
+    try:
+        proc = _run(["--safe-mode", "--effort", "low"])
+        if proc.returncode != 0 and "unknown option" in (proc.stderr or "").lower():
+            proc = _run([])
+        if proc.returncode != 0:
+            return {}
+        return _parse_llm_json_text(proc.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return {}
 
 
 def call_local_llm(config: dict[str, Any], prompt_text: str, reply_text: str) -> dict[str, str]:
+    if config.get("style") == "claude-cli":
+        return call_claude_cli(config, prompt_text, reply_text)
+
     def _post(cfg: dict[str, Any]) -> dict[str, str]:
         headers, payload = build_llm_request(cfg, prompt_text, reply_text)
         req = urllib.request.Request(cfg["url"], data=payload, headers=headers, method="POST")
@@ -811,7 +1006,11 @@ def run_refine_worker(job: dict[str, Any], llm_fn=call_local_llm, get_labels_fn=
     terminal_id = str(job.get("terminal_id") or "").strip()
     if not terminal_id:
         return {}
-    refined = llm_fn(config, str(job.get("prompt") or ""), str(job.get("reply") or ""))
+    prompt_text = str(job.get("prompt") or "")
+    context_text = str(job.get("context") or "").strip()
+    if context_text and prompt_text:
+        prompt_text = f"Recent conversation context:\n{context_text}\n\nCurrent user task:\n{prompt_text}"
+    refined = llm_fn(config, prompt_text, str(job.get("reply") or ""))
     if not refined:
         return {}
 
@@ -820,7 +1019,7 @@ def run_refine_worker(job: dict[str, Any], llm_fn=call_local_llm, get_labels_fn=
     if LABEL_GOAL in refined and job.get("allow_goal"):
         expected_goal = str(job.get("expected_goal") or "")
         existing_goal = current.get(LABEL_GOAL, "").strip()
-        # Guard: never clobber a manual note the user edited while the LLM ran.
+        # Guard: never clobber a manual note or a newer prompt written while the LLM ran.
         if not existing_goal or existing_goal == expected_goal:
             to_write[LABEL_GOAL] = refined[LABEL_GOAL]
     if LABEL_SUMMARY in refined and job.get("allow_summary"):
@@ -842,6 +1041,8 @@ def handle_hook(
     set_labels_fn=hc_set_labels,
     spawn_refiner_fn=spawn_async_refiner,
 ) -> dict[str, str]:
+    if os.environ.get("HCTUI_CONTEXT_HOOK_CHILD"):
+        return {}
     tid = (terminal_id if terminal_id is not None else os.environ.get("HC_TERMINAL_ID", "")).strip()
     if not tid:
         return {}
@@ -853,21 +1054,22 @@ def handle_hook(
 
     if event == "UserPromptSubmit":
         prompt = str(payload.get("prompt") or "")
-        existing = get_labels_fn(tid)
-        if not existing.get(LABEL_GOAL, "").strip():
-            goal = extract_goal(prompt)
-            if goal:
-                to_write[LABEL_GOAL] = goal
-                if _llm_config(session_model=payload_model):
-                    llm_job = {
-                        "terminal_id": tid,
-                        "prompt": clean_text_noise(prompt),
-                        "reply": "",
-                        "session_model": payload_model or "",
-                        "allow_goal": True,
-                        "allow_summary": False,
-                        "expected_goal": goal,
-                    }
+        goal = extract_goal(prompt)
+        if goal:
+            to_write[LABEL_GOAL] = goal
+            recent_context, transcript_model = _recent_transcript_context(payload.get("transcript_path"), prompt)
+            session_model = payload_model or transcript_model
+            if _llm_config(session_model=session_model):
+                llm_job = {
+                    "terminal_id": tid,
+                    "prompt": clean_text_noise(prompt),
+                    "context": recent_context,
+                    "reply": "",
+                    "session_model": session_model or "",
+                    "allow_goal": True,
+                    "allow_summary": False,
+                    "expected_goal": goal,
+                }
 
     elif event == "Stop":
         last_reply = str(payload.get("last_assistant_message") or "").strip()
@@ -894,6 +1096,8 @@ def handle_hook(
                     allow_goal = True
                     expected_goal = goal
 
+        if not payload_model and not transcript_model and payload.get("transcript_path"):
+            _, transcript_model = _recent_transcript_context(payload.get("transcript_path"))
         session_model = payload_model or transcript_model
         if to_write and _llm_config(session_model=session_model):
             llm_job = {

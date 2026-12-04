@@ -1,0 +1,135 @@
+// Persistent chat threads, active thread per terminal/scope, and model/effort preferences.
+
+const THREADS_KEY = "chat.threads.v1";
+const ACTIVE_KEY = "chat.active.v1";
+const PREFS_KEY = "chat.prefs.v1";
+const MAX_THREADS_PER_SCOPE = 25;
+const MAX_TOTAL_THREADS = 200;
+const MAX_MESSAGES_PER_THREAD = 120;
+
+export function threadScopeKey(thread) {
+  if (thread?.scopeKey) return thread.scopeKey;
+  if (thread?.terminalId) return `terminal:${thread.terminalId}`;
+  return `space:${thread?.spaceId ?? "__global__"}`;
+}
+
+export function makeId(prefix = "id") {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function loadPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "null");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  } catch {}
+  return null;
+}
+
+export function savePrefs(prefs) {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({
+      provider: prefs.provider ?? "claude",
+      model: prefs.model ?? "",
+      effort: prefs.effort ?? "high",
+      permissionMode: prefs.permissionMode ?? "acceptEdits",
+    }));
+  } catch {}
+}
+
+export function loadThreads() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(THREADS_KEY) ?? "[]");
+    if (Array.isArray(raw)) {
+      return raw.map(t => ({
+        ...t,
+        terminalId: t.terminalId ?? null,
+        scopeKey: threadScopeKey(t),
+        messages: Array.isArray(t.messages)
+          ? t.messages.map(m => ({ ...m, streaming: false }))
+          : [],
+      }));
+    }
+  } catch {}
+  return [];
+}
+
+export function saveThreads(threads) {
+  try {
+    // Cap per terminal/scope, total threads, and per thread so storage remains fast.
+    const byScope = new Map();
+    const kept = [];
+    const sorted = [...threads].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    for (const thread of sorted) {
+      if (kept.length >= MAX_TOTAL_THREADS) break;
+      const key = threadScopeKey(thread);
+      const count = byScope.get(key) ?? 0;
+      if (count >= MAX_THREADS_PER_SCOPE) continue;
+      byScope.set(key, count + 1);
+      kept.push({
+        ...thread,
+        scopeKey: key,
+        terminalId: thread.terminalId ?? null,
+        messages: (thread.messages ?? []).slice(-MAX_MESSAGES_PER_THREAD).map(m => ({
+          ...m,
+          streaming: false,
+          work: Array.isArray(m.work)
+            ? m.work.slice(-40).map(w => ({
+                id: w.id,
+                kind: w.kind,
+                title: w.title,
+                detail: typeof w.detail === "string" ? w.detail.slice(0, 800) : "",
+                output: typeof w.output === "string" ? w.output.slice(0, 800) : "",
+                status: w.status === "running" ? "done" : w.status,
+              }))
+            : undefined,
+        })),
+      });
+    }
+    localStorage.setItem(THREADS_KEY, JSON.stringify(kept));
+  } catch {}
+}
+
+export function loadActiveMap() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ACTIVE_KEY) ?? "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  } catch {}
+  return {};
+}
+
+export function saveActiveMap(map) {
+  try {
+    localStorage.setItem(ACTIVE_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+export function createThread({ scopeKey, terminalId, spaceId, cwd, machine, prefs }) {
+  const now = Date.now();
+  const resolvedSpaceId = spaceId ?? "__global__";
+  const resolvedTerminalId = terminalId ?? null;
+  const resolvedScopeKey = scopeKey ?? (resolvedTerminalId ? `terminal:${resolvedTerminalId}` : `space:${resolvedSpaceId}`);
+  return {
+    id: makeId("thread"),
+    title: "New chat",
+    scopeKey: resolvedScopeKey,
+    terminalId: resolvedTerminalId,
+    spaceId: resolvedSpaceId,
+    cwd: cwd ?? "",
+    machine: machine ?? null,
+    provider: prefs?.provider ?? "claude",
+    model: prefs?.model ?? "",
+    effort: prefs?.effort ?? "high",
+    permissionMode: prefs?.permissionMode ?? "acceptEdits",
+    sessionId: null,
+    bannerError: null,
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+  };
+}
+
+export function deriveThreadTitle(text) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "New chat";
+  return clean.length > 44 ? `${clean.slice(0, 44)}…` : clean;
+}

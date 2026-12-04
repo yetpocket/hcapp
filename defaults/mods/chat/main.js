@@ -1,0 +1,1712 @@
+// t3code-inspired Chat view for Herdr: streams Claude Code and Codex turns
+// with @ files, $ skills, / commands, attachments, model/effort picker,
+// collapsible work log (thinking + tool calls), and thread persistence.
+
+import { View, div, svg, image } from "gpui-kit";
+import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
+import {
+  spaces, panes, terminals, focused, home, checking, theme, settings, window, run, exec, hc,
+  readTextFile, knownAgents, pickFiles, streamStart, streamNext, streamStop,
+  nextCommand, notify,
+} from "herdr";
+import {
+  DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi,
+  buildCatalog, findModelInfo, buildTurnInvocation,
+  createTurnState, applyStreamLine, finalizeTurnState,
+} from "./providers.js";
+import {
+  isFishShell, detectTerminalProvider, formatPromptForTerminal,
+  buildInteractiveLaunchCommand, createTranscriptState,
+  appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+} from "./terminal-sync.js";
+import { BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems } from "./commands.js";
+import {
+  makeId, loadPrefs, savePrefs, loadThreads, saveThreads,
+  loadActiveMap, saveActiveMap, createThread, deriveThreadTitle, threadScopeKey,
+} from "./storage.js";
+
+function formatClock(ms) {
+  const d = new Date(ms ?? Date.now());
+  let h = d.getHours();
+  const m = String(d.getMinutes()).padStart(2, "0");
+  const ampm = h >= 12 ? "PM" : "AM";
+  h = h % 12 || 12;
+  return `${h}:${m} ${ampm}`;
+}
+
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m ${Math.round(s % 60)}s`;
+}
+
+function formatPath(cwd) {
+  if (!cwd) return "";
+  const h = (home() ?? "").replace(/\/+$/, "");
+  if (h && cwd === h) return "~";
+  if (h && cwd.startsWith(h + "/")) return "~" + cwd.slice(h.length);
+  return cwd;
+}
+
+function baseName(path) {
+  const norm = String(path ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return norm.split("/").pop() || norm;
+}
+
+function alpha(hex, aa) {
+  if (typeof hex !== "string" || !hex.startsWith("#")) return hex;
+  if (hex.length === 7) return hex + aa;
+  if (hex.length === 9) return hex.slice(0, 7) + aa;
+  return hex;
+}
+
+function providerIcon(info, size, color) {
+  if (!info?.icon) return svg("mods/chat/sparkles.svg").size(size).flex_none().text_color(color);
+  return info.tint
+    ? svg(info.icon).size(size).flex_none().text_color(color)
+    : image(info.icon).size(size).flex_none();
+}
+
+export default class Chat extends View {
+  init(_props, cx) {
+    this.handle = cx.focus_handle();
+    this.timelineScroll = ScrollHandle.new();
+    this.pickerScroll = ScrollHandle.new();
+    this.menuScroll = ScrollHandle.new();
+
+    this.threads = loadThreads();
+    this.activeMap = loadActiveMap();
+    this.prefs = loadPrefs() ?? {
+      provider: "claude",
+      model: "",
+      effort: "high",
+      permissionMode: "acceptEdits",
+    };
+
+    this.catalog = buildCatalog();
+    this.catalogLoadedFor = null;
+    this.activeStreams = new Map(); // threadId -> streamId (fallback when no terminal)
+    this.termSync = new Map(); // terminalId -> live transcript & screen sync state
+    this.lastTermSignal = ""; // detects turn/status/terminal changes for immediate refresh
+    this.expandedWork = new Set(); // messageId -> expanded
+    this.copiedId = null;
+
+    this.draft = "";
+    this.attachments = [];
+    this.lastScopeKey = null;
+    this.draftsByScope = new Map(); // scopeKey -> { draft, attachments }
+    this.inputFocused = false;
+    this.pickerOpen = false;
+    this.pickerProvider = this.prefs.provider || "claude";
+    this.pickerFilter = "";
+    this.historyOpen = false;
+    this.modeOpen = false;
+
+    this.trigger = null;
+    this.menuIndex = 0;
+    this.filesCache = new Map(); // cwd -> string[]
+    this.skillsCache = new Map(); // cwd -> {id, label, description}[]
+    this.commandsCache = new Map(); // cwd -> {id, label, description}[]
+    this.loadingWorkspaceFor = null;
+    this.shouldScrollBottom = false;
+
+    this.input = TextareaState.new({
+      placeholder: "Ask anything. @ files, $ skills, / commands",
+      value: "",
+      rows: 2,
+    });
+    this.input.set_auto_grow(2, 8);
+    this.input.set_soft_wrap(true);
+    this.input.set_submit_on_enter(true);
+
+    this.input.on("change", (_e, cx) => {
+      this.draft = this.input.value();
+      this.refreshTrigger();
+      cx.notify();
+    });
+    this.input.on("submit", (_e, cx) => {
+      const items = this.currentMenuItems();
+      if (this.trigger && items.length > 0) {
+        const picked = items[Math.min(this.menuIndex, items.length - 1)];
+        this.acceptMenuItem(picked, cx);
+        return;
+      }
+      this.sendCurrent(cx);
+    });
+    this.input.on("focus", (_e, cx) => {
+      this.inputFocused = true;
+      cx.notify();
+    });
+    this.input.on("blur", (_e, cx) => {
+      this.inputFocused = false;
+      cx.notify();
+    });
+
+    this.pickerInput = InputState.new({
+      placeholder: "Search models or type a model ID…",
+      value: "",
+    });
+    this.pickerInput.on("change", (_e, cx) => {
+      this.pickerFilter = this.pickerInput.value();
+      cx.notify();
+    });
+
+    if (checking()) return;
+
+    // Listen for focus commands from pane.go / keybindings.
+    cx.spawn(async cx => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "focus") {
+          this.input.focus();
+          cx.notify();
+        } else if (cmd === "new") {
+          this.startNewThread(cx);
+        }
+      }
+    });
+
+    this.loadCatalog(cx, null);
+    cx.timer.every(900, cx => {
+      if (window()?.visible) this.pollActiveTerminal(cx, false);
+    });
+  }
+
+  async close() {
+    for (const streamId of this.activeStreams.values()) {
+      streamStop(streamId);
+    }
+    this.activeStreams.clear();
+  }
+
+  currentContext() {
+    const allSpaces = spaces();
+    const activeSpace = allSpaces.find(s => s.active) ?? allSpaces[0] ?? null;
+    const f = focused();
+    const allPanes = panes();
+    const activeTab = activeSpace?.tabs?.find(t => t.active) ?? activeSpace?.tabs?.[0] ?? null;
+    const focusedPane = (f?.pane ? allPanes.find(p => p.pane === f.pane) : null)
+      ?? (activeTab ? (allPanes.find(p => p.tab === activeTab.id && p.focused) ?? allPanes.find(p => p.tab === activeTab.id)) : null);
+    const tabPane = focusedPane?.cwd
+      ? focusedPane
+      : (activeTab ? allPanes.find(p => p.tab === activeTab.id && p.cwd) : null);
+    const terminalId = f?.terminal || focusedPane?.terminal || tabPane?.terminal || null;
+    const spaceId = activeSpace?.id ?? "__global__";
+    const scopeKey = terminalId
+      ? `terminal:${terminalId}`
+      : activeTab?.id
+        ? `tab:${activeTab.id}`
+        : `space:${spaceId}`;
+    const cwd = focusedPane?.cwd || tabPane?.cwd || f?.cwd || activeSpace?.folder || home() || "";
+    const machine = activeSpace?.machine ?? null;
+    const terminalName = (activeTab?.named && activeTab.name)
+      || focusedPane?.labels?.["hctui.goal"]
+      || focusedPane?.program?.name
+      || (activeTab?.name && !/^\d+$/.test(activeTab.name) ? activeTab.name : null)
+      || terminalId
+      || null;
+    return {
+      scopeKey,
+      terminalId,
+      tabId: activeTab?.id ?? null,
+      spaceId,
+      spaceName: activeSpace?.name ?? "Workspace",
+      terminalName,
+      branch: focusedPane?.branch ?? tabPane?.branch ?? activeSpace?.branch ?? null,
+      cwd,
+      machine,
+    };
+  }
+
+  scopeThreads(scopeKey) {
+    return this.threads
+      .filter(t => threadScopeKey(t) === scopeKey)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  }
+
+  syncScope(ctx) {
+    if (this.lastScopeKey === ctx.scopeKey) return;
+    if (this.lastScopeKey !== null) {
+      this.draftsByScope.set(this.lastScopeKey, {
+        draft: this.draft,
+        attachments: [...this.attachments],
+      });
+      const saved = this.draftsByScope.get(ctx.scopeKey);
+      this.draft = saved?.draft ?? "";
+      this.attachments = saved?.attachments ? [...saved.attachments] : [];
+      this.trigger = null;
+      this.menuIndex = 0;
+      this.pickerOpen = false;
+      this.historyOpen = false;
+      this.modeOpen = false;
+      this.shouldScrollBottom = true;
+      try { this.input.set_value(this.draft); } catch {}
+    }
+    this.lastScopeKey = ctx.scopeKey;
+  }
+
+  activeThread(ctx) {
+    const activeId = this.activeMap[ctx.scopeKey];
+    let thread = activeId
+      ? this.threads.find(t => t.id === activeId && threadScopeKey(t) === ctx.scopeKey)
+      : null;
+    if (!thread) {
+      const existing = this.scopeThreads(ctx.scopeKey);
+      thread = existing[0] ?? null;
+    }
+    if (!thread) {
+      thread = createThread({
+        scopeKey: ctx.scopeKey,
+        terminalId: ctx.terminalId,
+        spaceId: ctx.spaceId,
+        cwd: ctx.cwd,
+        machine: ctx.machine,
+        prefs: this.effectivePrefs(),
+      });
+      this.threads.unshift(thread);
+      this.activeMap[ctx.scopeKey] = thread.id;
+      if (!checking()) {
+        saveThreads(this.threads);
+        saveActiveMap(this.activeMap);
+      }
+    }
+    return thread;
+  }
+
+  getTerminalInfo(terminalId) {
+    if (!terminalId || typeof terminals !== "function") return null;
+    return terminals().find(t => t.address === terminalId) ?? null;
+  }
+
+  ensureTermSync(terminalId) {
+    let sync = this.termSync.get(terminalId);
+    if (!sync) {
+      sync = {
+        inFlight: false,
+        pid: null,
+        filePath: "",
+        byteOffset: 0,
+        provider: null,
+        sessionId: null,
+        transcript: null,
+        screenPreview: "",
+        pendingPrompt: null,
+        lastPollAt: 0,
+      };
+      this.termSync.set(terminalId, sync);
+    }
+    return sync;
+  }
+
+  isTerminalBusy(terminalId, termInfo) {
+    if (!terminalId) return false;
+    const sync = this.termSync.get(terminalId);
+    if (sync?.pendingPrompt) return true;
+    const status = termInfo?.status;
+    return status === "working";
+  }
+
+  // Returns the live messages to display for `thread`: synced directly from the
+  // linked terminal's Claude/Codex transcript when available, plus any optimistic
+  // prompt just sent from Chat before the transcript flushes it.
+  displayedMessages(ctx, thread, termInfo) {
+    const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    if (!sync) return thread.messages;
+
+    const busy = termInfo?.status === "working";
+    let base = sync.transcript && sync.transcript.messages.length > 0
+      ? sync.transcript.messages.map((m, idx, arr) => {
+          const isLastAssistant = idx === arr.length - 1 && m.role === "assistant";
+          const work = Array.isArray(m.work)
+            ? m.work.map(w => ({
+                ...w,
+                status: (!busy && w.status === "running") ? "done" : w.status,
+              }))
+            : [];
+          return {
+            ...m,
+            work,
+            streaming: isLastAssistant && busy,
+          };
+        })
+      : thread.messages;
+
+    if (sync.pendingPrompt) {
+      const p = sync.pendingPrompt;
+      const alreadySynced = base.some(
+        m => m.role === "user" && m.text.trim() === p.text.trim() && (m.at ?? 0) >= p.at - 10000
+      );
+      if (!alreadySynced) {
+        base = [
+          ...base,
+          {
+            id: p.id,
+            role: "user",
+            text: p.text,
+            attachments: p.attachments ?? [],
+            at: p.at,
+          },
+          {
+            id: `${p.id}-wait`,
+            role: "assistant",
+            text: "",
+            work: [],
+            error: null,
+            streaming: true,
+            provider: sync.provider || thread.provider,
+            model: sync.transcript?.model || thread.model,
+            at: p.at,
+            durationMs: 0,
+          },
+        ];
+      }
+    }
+
+    return base;
+  }
+
+  pollActiveTerminal(cx, force = false) {
+    if (checking()) return;
+    const ctx = this.currentContext();
+    const terminalId = ctx.terminalId;
+    if (!terminalId) return;
+
+    const termInfo = this.getTerminalInfo(terminalId);
+    const sync = this.ensureTermSync(terminalId);
+    if (sync.inFlight) return;
+
+    const now = Date.now();
+    const busy = this.isTerminalBusy(terminalId, termInfo);
+    const minInterval = busy ? 700 : 2400;
+    if (!force && now - sync.lastPollAt < minInterval) return;
+
+    sync.inFlight = true;
+    sync.lastPollAt = now;
+    const providerHint = detectTerminalProvider(termInfo) || sync.provider || "";
+    const machine = ctx.machine ?? null;
+    const cwd = ctx.cwd ?? "";
+
+    cx.spawn(async cx => {
+      try {
+        let pid = termInfo?.pid ?? sync.pid ?? null;
+        if (!pid) {
+          try {
+            const r = await hc(["get", terminalId, "--json"]);
+            if (r.code === 0 && r.stdout.trim()) {
+              const parsed = JSON.parse(r.stdout);
+              if (parsed?.pid) pid = parsed.pid;
+            }
+          } catch {}
+        }
+        if (pid) sync.pid = pid;
+
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(pid ?? ""), cwd, sync.filePath || "", String(sync.byteOffset || 0), providerHint],
+          { on: machine, timeout: 8000 }
+        );
+        if (r.code !== 0) return;
+
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+        let changed = false;
+
+        if (header.startsWith("FULL\t") || header.startsWith("DELTA\t")) {
+          const [kind, provider, sessionId, sizeStr, filePath] = header.split("\t");
+          const size = Number(sizeStr) || 0;
+          if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
+            sync.transcript = createTranscriptState(provider || "claude");
+          }
+          sync.provider = provider || sync.provider || "claude";
+          sync.sessionId = sessionId || sync.sessionId;
+          sync.filePath = filePath || sync.filePath;
+          sync.byteOffset = size;
+          sync.screenPreview = "";
+
+          const parsedChanged = sync.provider === "codex"
+            ? appendCodexTranscriptLines(sync.transcript, body)
+            : appendClaudeTranscriptLines(sync.transcript, body);
+
+          if (parsedChanged || kind === "FULL") {
+            changed = true;
+            const thread = this.activeThread(ctx);
+            thread.provider = sync.provider;
+            if (sync.transcript.model) thread.model = sync.transcript.model;
+            if (sync.sessionId) thread.sessionId = sync.sessionId;
+            thread.bannerError = null;
+            const firstUser = sync.transcript.messages.find(m => m.role === "user" && m.text);
+            if (firstUser) thread.title = deriveThreadTitle(firstUser.text);
+            this.shouldScrollBottom = true;
+          }
+
+          if (sync.pendingPrompt && sync.transcript.messages.length > 0) {
+            const p = sync.pendingPrompt;
+            const matched = sync.transcript.messages.some(
+              m => m.role === "user" && m.text.trim() === p.text.trim() && (m.at ?? 0) >= p.at - 10000
+            );
+            if (matched) {
+              sync.pendingPrompt = null;
+              changed = true;
+            }
+          }
+        } else if (header === "NONE") {
+          // No structured agent JSONL yet (plain shell or non-Claude/Codex CLI):
+          // read live terminal screen/history so Terminal output is still visible in Chat.
+          try {
+            const readRes = await hc(["read", terminalId, "--lines", "120"]);
+            if (readRes.code === 0) {
+              const cleaned = stripAnsi(readRes.stdout ?? "")
+                .replace(/\r/g, "")
+                .replace(/\n+$/, "");
+              if (cleaned !== sync.screenPreview) {
+                sync.screenPreview = cleaned;
+                changed = true;
+              }
+            }
+          } catch {}
+        }
+
+        if (sync.pendingPrompt && Date.now() - sync.pendingPrompt.at > 25000 && termInfo?.status !== "working") {
+          sync.pendingPrompt = null;
+          changed = true;
+        }
+
+        if (changed) cx.notify();
+      } catch {
+      } finally {
+        sync.inFlight = false;
+      }
+    });
+  }
+
+  effectivePrefs() {
+    const def = this.catalog.defaultSelection;
+    return {
+      provider: this.prefs.provider || def.provider,
+      model: this.prefs.model || def.model,
+      effort: this.prefs.effort || def.effort,
+      permissionMode: this.prefs.permissionMode || def.permissionMode,
+    };
+  }
+
+  persist() {
+    if (checking()) return;
+    saveThreads(this.threads);
+    saveActiveMap(this.activeMap);
+    savePrefs(this.prefs);
+  }
+
+  loadCatalog(cx, machine) {
+    const key = machine ?? "";
+    if (this.catalogLoadedFor === key) return;
+    this.catalogLoadedFor = key;
+
+    cx.spawn(async cx => {
+      const h = machine ? null : (home() ?? "").replace(/\/+$/, "");
+      const [agentsRes, claudeRaw, codexTomlRaw] = await Promise.all([
+        knownAgents({ on: machine }).catch(() => []),
+        h ? readTextFile(`${h}/.claude/settings.json`).catch(() => null) : Promise.resolve(null),
+        h ? readTextFile(`${h}/.codex/config.toml`).catch(() => null) : Promise.resolve(null),
+      ]);
+      let codexCatalogRaw = null;
+      if (h) {
+        codexCatalogRaw = await readTextFile(`${h}/.codex/models.json`).catch(() => null);
+      }
+      this.catalog = buildCatalog({
+        claudeSettingsRaw: claudeRaw,
+        codexConfigRaw: codexTomlRaw,
+        codexCatalogRaw,
+        knownAgentsList: agentsRes,
+      });
+
+      // Fill missing preference fields from discovered defaults.
+      const def = this.catalog.defaultSelection;
+      if (!this.prefs.provider) this.prefs.provider = def.provider;
+      const prov = this.catalog.providers.find(p => p.id === this.prefs.provider);
+      if (!this.prefs.model) {
+        this.prefs.model = prov?.defaultModel || def.model;
+      }
+      if (!this.prefs.effort) {
+        this.prefs.effort = prov?.defaultEffort || def.effort;
+      }
+      this.pickerProvider = this.prefs.provider;
+
+      // Update any untouched empty thread so it picks up the discovered default model.
+      for (const th of this.threads) {
+        if (!th.messages.length && !th.model) {
+          th.provider = this.prefs.provider;
+          th.model = this.prefs.model;
+          th.effort = this.prefs.effort;
+          th.permissionMode = this.prefs.permissionMode;
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  ensureWorkspaceIndex(cx, ctx) {
+    const key = `${ctx.machine ?? ""}:${ctx.cwd}`;
+    if (!ctx.cwd || this.loadingWorkspaceFor === key || this.filesCache.has(key)) return;
+    this.loadingWorkspaceFor = key;
+
+    cx.spawn(async cx => {
+      // 1. Workspace files via git ls-files, falling back to shallow find.
+      let files = [];
+      try {
+        const r = await exec("git", ["ls-files", "--cached", "--others", "--exclude-standard"], {
+          cwd: ctx.cwd,
+          on: ctx.machine,
+          timeout: 8000,
+        });
+        if (r.code === 0 && r.stdout.trim()) {
+          files = r.stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 1500);
+        }
+      } catch {}
+      if (!files.length) {
+        try {
+          const r = await exec("find", [".", "-maxdepth", "3", "-not", "-path", "*/.*"], {
+            cwd: ctx.cwd,
+            on: ctx.machine,
+            timeout: 8000,
+          });
+          if (r.code === 0) {
+            files = r.stdout
+              .split(/\r?\n/)
+              .map(l => l.replace(/^\.\//, "").trim())
+              .filter(l => l && l !== ".")
+              .slice(0, 800);
+          }
+        } catch {}
+      }
+      this.filesCache.set(key, files);
+
+      // 2. Discover skills ($ skills) and slash commands (/ commands) locally.
+      const skills = [];
+      const cmds = [];
+      const seenSkill = new Set();
+      const seenCmd = new Set();
+      const h = (home() ?? "").replace(/\/+$/, "");
+
+      const scanDirs = async (dirs, kind) => {
+        for (const dir of dirs) {
+          if (!dir) continue;
+          try {
+            const r = await exec("ls", ["-1", dir], { on: ctx.machine, timeout: 4000 });
+            if (r.code !== 0) continue;
+            for (const entry of r.stdout.split(/\r?\n/)) {
+              const name = entry.trim().replace(/\.md$/i, "");
+              if (!name || name.startsWith(".")) continue;
+              if (kind === "skill" && !seenSkill.has(name)) {
+                seenSkill.add(name);
+                skills.push({ id: name, label: `$${name}`, description: formatPath(dir) });
+              } else if (kind === "cmd" && !seenCmd.has(name)) {
+                seenCmd.add(name);
+                cmds.push({ id: name, label: `/${name}`, description: formatPath(dir) });
+              }
+            }
+          } catch {}
+        }
+      };
+
+      const skillDirs = [
+        `${ctx.cwd}/.claude/skills`,
+        `${ctx.cwd}/.codex/skills`,
+        ...(!ctx.machine && h ? [`${h}/.claude/skills`, `${h}/.codex/skills`] : []),
+      ];
+      const cmdDirs = [
+        `${ctx.cwd}/.claude/commands`,
+        ...(!ctx.machine && h ? [`${h}/.claude/commands`] : []),
+      ];
+      await Promise.all([scanDirs(skillDirs, "skill"), scanDirs(cmdDirs, "cmd")]);
+      this.skillsCache.set(key, skills);
+      this.commandsCache.set(key, cmds);
+      cx.notify();
+    });
+  }
+
+  refreshTrigger() {
+    let cursor = this.draft.length;
+    try {
+      const sel = this.input.selected_range();
+      if (sel && typeof sel.end === "number") cursor = sel.end;
+    } catch {}
+    const next = detectTrigger(this.draft, cursor);
+    const changed = !next || !this.trigger || next.trigger !== this.trigger.trigger || next.query !== this.trigger.query;
+    this.trigger = next;
+    if (changed) this.menuIndex = 0;
+  }
+
+  currentMenuItems() {
+    if (!this.trigger) return [];
+    const ctx = this.currentContext();
+    const key = `${ctx.machine ?? ""}:${ctx.cwd}`;
+    if (this.trigger.trigger === "@") {
+      const files = (this.filesCache.get(key) ?? []).map(p => ({
+        id: p,
+        label: `@${p}`,
+        description: "",
+      }));
+      return filterItems(files, this.trigger.query, 10);
+    }
+    if (this.trigger.trigger === "$") {
+      const skills = this.skillsCache.get(key) ?? [];
+      return filterItems(skills, this.trigger.query, 10);
+    }
+    if (this.trigger.trigger === "/") {
+      const extra = this.commandsCache.get(key) ?? [];
+      const merged = [...BUILTIN_COMMANDS, ...extra.filter(c => !BUILTIN_COMMANDS.some(b => b.id === c.id))];
+      return filterItems(merged, this.trigger.query, 10);
+    }
+    return [];
+  }
+
+  acceptMenuItem(item, cx) {
+    if (!item || !this.trigger) return;
+    // Built-in slash command executed immediately if the whole input is just `/cmd`.
+    if (
+      this.trigger.trigger === "/" &&
+      this.trigger.start === 0 &&
+      BUILTIN_COMMANDS.some(b => b.id === item.id)
+    ) {
+      this.clearComposer();
+      this.trigger = null;
+      this.runBuiltinCommand(item.id, cx);
+      return;
+    }
+    const { text, cursor } = applyCompletion(this.draft, this.trigger, item.label);
+    this.draft = text;
+    this.input.set_value(text);
+    this.input.set_selected_range({ start: cursor, end: cursor });
+    this.trigger = null;
+    this.menuIndex = 0;
+    this.input.focus();
+    cx.notify();
+  }
+
+  runBuiltinCommand(cmdId, cx) {
+    const ctx = this.currentContext();
+    const thread = this.activeThread(ctx);
+    if (cmdId === "new") {
+      this.startNewThread(cx);
+      return;
+    }
+    if (cmdId === "clear") {
+      this.stopThread(thread.id, cx);
+      if (ctx.terminalId) {
+        const termInfo = this.getTerminalInfo(ctx.terminalId);
+        const sync = this.termSync.get(ctx.terminalId);
+        const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
+        if (sync) {
+          sync.pendingPrompt = null;
+          sync.filePath = "";
+          sync.byteOffset = 0;
+          sync.transcript = null;
+          sync.screenPreview = "";
+        }
+        if (runningProvider === "claude" || runningProvider === "codex") {
+          cx.spawn(async cx => {
+            try { await hc(["send", "--force", ctx.terminalId, "/clear"]); } catch {}
+            this.pollActiveTerminal(cx, true);
+          });
+        }
+      }
+      thread.messages = [];
+      thread.sessionId = null;
+      thread.bannerError = null;
+      thread.title = "New chat";
+      thread.updatedAt = Date.now();
+      this.persist();
+      cx.notify();
+      return;
+    }
+    if (cmdId === "model") {
+      this.pickerOpen = true;
+      this.historyOpen = false;
+      this.modeOpen = false;
+      this.pickerProvider = thread.provider || this.prefs.provider;
+      cx.notify();
+      return;
+    }
+    if (cmdId === "effort") {
+      const info = findModelInfo(this.catalog, thread.provider, thread.model);
+      const list = info?.model?.efforts?.length ? info.model.efforts : DEFAULT_EFFORTS;
+      const idx = list.indexOf(thread.effort);
+      const next = list[(idx + 1) % list.length];
+      this.selectModel(thread.provider, thread.model, next, cx);
+      return;
+    }
+    if (cmdId === "mode") {
+      const idx = PERMISSION_MODES.findIndex(m => m.id === thread.permissionMode);
+      const next = PERMISSION_MODES[(idx + 1) % PERMISSION_MODES.length].id;
+      this.selectPermissionMode(next, cx);
+      return;
+    }
+    if (cmdId === "terminal") {
+      run("layout.select", { stack: "work-mode", child: "main" });
+      return;
+    }
+    if (cmdId === "help") {
+      thread.messages.push({
+        id: makeId("msg"),
+        role: "assistant",
+        text: [
+          "### Chat commands & shortcuts",
+          "",
+          "- **`@`** — mention workspace files",
+          "- **`$`** — insert Claude/Codex skills",
+          "- **`/`** — `/new`, `/clear`, `/model`, `/effort`, `/mode`, `/terminal`, `/help`",
+          "- **`Enter`** to send · **`Shift+Enter`** for newline · **`Esc`** to close popups or stop streaming",
+          "- Drag & drop files onto the composer or click the paperclip icon to attach files/images.",
+        ].join("\n"),
+        work: [],
+        error: null,
+        streaming: false,
+        provider: thread.provider,
+        model: "System",
+        at: Date.now(),
+      });
+      this.shouldScrollBottom = true;
+      this.persist();
+      cx.notify();
+    }
+  }
+
+  clearComposer() {
+    this.draft = "";
+    this.attachments = [];
+    this.trigger = null;
+    this.menuIndex = 0;
+    this.input.set_value("");
+  }
+
+  startNewThread(cx) {
+    const ctx = this.currentContext();
+    this.historyOpen = false;
+    this.pickerOpen = false;
+    this.modeOpen = false;
+    this.clearComposer();
+    if (ctx.terminalId) {
+      // Open a fresh terminal tab in this space so the new chat has its own linked terminal.
+      run("tab.new", {});
+      cx.notify();
+      return;
+    }
+    const thread = createThread({
+      scopeKey: ctx.scopeKey,
+      terminalId: ctx.terminalId,
+      spaceId: ctx.spaceId,
+      cwd: ctx.cwd,
+      machine: ctx.machine,
+      prefs: this.effectivePrefs(),
+    });
+    this.threads.unshift(thread);
+    this.activeMap[ctx.scopeKey] = thread.id;
+    this.persist();
+    this.input.focus();
+    cx.notify();
+  }
+
+  switchThread(threadId, cx) {
+    const ctx = this.currentContext();
+    this.activeMap[ctx.scopeKey] = threadId;
+    this.historyOpen = false;
+    this.shouldScrollBottom = true;
+    this.persist();
+    cx.notify();
+  }
+
+  deleteThread(threadId, cx) {
+    this.stopThread(threadId);
+    this.threads = this.threads.filter(t => t.id !== threadId);
+    const ctx = this.currentContext();
+    if (this.activeMap[ctx.scopeKey] === threadId) {
+      const next = this.scopeThreads(ctx.scopeKey)[0];
+      if (next) this.activeMap[ctx.scopeKey] = next.id;
+      else delete this.activeMap[ctx.scopeKey];
+    }
+    this.persist();
+    cx.notify();
+  }
+
+  selectModel(provider, model, effort, cx) {
+    const ctx = this.currentContext();
+    const thread = this.activeThread(ctx);
+    const changedProvider = thread.provider !== provider;
+    thread.provider = provider;
+    thread.model = model;
+    if (effort !== undefined) thread.effort = effort;
+    // Switching provider starts a fresh provider session on the next turn.
+    if (changedProvider) thread.sessionId = null;
+
+    this.prefs.provider = provider;
+    this.prefs.model = model;
+    if (effort !== undefined) this.prefs.effort = effort;
+    this.pickerProvider = provider;
+    this.persist();
+    cx.notify();
+  }
+
+  selectPermissionMode(mode, cx) {
+    const ctx = this.currentContext();
+    const thread = this.activeThread(ctx);
+    thread.permissionMode = mode;
+    this.prefs.permissionMode = mode;
+    this.modeOpen = false;
+    this.persist();
+    cx.notify();
+  }
+
+  stopThread(threadId, cx) {
+    const ctx = this.currentContext();
+    if (ctx.terminalId) {
+      const sync = this.termSync.get(ctx.terminalId);
+      const termInfo = this.getTerminalInfo(ctx.terminalId);
+      if (sync?.pendingPrompt || termInfo?.status === "working") {
+        if (sync) sync.pendingPrompt = null;
+        if (cx) {
+          cx.spawn(async cx => {
+            try { await hc(["interrupt", ctx.terminalId]); } catch {}
+            this.pollActiveTerminal(cx, true);
+          });
+          cx.notify();
+        } else {
+          hc(["interrupt", ctx.terminalId]).catch(() => {});
+        }
+      }
+    }
+    const sid = this.activeStreams.get(threadId);
+    if (!sid) return;
+    this.activeStreams.delete(threadId);
+    streamStop(sid);
+    const thread = this.threads.find(t => t.id === threadId);
+    if (thread) {
+      const last = thread.messages[thread.messages.length - 1];
+      if (last && last.role === "assistant" && last.streaming) {
+        last.streaming = false;
+        for (const w of last.work ?? []) {
+          if (w.status === "running") w.status = "done";
+        }
+        if (!last.text && !last.error) {
+          last.text = "*Stopped.*";
+        }
+      }
+      this.persist();
+    }
+    cx?.notify();
+  }
+
+  sendCurrent(cx, overridePrompt = null) {
+    const ctx = this.currentContext();
+    const thread = this.activeThread(ctx);
+    if (this.activeStreams.has(thread.id)) return;
+
+    const rawPrompt = overridePrompt !== null ? overridePrompt : this.draft;
+    const text = String(rawPrompt ?? "").trim();
+    const files = overridePrompt !== null ? [] : [...this.attachments];
+    if (!text && !files.length) return;
+
+    // Handle bare built-in slash command typed directly.
+    if (text.startsWith("/") && !text.includes(" ") && !files.length) {
+      const cmdId = text.slice(1).toLowerCase();
+      if (BUILTIN_COMMANDS.some(b => b.id === cmdId)) {
+        this.clearComposer();
+        this.runBuiltinCommand(cmdId, cx);
+        return;
+      }
+    }
+
+    const prefs = this.effectivePrefs();
+    const provider = thread.provider || prefs.provider;
+    const model = thread.model || prefs.model;
+    const effort = thread.effort || prefs.effort;
+    const permissionMode = thread.permissionMode || prefs.permissionMode;
+
+    thread.provider = provider;
+    thread.model = model;
+    thread.effort = effort;
+    thread.permissionMode = permissionMode;
+    thread.cwd = ctx.cwd || thread.cwd;
+    thread.machine = ctx.machine ?? thread.machine ?? null;
+    thread.bannerError = null;
+    if (!thread.messages.length || thread.title === "New chat") {
+      thread.title = deriveThreadTitle(text || baseName(files[0]));
+    }
+
+    const now = Date.now();
+    thread.updatedAt = now;
+
+    // Primary path: linked live terminal — send directly into this terminal via `hc send`
+    // so everything entered in Chat is immediately visible in Terminal (and vice versa).
+    if (ctx.terminalId) {
+      const terminalId = ctx.terminalId;
+      const termInfo = this.getTerminalInfo(terminalId);
+      const sync = this.ensureTermSync(terminalId);
+      const runningProvider = sync.provider || detectTerminalProvider(termInfo);
+
+      const toSend = runningProvider
+        ? formatPromptForTerminal(text, files)
+        : buildInteractiveLaunchCommand({
+            provider,
+            model,
+            effort,
+            permissionMode,
+            prompt: text,
+            attachments: files,
+            isFish: isFishShell(termInfo),
+          });
+
+      sync.pendingPrompt = {
+        id: makeId("u"),
+        text,
+        attachments: files,
+        at: now,
+      };
+      if (overridePrompt === null) this.clearComposer();
+      this.pickerOpen = false;
+      this.historyOpen = false;
+      this.modeOpen = false;
+      this.shouldScrollBottom = true;
+      this.persist();
+      cx.notify();
+
+      cx.spawn(async cx => {
+        try {
+          const r = await hc(["send", "--force", terminalId, toSend]);
+          if (r.code !== 0) {
+            sync.pendingPrompt = null;
+            thread.bannerError = (r.stderr || r.stdout || `Failed to send to terminal ${terminalId}`).trim();
+            this.persist();
+            cx.notify();
+            return;
+          }
+          // Poll quickly so the new user turn and streaming response appear immediately.
+          this.pollActiveTerminal(cx, true);
+        } catch (err) {
+          sync.pendingPrompt = null;
+          thread.bannerError = String(err?.message ?? err ?? `Failed to send to terminal ${terminalId}`);
+          this.persist();
+          cx.notify();
+        }
+      });
+      return;
+    }
+
+    thread.messages.push({
+      id: makeId("u"),
+      role: "user",
+      text,
+      attachments: files,
+      at: now,
+    });
+
+    const assistantMsg = {
+      id: makeId("a"),
+      role: "assistant",
+      text: "",
+      work: [],
+      error: null,
+      streaming: true,
+      provider,
+      model,
+      effort,
+      at: now,
+      durationMs: 0,
+    };
+    thread.messages.push(assistantMsg);
+
+    if (overridePrompt === null) this.clearComposer();
+    this.pickerOpen = false;
+    this.historyOpen = false;
+    this.modeOpen = false;
+    this.shouldScrollBottom = true;
+    this.persist();
+    cx.notify();
+
+    const inv = buildTurnInvocation({
+      provider,
+      model,
+      effort,
+      permissionMode,
+      sessionId: thread.sessionId,
+      cwd: thread.cwd,
+      prompt: text,
+      attachments: files,
+    });
+
+    let streamId;
+    try {
+      streamId = streamStart(inv.command, inv.args, {
+        cwd: thread.cwd || undefined,
+        on: thread.machine || undefined,
+        stdin: inv.stdin,
+        shell: true,
+      });
+    } catch (err) {
+      assistantMsg.streaming = false;
+      assistantMsg.error = String(err?.message ?? err ?? "Failed to start provider process");
+      thread.bannerError = assistantMsg.error;
+      this.persist();
+      cx.notify();
+      return;
+    }
+
+    this.activeStreams.set(thread.id, streamId);
+    const turnState = createTurnState();
+    const startedAt = Date.now();
+    const stderrLines = [];
+    let exitCode = 0;
+
+    cx.spawn(async cx => {
+      try {
+        for (;;) {
+          const ev = await streamNext(streamId);
+          if (!ev) break;
+          if (this.activeStreams.get(thread.id) !== streamId) break;
+
+          if (ev.kind === "stdout") {
+            const changed = applyStreamLine(provider, turnState, ev.line);
+            if (changed) {
+              if (turnState.sessionId) thread.sessionId = turnState.sessionId;
+              if (turnState.model) assistantMsg.model = turnState.model;
+              assistantMsg.text = turnState.text;
+              assistantMsg.work = [...turnState.work];
+              if (turnState.error) {
+                assistantMsg.error = turnState.error;
+                thread.bannerError = turnState.error;
+              }
+              this.shouldScrollBottom = true;
+              cx.notify();
+            }
+          } else if (ev.kind === "stderr") {
+            if (ev.line) stderrLines.push(ev.line);
+          } else if (ev.kind === "error") {
+            turnState.error = ev.message || "Provider process failed to start";
+            exitCode = -1;
+            break;
+          } else if (ev.kind === "exit") {
+            exitCode = typeof ev.code === "number" ? ev.code : 0;
+            break;
+          }
+        }
+      } catch (err) {
+        turnState.error = String(err?.message ?? err ?? "Stream interrupted");
+        exitCode = -1;
+      } finally {
+        if (this.activeStreams.get(thread.id) === streamId) {
+          this.activeStreams.delete(thread.id);
+        }
+        finalizeTurnState(turnState, exitCode, stderrLines);
+        if (turnState.sessionId) thread.sessionId = turnState.sessionId;
+        assistantMsg.text = turnState.text;
+        assistantMsg.work = [...turnState.work];
+        assistantMsg.error = turnState.error;
+        assistantMsg.streaming = false;
+        assistantMsg.durationMs = turnState.durationMs ?? (Date.now() - startedAt);
+        assistantMsg.at = Date.now();
+        if (turnState.error) {
+          thread.bannerError = turnState.error;
+        }
+        thread.updatedAt = Date.now();
+        this.shouldScrollBottom = true;
+        this.persist();
+        cx.notify();
+      }
+    });
+  }
+
+  attachFiles(cx) {
+    cx.spawn(async cx => {
+      try {
+        const picked = await pickFiles({ prompt: "Attach", multiple: true });
+        if (!Array.isArray(picked) || !picked.length) return;
+        const next = [...this.attachments];
+        for (const p of picked) {
+          if (typeof p === "string" && p && !next.includes(p)) next.push(p);
+        }
+        this.attachments = next;
+        cx.notify();
+      } catch {}
+    });
+  }
+
+  onKeyDown(e, cx) {
+    const items = this.currentMenuItems();
+    if (this.trigger && items.length > 0) {
+      if (e.key === "down") {
+        this.menuIndex = (this.menuIndex + 1) % items.length;
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+      if (e.key === "up") {
+        this.menuIndex = (this.menuIndex - 1 + items.length) % items.length;
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+      if (e.key === "tab") {
+        this.acceptMenuItem(items[Math.min(this.menuIndex, items.length - 1)], cx);
+        cx.stop_propagation();
+        return;
+      }
+    }
+    if (e.key === "escape") {
+      if (this.trigger) {
+        this.trigger = null;
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+      if (this.pickerOpen || this.historyOpen || this.modeOpen) {
+        this.pickerOpen = false;
+        this.historyOpen = false;
+        this.modeOpen = false;
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+      const ctx = this.currentContext();
+      const thread = this.activeThread(ctx);
+      const termInfo = this.getTerminalInfo(ctx.terminalId);
+      if (this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo)) {
+        this.stopThread(thread.id, cx);
+        cx.stop_propagation();
+      }
+    }
+    if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control)) {
+      this.sendCurrent(cx);
+      cx.stop_propagation();
+    }
+  }
+
+  renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, cx) {
+    const modeInfo = PERMISSION_MODES.find(m => m.id === thread.permissionMode) ?? PERMISSION_MODES[0];
+    const iconBtn = (id, icon, tip, active, onClick) =>
+      div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+        .when(active, el => el.bg(t.selected).text_color(t.foreground))
+        .when(!active, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(tip)
+        .on_click(onClick)
+        .child(svg(icon).size(14));
+
+    return h_flex().id("chat-header").h(36).px(16).gap(8).flex_none().items_center()
+      .border_b(1).border_color(t.border)
+      // Breadcrumb: space / thread title (matches t3code header)
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().text_size(12.5)
+        .child(div().flex_none().font_medium().text_color(t.muted).child(ctx.spaceName))
+        .child(div().flex_none().text_color(t.dim).child("/"))
+        .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(thread.title || "New chat"))
+        .when(Boolean(ctx.branch), el => el.child(
+          div().flex_none().ml(4).px(6).h(19).flex().items_center().rounded(5)
+            .bg(t.raised).text_size(11).text_color(t.dim).child(ctx.branch)
+        )))
+      // Right controls: permission mode pill, thread history, new chat, clear
+      .child(h_flex().gap(4).flex_none().items_center()
+        .child(h_flex().id("chat-mode-btn").h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer()
+          .text_size(11.5)
+          .when(this.modeOpen, el => el.bg(t.selected).text_color(t.foreground))
+          .when(!this.modeOpen, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+          .tooltip(`Permission mode: ${modeInfo.label}`)
+          .on_click((_e, cx) => {
+            this.modeOpen = !this.modeOpen;
+            this.pickerOpen = false;
+            this.historyOpen = false;
+            cx.notify();
+          })
+          .child(svg("mods/chat/sliders.svg").size(12))
+          .child(modeInfo.label))
+        .when(allSpaceThreads.length > 1, el => el.child(
+          iconBtn("chat-history-btn", "mods/chat/history.svg", `Threads (${allSpaceThreads.length})`, this.historyOpen, (_e, cx) => {
+            this.historyOpen = !this.historyOpen;
+            this.pickerOpen = false;
+            this.modeOpen = false;
+            cx.notify();
+          })
+        ))
+        .child(iconBtn("chat-new-btn", "mods/workspace-chrome/plus.svg", "New chat", false, (_e, cx) => this.startNewThread(cx)))
+        .when(hasMessages, el => el.child(
+          iconBtn("chat-clear-btn", "mods/chat/trash.svg", "Clear thread", false, (_e, cx) => this.runBuiltinCommand("clear", cx))
+        )));
+  }
+
+  renderHeaderPopovers(t, ctx, thread, allScopeThreads) {
+    if (this.modeOpen) {
+      return div().id("chat-mode-popover").px(16).pt(6).flex_none()
+        .child(h_flex().justify_end()
+          .child(v_flex().w(270).p(6).gap(2).rounded(10).bg(t.popover).border(1).border_color(t.border).shadow_md()
+            .child(div().px(8).py(4).text_size(11).font_medium().text_color(t.dim).child("Permission mode"))
+            .children(PERMISSION_MODES.map(m => {
+              const active = thread.permissionMode === m.id;
+              return h_flex().id(`chat-mode-${m.id}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+                .when(active, el => el.bg(t.selected))
+                .hover(s => s.bg(t.hover))
+                .on_click((_e, cx) => this.selectPermissionMode(m.id, cx))
+                .child(v_flex().flex_1().min_w(0).gap(1)
+                  .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(m.label))
+                  .child(div().text_size(11).text_color(t.dim).child(m.description)))
+                .when(active, el => el.child(svg("mods/chat/check.svg").size(13).text_color(t.accent)));
+            }))));
+    }
+    if (this.historyOpen) {
+      return div().id("chat-history-popover").px(16).pt(6).flex_none()
+        .child(h_flex().justify_end()
+          .child(v_flex().w(300).max_h(260).p(6).gap(2).rounded(10).bg(t.popover).border(1).border_color(t.border).shadow_md().overflow_y_scrollbar()
+            .child(h_flex().px(8).py(4).items_center().justify_between()
+              .child(div().text_size(11).font_medium().text_color(t.dim).child(ctx.terminalId ? "Threads in this terminal" : "Threads in this space"))
+              .child(div().id("chat-history-new").text_size(11).text_color(t.accent).cursor_pointer()
+                .on_click((_e, cx) => this.startNewThread(cx)).child("+ New")))
+            .children(allScopeThreads.map(th => {
+              const active = th.id === thread.id;
+              return h_flex().id(`chat-th-${th.id}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+                .when(active, el => el.bg(t.selected))
+                .hover(s => s.bg(t.hover))
+                .on_click((_e, cx) => this.switchThread(th.id, cx))
+                .child(v_flex().flex_1().min_w(0).gap(1)
+                  .child(div().truncate().text_size(12.5).font_medium().text_color(t.foreground).child(th.title || "New chat"))
+                  .child(div().text_size(11).text_color(t.dim).child(`${th.messages.length} msgs · ${formatClock(th.updatedAt)}`)))
+                .child(div().id(`chat-th-del-${th.id}`).p(3).rounded(4).text_color(t.dim)
+                  .hover(s => s.bg(t.hover).text_color(t.blocked))
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.deleteThread(th.id, cx); })
+                  .child(svg("mods/workspace-chrome/x.svg").size(11)));
+            }))));
+    }
+    return null;
+  }
+
+  renderBannerLane(t, thread, providerInfo) {
+    const missingCli = providerInfo && !providerInfo.installed
+      ? `${providerInfo.name} CLI is not installed on this machine.`
+      : null;
+    const bannerText = thread.bannerError || missingCli;
+    if (!bannerText) return null;
+
+    // Centered pill alert matching t3code's ThreadErrorBanner / Image #1.
+    return h_flex().id("chat-banner-lane").px(20).pt(10).pb(2).flex_none().justify_center()
+      .child(h_flex().max_w(640).px(14).py(8).gap(9).items_center().rounded(12)
+        .bg(alpha(t.blocked, "14")).border(1).border_color(alpha(t.blocked, "66"))
+        .child(svg("mods/chat/alert-circle.svg").size(15).flex_none().text_color(t.blocked))
+        .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.blocked).child(bannerText))
+        .when(Boolean(thread.bannerError), el => el.child(
+          div().id("chat-banner-dismiss").p(3).rounded(5).flex_none().text_color(t.muted).cursor_pointer()
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => {
+              thread.bannerError = null;
+              this.persist();
+              cx.notify();
+            })
+            .child(svg("mods/workspace-chrome/x.svg").size(12))
+        )));
+  }
+
+  renderWorkLog(t, msg) {
+    const items = Array.isArray(msg.work) ? msg.work : [];
+    if (!items.length) return null;
+    const expanded = this.expandedWork.has(msg.id);
+    const running = items.find(w => w.status === "running");
+    const summary = running
+      ? `${running.title}${running.detail ? `: ${running.detail}` : "…"}`
+      : `${items.length} ${items.length === 1 ? "step" : "steps"}${msg.durationMs ? ` · ${formatDuration(msg.durationMs)}` : ""}`;
+
+    return v_flex().mb(8).gap(4)
+      .child(h_flex().id(`work-toggle-${msg.id}`).h(24).px(8).gap(6).self_start().items_center().rounded(6).cursor_pointer()
+        .bg(alpha(t.raised, "88")).hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          if (expanded) this.expandedWork.delete(msg.id);
+          else this.expandedWork.add(msg.id);
+          cx.notify();
+        })
+        .child(running
+          ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
+          : svg("mods/chat/wrench.svg").size(12).text_color(t.dim))
+        .child(div().max_w(520).truncate().text_size(11.5).text_color(t.muted).child(summary))
+        .child(svg(`mods/workspace-chrome/chevron-${expanded ? "down" : "right"}.svg`).size(12).text_color(t.dim)))
+      .when(expanded, el => el.child(
+        v_flex().pl(10).gap(6).border_l(2).border_color(t.border)
+          .children(items.map((w, idx) =>
+            v_flex().id(`work-${msg.id}-${idx}`).p(8).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.border)
+              .child(h_flex().gap(6).items_center().text_size(11.5)
+                .child(w.status === "running"
+                  ? svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)
+                  : w.status === "error"
+                    ? svg("mods/chat/alert-circle.svg").size(11).text_color(t.blocked)
+                    : svg(w.kind === "thinking" ? "mods/chat/sparkles.svg" : "mods/chat/check.svg").size(11).text_color(t.done))
+                .child(div().font_medium().text_color(t.foreground).child(w.title))
+                .when(Boolean(w.detail && w.kind !== "thinking"), el => el.child(
+                  div().flex_1().min_w(0).truncate().text_color(t.muted).child(w.detail)
+                )))
+              .when(Boolean(w.detail && w.kind === "thinking"), el => el.child(
+                div().text_size(11.5).text_color(t.muted).child(w.detail)
+              ))
+              .when(Boolean(w.output), el => el.child(
+                div().mt(2).p(6).rounded(6).bg(t.background).text_size(11).text_color(t.dim).child(w.output)
+              ))
+          ))
+      ));
+  }
+
+  renderMessage(t, msg, thread, messages, idx, running) {
+    if (msg.role === "user") {
+      // Right-aligned user bubble matching Image #1.
+      return h_flex().id(`chat-msg-${msg.id}`).w_full().justify_end().py(4)
+        .child(v_flex().max_w(600).gap(6).items_end()
+          .when(Array.isArray(msg.attachments) && msg.attachments.length > 0, el => el.child(
+            h_flex().gap(6).flex_wrap().justify_end().children(msg.attachments.map((p, i) =>
+              h_flex().id(`u-att-${msg.id}-${i}`).px(8).py(3).gap(5).items_center().rounded(8)
+                .bg(t.surface).border(1).border_color(t.border).text_size(11.5).text_color(t.muted)
+                .child(svg("mods/chat/paperclip.svg").size(11).text_color(t.dim))
+                .child(baseName(p))
+            ))
+          ))
+          .when(Boolean(msg.text), el => el.child(
+            div().px(14).py(9).rounded(18).bg(t.raised).border(1).border_color(t.border)
+              .text_size(13.5).text_color(t.foreground).child(msg.text)
+          )));
+    }
+
+    // Provider error row (matches Image #1: `(!) Provider error` + right-aligned clock + message body).
+    if (msg.error && !msg.text) {
+      const errWork = this.renderWorkLog(t, msg);
+      return v_flex().id(`chat-msg-${msg.id}`).w_full().py(8).gap(6)
+        .child(h_flex().items_center().justify_between().gap(8)
+          .child(h_flex().gap(8).items_center()
+            .child(svg("mods/chat/alert-circle.svg").size(15).flex_none().text_color(t.blocked))
+            .child(div().text_size(13).font_medium().text_color(t.blocked).child("Provider error")))
+          .child(div().text_size(11.5).text_color(t.dim).child(formatClock(msg.at))))
+        .child(div().pl(23).text_size(13).text_color(t.foreground).child(msg.error))
+        .when(errWork !== null, el => el.child(div().pl(23).mt(4).child(errWork)));
+    }
+
+    // Standard assistant row: work log + markdown body + optional trailing error + action strip.
+    const workLog = this.renderWorkLog(t, msg);
+    const prevUser = idx > 0 && messages[idx - 1]?.role === "user" ? messages[idx - 1] : null;
+    const copied = this.copiedId === msg.id;
+
+    return v_flex().id(`chat-msg-${msg.id}`).w_full().py(8).gap(6)
+      .when(workLog !== null, el => el.child(workLog))
+      .when(Boolean(msg.text), el => el.child(
+        div().w_full().text_size(13.5).text_color(t.foreground)
+          .child(TextView.markdown(`md-${msg.id}`, msg.text).selectable(true))
+      ))
+      .when(msg.streaming && !msg.text, el => el.child(
+        h_flex().gap(8).items_center().py(2).text_size(12.5).text_color(t.muted)
+          .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(t.working).spin(900))
+          .child("Thinking…")
+      ))
+      .when(Boolean(msg.error && msg.text), el => el.child(
+        v_flex().mt(4).p(10).gap(4).rounded(10).bg(alpha(t.blocked, "14")).border(1).border_color(alpha(t.blocked, "55"))
+          .child(h_flex().gap(6).items_center().text_size(12).font_medium().text_color(t.blocked)
+            .child(svg("mods/chat/alert-circle.svg").size(13))
+            .child("Provider error"))
+          .child(div().text_size(12.5).text_color(t.foreground).child(msg.error))
+      ))
+      .when(!msg.streaming, el => el.child(
+        h_flex().mt(2).gap(8).items_center().text_size(11).text_color(t.dim)
+          .when(Boolean(msg.model), el => el.child(div().child(msg.model)))
+          .child(div().child(formatClock(msg.at)))
+          .when(Boolean(msg.durationMs), el => el.child(div().child(formatDuration(msg.durationMs))))
+          .when(Boolean(msg.text), el => el.child(
+            h_flex().id(`copy-${msg.id}`).px(5).h(20).gap(4).items_center().rounded(5).cursor_pointer()
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => {
+                cx.write_to_clipboard(msg.text);
+                this.copiedId = msg.id;
+                cx.notify();
+                cx.timer.after(1500, cx => {
+                  if (this.copiedId === msg.id) { this.copiedId = null; cx.notify(); }
+                });
+              })
+              .child(svg(copied ? "mods/chat/check.svg" : "mods/chat/copy.svg").size(11))
+              .child(copied ? "Copied" : "Copy")
+          ))
+          .when(Boolean(prevUser && !running), el => el.child(
+            h_flex().id(`retry-${msg.id}`).px(5).h(20).gap(4).items_center().rounded(5).cursor_pointer()
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Retry prompt")
+              .on_click((_e, cx) => this.sendCurrent(cx, prevUser.text))
+              .child(svg("mods/chat/refresh.svg").size(11))
+              .child("Retry")
+          ))
+      ));
+  }
+
+  renderEmptyState(t, ctx, thread, screenPreview) {
+    const prompts = [
+      "Summarize the structure of this repo",
+      "Check git status and recent changes",
+      "Find potential bugs in the latest diff",
+    ];
+    const previewLines = screenPreview
+      ? screenPreview.split("\n").filter(l => l.trim().length > 0).slice(-28).join("\n")
+      : "";
+    return v_flex().flex_1().w_full().max_w(780).items_center().justify_center().py(32).gap(14)
+      .when(Boolean(previewLines), el => el.child(
+        v_flex().w_full().p(12).gap(6).rounded(12).bg(t.surface).border(1).border_color(t.border)
+          .child(h_flex().items_center().justify_between().text_size(11).text_color(t.dim)
+            .child(h_flex().gap(6).items_center()
+              .child(svg("mods/chat/terminal.svg").size(12))
+              .child("Terminal output"))
+            .child(div().id("chat-open-term").text_color(t.accent).cursor_pointer()
+              .on_click(() => run("layout.select", { stack: "work-mode", child: "main" }))
+              .child("Open terminal")))
+          .child(div().w_full().text_size(12).text_color(t.muted).child(previewLines))
+      ))
+      .child(div().size(38).rounded(12).bg(t.raised).border(1).border_color(t.border).flex().items_center().justify_center()
+        .child(svg("mods/chat/chat.svg").size(18).text_color(t.muted)))
+      .child(v_flex().items_center().gap(4)
+        .child(div().text_size(16).font_semibold().text_color(t.foreground).child(ctx.spaceName))
+        .child(div().text_size(12).text_color(t.dim).child(
+          [formatPath(ctx.cwd), ctx.branch].filter(Boolean).join(" · ")
+        )))
+      .child(h_flex().mt(6).gap(8).flex_wrap().justify_center().max_w(640)
+        .children(prompts.map((p, i) =>
+          div().id(`starter-${i}`).px(12).py(7).rounded(10).cursor_pointer()
+            .bg(t.surface).border(1).border_color(t.border)
+            .text_size(12).text_color(t.muted)
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.sendCurrent(cx, p))
+            .child(p)
+        )));
+  }
+
+  renderAutocompletePopup(t) {
+    const items = this.currentMenuItems();
+    if (!this.trigger || !items.length) return null;
+    const title = this.trigger.trigger === "@"
+      ? "Files"
+      : this.trigger.trigger === "$"
+        ? "Skills"
+        : "Commands";
+
+    return v_flex().id("chat-trigger-menu").w_full().max_w(780).mb(6).p(6).gap(2)
+      .rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
+      .child(div().px(8).py(3).text_size(11).font_medium().text_color(t.dim).child(title))
+      .child(v_flex().id("chat-trigger-list").max_h(210).overflow_y_scrollbar().track_scroll(this.menuScroll)
+        .children(items.map((item, i) => {
+          const selected = i === Math.min(this.menuIndex, items.length - 1);
+          return h_flex().id(`trig-${i}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+            .when(selected, el => el.bg(t.selected))
+            .hover(s => s.bg(t.hover))
+            .on_click((_e, cx) => this.acceptMenuItem(item, cx))
+            .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child(item.label))
+            .when(Boolean(item.description), el => el.child(
+              div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(item.description)
+            ));
+        })));
+  }
+
+  renderModelPicker(t, thread) {
+    if (!this.pickerOpen) return null;
+    const activeProv = this.catalog.providers.find(p => p.id === this.pickerProvider) ?? this.catalog.providers[0];
+    const query = this.pickerFilter.trim().toLowerCase();
+    const models = (activeProv?.models ?? []).filter(m =>
+      !query || m.id.toLowerCase().includes(query) || m.label.toLowerCase().includes(query) || m.description.toLowerCase().includes(query)
+    );
+    const currentModelInfo = findModelInfo(this.catalog, thread.provider, thread.model);
+    const efforts = currentModelInfo?.model?.efforts?.length ? currentModelInfo.model.efforts : DEFAULT_EFFORTS;
+    const exactTyped = query && !models.some(m => m.id.toLowerCase() === query);
+
+    return v_flex().id("chat-model-picker").w_full().max_w(780).mb(8).p(10).gap(10)
+      .rounded(14).bg(t.popover).border(1).border_color(t.border).shadow_md()
+      // Provider tabs + close
+      .child(h_flex().gap(6).items_center()
+        .children(this.catalog.providers.map(p => {
+          const active = p.id === activeProv?.id;
+          return h_flex().id(`pick-prov-${p.id}`).h(28).px(10).gap(6).items_center().rounded(8).cursor_pointer()
+            .text_size(12)
+            .when(active, el => el.bg(t.selected).text_color(t.foreground).font_medium())
+            .when(!active, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+            .on_click((_e, cx) => {
+              this.pickerProvider = p.id;
+              cx.notify();
+            })
+            .child(providerIcon(p, 14, active ? t.foreground : t.muted))
+            .child(p.name)
+            .when(!p.installed, el => el.child(div().text_size(10.5).text_color(t.blocked).child("(not installed)")));
+        }))
+        .child(div().flex_1())
+        .child(div().id("pick-close").p(4).rounded(5).text_color(t.dim).cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.pickerOpen = false; cx.notify(); })
+          .child(svg("mods/workspace-chrome/x.svg").size(12))))
+      // Search input
+      .child(div().h(30).px(10).rounded(8).bg(t.surface).border(1).border_color(t.input).flex().items_center().text_size(12.5)
+        .child(Input.new(this.pickerInput).w_full()))
+      // Two columns: models list (left) + reasoning effort column (right, like t3code's ModelPickerContent)
+      .child(h_flex().gap(10).items_start()
+        .child(v_flex().id("pick-models-list").flex_1().min_w(0).max_h(210).gap(2).overflow_y_scrollbar().track_scroll(this.pickerScroll)
+          .when(Boolean(exactTyped), el => el.child(
+            h_flex().id("pick-custom-model").px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+              .hover(s => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                this.selectModel(activeProv.id, this.pickerFilter.trim(), thread.effort, cx);
+                this.pickerOpen = false;
+              })
+              .child(div().text_size(12.5).font_medium().text_color(t.accent).child(`Use "${this.pickerFilter.trim()}"`))
+          ))
+          .children(models.map(m => {
+            const active = thread.provider === activeProv.id && thread.model === m.id;
+            return h_flex().id(`pick-m-${activeProv.id}-${m.id}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
+              .when(active, el => el.bg(t.selected))
+              .hover(s => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                const nextEffort = m.efforts?.includes(thread.effort) ? thread.effort : (m.defaultEffort || "high");
+                this.selectModel(activeProv.id, m.id, nextEffort, cx);
+                this.pickerOpen = false;
+              })
+              .child(v_flex().flex_1().min_w(0).gap(1)
+                .child(div().truncate().text_size(12.5).font_medium().text_color(t.foreground).child(m.label))
+                .when(Boolean(m.description), el => el.child(
+                  div().truncate().text_size(11).text_color(t.dim).child(m.description)
+                )))
+              .when(active, el => el.child(svg("mods/chat/check.svg").size(13).text_color(t.accent)));
+          })))
+        .child(v_flex().w(124).flex_none().pl(10).border_l(1).border_color(t.border).gap(3)
+          .child(div().px(6).pb(3).text_size(11).font_medium().text_color(t.dim).child("Effort"))
+          .children(efforts.map(eff => {
+            const active = (thread.effort || "high") === eff;
+            return h_flex().id(`pick-eff-${eff}`).px(8).py(5).rounded(7).items_center().justify_between().cursor_pointer()
+              .text_size(12)
+              .when(active, el => el.bg(t.selected).text_color(t.foreground).font_medium())
+              .when(!active, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+              .on_click((_e, cx) => this.selectModel(thread.provider, thread.model, eff, cx))
+              .child(formatEffort(eff))
+              .when(active, el => el.child(svg("mods/chat/check.svg").size(12).text_color(t.accent)));
+          }))));
+  }
+
+  renderComposer(t, thread, modelInfo, running) {
+    const canSend = Boolean(this.draft.trim() || this.attachments.length);
+    const modelLabel = modelInfo?.model?.label || thread.model || "Select model";
+    const effortLabel = formatEffort(thread.effort);
+
+    return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
+      .when(Boolean(this.trigger && this.currentMenuItems().length > 0), el => el.child(this.renderAutocompletePopup(t)))
+      .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread)))
+      // Composer card matching t3code / Image #1
+      .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
+        .rounded(16).bg(t.surface).border(1)
+        .border_color(this.inputFocused ? t.input : t.border)
+        .on_drop((e, cx) => {
+          const paths = Array.isArray(e?.paths) ? e.paths : [];
+          if (!paths.length) return;
+          const next = [...this.attachments];
+          for (const p of paths) {
+            if (typeof p === "string" && p && !next.includes(p)) next.push(p);
+          }
+          this.attachments = next;
+          cx.notify();
+        })
+        // Attachment chips strip
+        .when(this.attachments.length > 0, el => el.child(
+          h_flex().gap(6).flex_wrap().children(this.attachments.map((p, i) =>
+            h_flex().id(`att-${i}`).h(24).px(8).gap(6).items_center().rounded(8)
+              .bg(t.raised).border(1).border_color(t.border).text_size(11.5).text_color(t.foreground)
+              .child(svg("mods/chat/paperclip.svg").size(11).text_color(t.dim))
+              .child(div().max_w(180).truncate().child(baseName(p)))
+              .child(div().id(`att-x-${i}`).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.attachments = this.attachments.filter((_, idx) => idx !== i);
+                  cx.notify();
+                })
+                .child(svg("mods/workspace-chrome/x.svg").size(11)))
+          ))
+        ))
+        // Multi-line auto-growing textarea
+        .child(div().w_full().text_size(13.5).text_color(t.foreground)
+          .child(Textarea.new(this.input).w_full()))
+        // Bottom controls strip (paperclip left; model + effort pill + send/stop button right)
+        .child(h_flex().items_center().justify_between().gap(8).pt(2)
+          .child(h_flex().gap(4).items_center()
+            .child(div().id("chat-attach-btn").size(28).flex().items_center().justify_center().rounded(7).cursor_pointer()
+              .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Attach files or images")
+              .on_click((_e, cx) => this.attachFiles(cx))
+              .child(svg("mods/chat/paperclip.svg").size(15))))
+          .child(h_flex().gap(8).items_center()
+            // Model + Effort selector pill (matches Image #1 `DeepSeek-Flash High`)
+            .child(h_flex().id("chat-model-pill").h(28).px(10).gap(6).items_center().rounded(8).cursor_pointer()
+              .text_size(12.5)
+              .when(this.pickerOpen, el => el.bg(t.selected))
+              .hover(s => s.bg(t.hover))
+              .tooltip("Choose provider, model & reasoning effort")
+              .on_click((_e, cx) => {
+                this.pickerOpen = !this.pickerOpen;
+                this.historyOpen = false;
+                this.modeOpen = false;
+                this.pickerProvider = thread.provider || this.prefs.provider;
+                cx.notify();
+              })
+              .child(providerIcon(modelInfo?.provider, 15, t.muted))
+              .child(div().max_w(220).truncate().font_medium().text_color(t.foreground).child(modelLabel))
+              .when(Boolean(effortLabel), el => el.child(div().text_color(t.muted).child(effortLabel))))
+            // Circular send / stop button (matches Image #1)
+            .child(div().id("chat-send-btn").size(30).rounded_full().flex().items_center().justify_center()
+              .when(running, el => el.bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
+                .tooltip("Stop response (Esc)")
+                .on_click((_e, cx) => this.stopThread(thread.id, cx))
+                .child(svg("mods/chat/stop.svg").size(12)))
+              .when(!running && canSend, el => el.bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
+                .tooltip("Send message (Enter)")
+                .on_click((_e, cx) => this.sendCurrent(cx))
+                .child(svg("mods/chat/arrow-up.svg").size(15)))
+              .when(!running && !canSend, el => el.bg(t.raised).text_color(t.dim)
+                .child(svg("mods/chat/arrow-up.svg").size(15)))))));
+  }
+
+  render(cx) {
+    const t = theme();
+    const ctx = this.currentContext();
+    this.syncScope(ctx);
+    const termInfo = this.getTerminalInfo(ctx.terminalId);
+    if (!checking()) {
+      this.loadCatalog(cx, ctx.machine);
+      this.ensureWorkspaceIndex(cx, ctx);
+      const signal = `${ctx.terminalId ?? ""}:${termInfo?.status ?? ""}:${termInfo?.turn ?? ""}:${termInfo?.program?.key ?? ""}`;
+      if (ctx.terminalId && signal !== this.lastTermSignal) {
+        this.lastTermSignal = signal;
+        this.pollActiveTerminal(cx, true);
+      }
+    }
+
+    const thread = this.activeThread(ctx);
+    const allScopeThreads = this.scopeThreads(ctx.scopeKey);
+    const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    const messages = this.displayedMessages(ctx, thread, termInfo);
+    const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
+    const modelInfo = findModelInfo(this.catalog, sync?.provider || thread.provider, sync?.transcript?.model || thread.model);
+
+    if (this.shouldScrollBottom && messages.length > 0) {
+      this.shouldScrollBottom = false;
+      this.timelineScroll.scroll_to_item(messages.length - 1);
+    }
+
+    const headerPopover = this.renderHeaderPopovers(t, ctx, thread, allScopeThreads);
+    const banner = this.renderBannerLane(t, thread, modelInfo?.provider);
+
+    return v_flex().id("chat-root").size_full().bg(t.background).text_color(t.foreground)
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => this.onKeyDown(e, cx))
+      .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, cx))
+      .when(headerPopover !== null, el => el.child(headerPopover))
+      .when(banner !== null, el => el.child(banner))
+      // Scrollable timeline
+      .child(div().relative().flex_1().min_h(0).w_full()
+        .child(v_flex().id("chat-timeline").size_full().px(20).py(12).items_center()
+          .overflow_y_scroll().track_scroll(this.timelineScroll)
+          .when(messages.length === 0, el => el.child(this.renderEmptyState(t, ctx, thread, sync?.screenPreview || "")))
+          .when(messages.length > 0, el => el.children(
+            messages.map((msg, idx) =>
+              div().id(`row-${msg.id}`).w_full().max_w(780)
+                .child(this.renderMessage(t, msg, thread, messages, idx, running))
+            )
+          )))
+        .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8)))
+      // Bottom composer
+      .child(this.renderComposer(t, thread, modelInfo, running));
+  }
+}

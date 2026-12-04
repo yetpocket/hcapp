@@ -194,14 +194,24 @@ fn usual_dirs(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+fn login_shell_path_args(shell: &str) -> [&'static str; 2] {
+    let name = Path::new(shell).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name == "fish" {
+        // In fish, "$PATH" expands as a space-separated list; join with ":" for split_paths.
+        ["-lc", "printf 'herdr-path[%s]herdr-path' (string join : $PATH)"]
+    } else {
+        ["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""]
+    }
+}
+
 /// The PATH the person's login shell sets up, or None if it doesn't answer quickly.
 fn login_shell_path() -> Option<std::ffi::OsString> {
     if cfg!(windows) {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = crate::spawn::detached_command(shell)
-        .args(["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""])
+    let mut child = crate::spawn::detached_command(&shell)
+        .args(login_shell_path_args(&shell))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -358,6 +368,13 @@ fn ensure_core_bundle(version: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fish_login_shell_path_joins_with_colons() {
+        assert!(login_shell_path_args("/opt/homebrew/bin/fish")[1].contains("string join : $PATH"));
+        assert!(login_shell_path_args("/bin/zsh")[1].contains("\"$PATH\""));
+        assert!(login_shell_path_args("/bin/bash")[1].contains("\"$PATH\""));
+    }
 
     #[test]
     fn a_login_shell_answer_is_the_path_inside_the_frame() {

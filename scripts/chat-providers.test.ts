@@ -1,0 +1,551 @@
+import { expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import {
+  parseClaudeSettings,
+  parseCodexToml,
+  parseCodexCatalog,
+  buildCatalog,
+  buildTurnInvocation,
+  createTurnState,
+  applyStreamLine,
+  finalizeTurnState,
+  stripAnsi,
+} from "../defaults/mods/chat/providers.js";
+import {
+  detectTrigger,
+  applyCompletion,
+  filterItems,
+  BUILTIN_COMMANDS,
+} from "../defaults/mods/chat/commands.js";
+import {
+  createThread,
+  threadScopeKey,
+} from "../defaults/mods/chat/storage.js";
+import {
+  shellQuote,
+  isFishShell,
+  detectTerminalProvider,
+  formatPromptForTerminal,
+  buildInteractiveLaunchCommand,
+  createTranscriptState,
+  appendClaudeTranscriptLines,
+  appendCodexTranscriptLines,
+  SESSION_POLL_SCRIPT,
+} from "../defaults/mods/chat/terminal-sync.js";
+
+test("discovers Claude settings and Codex TOML + models.json catalog (including DeepSeek-Flash)", () => {
+  const claudeRaw = JSON.stringify({
+    model: "cjadk/gemini-4-neon",
+    permissions: { defaultMode: "acceptEdits" },
+    modelPicker: {
+      options: [
+        { model: "cjadk/gemini-4-neon", label: "Gemini 4 Neon", description: "Fast frontier" },
+        { model: "traex/DeepSeek-V4-Pro", label: "DeepSeek V4 Pro" },
+      ],
+    },
+  });
+  const codexToml = [
+    'model = "deepseek-flash"',
+    'model_provider = "deepseek"',
+    'model_reasoning_effort = "high"',
+    'model_catalog_json = "~/.codex/models.json"',
+    "[model_providers.deepseek]",
+    'name = "deepseek"',
+  ].join("\n");
+  const codexCatalog = JSON.stringify({
+    models: [
+      {
+        slug: "deepseek-flash",
+        display_name: "DeepSeek-Flash",
+        description: "Fast agentic coding model",
+        default_reasoning_level: "high",
+        supported_reasoning_levels: [
+          { effort: "low" },
+          { effort: "high" },
+          { effort: "max" },
+        ],
+      },
+    ],
+  });
+
+  const claude = parseClaudeSettings(claudeRaw);
+  expect(claude.defaultModel).toBe("cjadk/gemini-4-neon");
+  expect(claude.models.map((m: any) => m.id)).toEqual(["cjadk/gemini-4-neon", "traex/DeepSeek-V4-Pro"]);
+
+  const toml = parseCodexToml(codexToml);
+  expect(toml.defaultModel).toBe("deepseek-flash");
+  expect(toml.defaultEffort).toBe("high");
+
+  const codexModels = parseCodexCatalog(codexCatalog);
+  expect(codexModels).toHaveLength(1);
+  expect(codexModels[0].label).toBe("DeepSeek-Flash");
+  expect(codexModels[0].efforts).toEqual(["low", "high", "max"]);
+
+  const catalog = buildCatalog({
+    claudeSettingsRaw: claudeRaw,
+    codexConfigRaw: codexToml,
+    codexCatalogRaw: codexCatalog,
+    knownAgentsList: [
+      { key: "claude", installed: true, icon: "icons/claude.svg", tint: false },
+      { key: "codex", installed: true, icon: "icons/codex.svg", tint: true },
+    ],
+  });
+  expect(catalog.providers.map((p: any) => p.id)).toEqual(["claude", "codex"]);
+  expect(catalog.providers[1].defaultModel).toBe("deepseek-flash");
+  expect(catalog.providers[1].defaultEffort).toBe("high");
+});
+
+test("builds Claude stream-json and Codex exec --json invocations for first and resumed turns", () => {
+  const c1 = buildTurnInvocation({
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    effort: "high",
+    permissionMode: "acceptEdits",
+    prompt: "Explain main.rs",
+    attachments: ["/tmp/spec.md"],
+  });
+  expect(c1.command).toBe("claude");
+  expect(c1.args).toContain("--output-format");
+  expect(c1.args).toContain("stream-json");
+  expect(c1.args).toContain("--include-partial-messages");
+  expect(c1.args).toContain("--model");
+  expect(c1.args).toContain("claude-sonnet-4-6");
+  expect(c1.args).toContain("--effort");
+  expect(c1.args).toContain("high");
+  expect(c1.args).toContain("--permission-mode");
+  expect(c1.args).toContain("acceptEdits");
+  expect(c1.args).not.toContain("--resume");
+  expect(c1.stdin).toContain("[Attached file: /tmp/spec.md]");
+  expect(c1.stdin).toContain("Explain main.rs");
+
+  const c2 = buildTurnInvocation({
+    provider: "claude",
+    sessionId: "sess-123",
+    permissionMode: "bypassPermissions",
+    prompt: "Now fix it",
+  });
+  expect(c2.args).toContain("--resume");
+  expect(c2.args).toContain("sess-123");
+  expect(c2.args).toContain("--dangerously-skip-permissions");
+
+  const x1 = buildTurnInvocation({
+    provider: "codex",
+    model: "deepseek-flash",
+    effort: "high",
+    permissionMode: "acceptEdits",
+    cwd: "/repo/app",
+    prompt: "Check screenshot",
+    attachments: ["/tmp/shot.png", "/tmp/notes.txt"],
+  });
+  expect(x1.command).toBe("codex");
+  expect(x1.args.slice(0, 3)).toEqual(["exec", "--json", "--skip-git-repo-check"]);
+  expect(x1.args).toContain("-C");
+  expect(x1.args).toContain("/repo/app");
+  expect(x1.args).toContain("-m");
+  expect(x1.args).toContain("deepseek-flash");
+  expect(x1.args).toContain('model_reasoning_effort="high"');
+  expect(x1.args).toContain("--full-auto");
+  expect(x1.args).toContain("-i");
+  expect(x1.args).toContain("/tmp/shot.png");
+  expect(x1.args.at(-1)).toBe("-");
+  expect(x1.stdin).toContain("[Attached file: /tmp/notes.txt]");
+  expect(x1.stdin).not.toContain("shot.png");
+
+  const x2 = buildTurnInvocation({
+    provider: "codex",
+    sessionId: "thr-999",
+    prompt: "Follow up",
+  });
+  expect(x2.args.slice(0, 4)).toEqual(["exec", "resume", "thr-999", "--json"]);
+  expect(x2.args).not.toContain("-C");
+});
+
+test("parses Claude stream-json deltas, tool calls, tool results, and provider errors", () => {
+  const s = createTurnState();
+  applyStreamLine("claude", s, JSON.stringify({ type: "system", subtype: "init", session_id: "s-1", model: "claude-sonnet-4-6" }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "thinking" } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Inspecting files..." } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_stop", index: 0 } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "tu-1", name: "Bash", input: { command: "git status" } }] } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tu-1", content: "On branch master", is_error: false }] } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Hello " } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "world!" } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "result", subtype: "success", is_error: false, duration_ms: 1234, session_id: "s-1" }));
+
+  expect(s.sessionId).toBe("s-1");
+  expect(s.text).toBe("Hello world!");
+  expect(s.durationMs).toBe(1234);
+  expect(s.error).toBeNull();
+  expect(s.work).toHaveLength(2);
+  expect(s.work[0].kind).toBe("thinking");
+  expect(s.work[0].status).toBe("done");
+  expect(s.work[1].title).toBe("Bash");
+  expect(s.work[1].detail).toBe("git status");
+  expect(s.work[1].output).toBe("On branch master");
+  expect(s.work[1].status).toBe("done");
+});
+
+test("parses Codex --json events including tool calls and missing API key errors", () => {
+  const s = createTurnState();
+  applyStreamLine("codex", s, JSON.stringify({ type: "thread.started", thread_id: "t-42" }));
+  applyStreamLine("codex", s, JSON.stringify({ type: "item.completed", item: { id: "r1", type: "reasoning", text: "Checking repo" } }));
+  applyStreamLine("codex", s, JSON.stringify({ type: "item.completed", item: { id: "c1", type: "command_execution", command: "ls -la", exit_code: 0, aggregated_output: "README.md" } }));
+  applyStreamLine("codex", s, JSON.stringify({ type: "item.completed", item: { id: "a1", type: "agent_message", text: "Done checking." } }));
+  applyStreamLine("codex", s, JSON.stringify({ type: "turn.completed" }));
+
+  expect(s.sessionId).toBe("t-42");
+  expect(s.text).toBe("Done checking.");
+  expect(s.work).toHaveLength(2);
+  expect(s.work[1].title).toBe("Shell");
+  expect(s.work[1].output).toBe("README.md");
+
+  const errState = createTurnState();
+  applyStreamLine("codex", errState, JSON.stringify({
+    type: "turn.failed",
+    error: { message: "Missing environment variable: `DEEPSEEK_API_KEY`." },
+  }));
+  finalizeTurnState(errState, 1, []);
+  expect(errState.error).toBe("Missing environment variable: `DEEPSEEK_API_KEY`.");
+
+  const stderrState = createTurnState();
+  finalizeTurnState(stderrState, 1, ["ERROR: Missing environment variable: `DEEPSEEK_API_KEY`."]);
+  expect(stderrState.error).toBe("Missing environment variable: `DEEPSEEK_API_KEY`.");
+});
+
+test("detects and applies @ files, $ skills, and / commands triggers cleanly", () => {
+  const m1 = detectTrigger("please inspect @src/mod", 23);
+  expect(m1).toEqual({ trigger: "@", query: "src/mod", start: 15, end: 23 });
+  const r1 = applyCompletion("please inspect @src/mod", m1, "@src/mods.rs");
+  expect(r1.text).toBe("please inspect @src/mods.rs ");
+
+  const m2 = detectTrigger("use $rev", 8);
+  expect(m2).toEqual({ trigger: "$", query: "rev", start: 4, end: 8 });
+
+  const m3 = detectTrigger("/mod", 4);
+  expect(m3).toEqual({ trigger: "/", query: "mod", start: 0, end: 4 });
+  expect(detectTrigger("path/to/file", 12)).toBeNull();
+
+  const hits = filterItems(BUILTIN_COMMANDS, "mod", 5);
+  expect(hits.map((h: any) => h.id)).toContain("model");
+  expect(hits.map((h: any) => h.id)).toContain("mode");
+});
+
+test("main layout defaults the right workspace stack to Chat with Terminal as sibling", async () => {
+  const raw = await readFile(new URL("../defaults/layouts/main.json", import.meta.url), "utf8");
+  const layout = JSON.parse(raw);
+  const find = (node: any, id: string): any => {
+    if (node?.id === id) return node;
+    for (const c of node?.children ?? []) {
+      const f = find(c, id);
+      if (f) return f;
+    }
+    return null;
+  };
+  const stack = find(layout, "work-mode");
+  expect(stack?.type).toBe("stack");
+  expect(stack?.active).toBe("chat");
+  expect(stack?.children?.map((c: any) => c.id)).toEqual(["chat", "main"]);
+  expect(stack?.children?.[0]?.content).toEqual({ mod: "chat" });
+  expect(stack?.children?.[1]?.content?.tab).toBe("active");
+});
+
+test("ignores encrypted empty thinking blocks so replies stay clean", () => {
+  const s = createTurnState();
+  applyStreamLine("claude", s, JSON.stringify({ type: "system", subtype: "init", session_id: "s-enc", model: "cjadk/gemini-4-neon" }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "enc_sig" } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "assistant", message: { id: "m1", content: [{ type: "thinking", thinking: "", signature: "enc_sig" }] } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_stop", index: 0 } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "OK" } } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "assistant", message: { id: "m1", content: [{ type: "text", text: "OK" }] } }));
+  applyStreamLine("claude", s, JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "OK", duration_ms: 900, session_id: "s-enc" }));
+
+  expect(s.sessionId).toBe("s-enc");
+  expect(s.text).toBe("OK");
+  expect(s.work).toHaveLength(0);
+  expect(s.error).toBeNull();
+});
+
+test("chat mod spawns providers with shell: true so GUI launches inherit user shell PATH", async () => {
+  const mainSrc = await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8");
+  expect(mainSrc).toContain("shell: true");
+});
+
+test("end-to-end streaming turn through shell wrapper succeeds under minimal Finder PATH", async () => {
+  const { mkdtemp, mkdir, writeFile, chmod, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  const tempHome = await mkdtemp(join(tmpdir(), "herdr-chat-e2e-"));
+  try {
+    const customBin = join(tempHome, "nvm-bin");
+    await mkdir(customBin, { recursive: true });
+    await writeFile(join(tempHome, ".bash_profile"), `export PATH="${customBin}:$PATH"\nexport TEST_CHAT_ENV=ready\n`);
+    await writeFile(join(tempHome, ".bashrc"), `export PATH="${customBin}:$PATH"\nexport TEST_CHAT_ENV=ready\n`);
+
+    const fakeClaude = join(customBin, "claude");
+    await writeFile(
+      fakeClaude,
+      [
+        "#!/bin/sh",
+        'prompt=$(cat)',
+        'printf \'{"type":"system","subtype":"init","session_id":"sess-e2e","model":"test-model"}\\n\'',
+        'printf \'{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Env=%s Prompt=%s"}}}\\n\' "$TEST_CHAT_ENV" "$(printf %s "$prompt" | tr -d \'\\n\')"',
+        'printf \'{"type":"result","subtype":"success","is_error":false,"duration_ms":42,"session_id":"sess-e2e"}\\n\'',
+      ].join("\n"),
+    );
+    await chmod(fakeClaude, 0o755);
+
+    const inv = buildTurnInvocation({
+      provider: "claude",
+      model: "test-model",
+      effort: "high",
+      permissionMode: "acceptEdits",
+      prompt: "hello chat",
+    });
+
+    const proc = Bun.spawn(
+      [
+        "sh",
+        "-c",
+        'exec "$SHELL" -lic \'"$@"\' "$SHELL" "$@"',
+        "sh",
+        inv.command,
+        ...inv.args,
+      ],
+      {
+        env: {
+          HOME: tempHome,
+          SHELL: "/bin/bash",
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        stdin: new TextEncoder().encode(inv.stdin),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    const stdout = await new Response(proc.stdout).text();
+    const stderr = await new Response(proc.stderr).text();
+    const code = await proc.exited;
+
+    const state = createTurnState();
+    for (const line of stdout.split(/\r?\n/)) {
+      applyStreamLine("claude", state, line);
+    }
+    finalizeTurnState(state, code, stderr.split(/\r?\n/));
+
+    expect(code).toBe(0);
+    expect(state.error).toBeNull();
+    expect(state.sessionId).toBe("sess-e2e");
+    expect(state.text).toBe("Env=ready Prompt=hello chat");
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("chat threads are isolated per terminal even within the same space", async () => {
+  const legacy = { id: "old", spaceId: "sp1", messages: [{ id: "m1", role: "assistant", error: "old error" }] };
+  const t1Thread = createThread({ spaceId: "sp1", terminalId: "t1", cwd: "/repo" });
+  const t2Thread = createThread({ spaceId: "sp1", terminalId: "t2", cwd: "/repo" });
+
+  expect(threadScopeKey(legacy)).toBe("space:sp1");
+  expect(threadScopeKey(t1Thread)).toBe("terminal:t1");
+  expect(threadScopeKey(t2Thread)).toBe("terminal:t2");
+  expect(threadScopeKey(t1Thread)).not.toBe(threadScopeKey(t2Thread));
+  expect(threadScopeKey(t1Thread)).not.toBe(threadScopeKey(legacy));
+
+  // Verify Chat.currentContext + activeThread + syncScope isolate terminals in the same space.
+  const mainSrc = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export default /gm, "");
+
+  let currentFocused = { space: "sp1", tab: "tab1", pane: "p1", terminal: "t1", cwd: "/repo" };
+  let activeTabId = "tab1";
+  const storage = new Map<string, string>();
+  const noopProxy = (): any => new Proxy(function () {} as any, {
+    get: (_t, k) => k === "then" || k === "catch" ? undefined : () => noopProxy(),
+    apply: () => noopProxy(),
+  });
+  let inputValue = "";
+  const values = {
+    View: class {},
+    div: noopProxy, svg: noopProxy, image: noopProxy, h_flex: noopProxy, v_flex: noopProxy,
+    InputState: { new: () => ({ on() {}, value: () => "" }) },
+    Input: { new: noopProxy },
+    TextareaState: {
+      new: () => ({
+        set_auto_grow() {}, set_soft_wrap() {}, set_submit_on_enter() {}, on() {},
+        value: () => inputValue,
+        set_value: (v: string) => { inputValue = v; },
+        focus() {},
+      }),
+    },
+    Textarea: { new: noopProxy },
+    TextView: { markdown: noopProxy },
+    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    Scrollbar: { vertical: noopProxy },
+    spaces: () => [{
+      id: "sp1", name: "hcapp", active: true, folder: "/repo", machine: null,
+      tabs: [
+        { id: "tab1", name: "1", active: activeTabId === "tab1" },
+        { id: "tab2", name: "2", active: activeTabId === "tab2" },
+      ],
+    }],
+    panes: () => [
+      { pane: "p1", tab: "tab1", terminal: "t1", cwd: "/repo/a", branch: "main", focused: currentFocused.pane === "p1" },
+      { pane: "p2", tab: "tab2", terminal: "t2", cwd: "/repo/b", branch: "feat", focused: currentFocused.pane === "p2" },
+    ],
+    terminals: () => [
+      { address: "t1", state: "live", status: "idle", program: { key: "claude", name: "Claude", agent: true }, pid: 1001 },
+      { address: "t2", state: "live", status: null, program: { key: "fish", name: "Fish", agent: false }, pid: 1002 },
+    ],
+    focused: () => currentFocused,
+    home: () => "/Users/dev",
+    checking: () => true,
+    theme: () => new Proxy({}, { get: () => "#000000" }),
+    settings: () => ({ zoom: 1 }),
+    window: () => ({ visible: true }),
+    run: () => {},
+    exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    readTextFile: async () => null,
+    knownAgents: async () => [],
+    pickFiles: async () => null,
+    streamStart: () => "s1",
+    streamNext: async () => null,
+    streamStop: () => {},
+    nextCommand: async () => null,
+    notify: () => {},
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    },
+    DEFAULT_EFFORTS: ["low", "medium", "high", "max"],
+    PERMISSION_MODES: [{ id: "acceptEdits", label: "Auto-edit", description: "" }],
+    formatEffort: (e: string) => e,
+    stripAnsi,
+    buildCatalog, findModelInfo: () => null, buildTurnInvocation, createTurnState, applyStreamLine, finalizeTurnState,
+    BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
+    makeId: (() => { let i = 0; return (p: string) => `${p}-${++i}`; })(),
+    loadPrefs: () => null, savePrefs: () => {},
+    loadThreads: () => [legacy], saveThreads: () => {},
+    loadActiveMap: () => ({ sp1: "old" }), saveActiveMap: () => {},
+    createThread, deriveThreadTitle: (s: string) => s, threadScopeKey,
+    isFishShell, detectTerminalProvider, formatPromptForTerminal,
+    buildInteractiveLaunchCommand, createTranscriptState,
+    appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+  };
+
+  const Chat = new Function(...Object.keys(values), `${mainSrc}\nreturn Chat;`)(...Object.values(values));
+  const chat = new Chat();
+  chat.init({}, { focus_handle: () => ({}), timer: { every() {}, after() {} } });
+
+  // Terminal 1 gets its own fresh thread (does not inherit legacy space thread "old").
+  const ctx1 = chat.currentContext();
+  chat.syncScope(ctx1);
+  const th1 = chat.activeThread(ctx1);
+  expect(ctx1.scopeKey).toBe("terminal:t1");
+  expect(th1.id).not.toBe("old");
+  expect(th1.messages).toHaveLength(0);
+  chat.draft = "draft for t1";
+
+  // Switching to Terminal 2 in the same space gives an independent thread and draft.
+  activeTabId = "tab2";
+  currentFocused = { space: "sp1", tab: "tab2", pane: "p2", terminal: "t2", cwd: "/repo/b" };
+  const ctx2 = chat.currentContext();
+  chat.syncScope(ctx2);
+  const th2 = chat.activeThread(ctx2);
+  expect(ctx2.scopeKey).toBe("terminal:t2");
+  expect(ctx2.cwd).toBe("/repo/b");
+  expect(ctx2.branch).toBe("feat");
+  expect(th2.id).not.toBe(th1.id);
+  expect(th2.id).not.toBe("old");
+  expect(chat.draft).toBe("");
+
+  // Switching back to Terminal 1 restores Terminal 1's thread and draft.
+  activeTabId = "tab1";
+  currentFocused = { space: "sp1", tab: "tab1", pane: "p1", terminal: "t1", cwd: "/repo/a" };
+  const ctx1Again = chat.currentContext();
+  chat.syncScope(ctx1Again);
+  expect(chat.activeThread(ctx1Again).id).toBe(th1.id);
+  expect(chat.draft).toBe("draft for t1");
+});
+
+test("terminal-sync builds interactive launch commands and parses Claude/Codex transcripts incrementally", () => {
+  expect(shellQuote("it's a\\b", false)).toBe("'it'\\''s a\\b'");
+  expect(shellQuote("it's a\\b", true)).toBe("'it\\'s a\\\\b'");
+
+  const claudeCmd = buildInteractiveLaunchCommand({
+    provider: "claude",
+    model: "cjadk/gemini-4-neon",
+    effort: "high",
+    permissionMode: "acceptEdits",
+    prompt: "fix the bug",
+    isFish: true,
+  });
+  expect(claudeCmd).toContain("claude --model 'cjadk/gemini-4-neon' --effort 'high' --permission-mode 'acceptEdits' 'fix the bug'");
+
+  const codexCmd = buildInteractiveLaunchCommand({
+    provider: "codex",
+    model: "deepseek-flash",
+    effort: "high",
+    permissionMode: "acceptEdits",
+    prompt: "check diff",
+    isFish: false,
+  });
+  expect(codexCmd).toContain("codex --no-daemon -m 'deepseek-flash' -c 'model_reasoning_effort=\"high\"' --full-auto 'check diff'");
+
+  expect(detectTerminalProvider({ report: { app: "claude-code" }, status: "working" })).toBe("claude");
+  expect(detectTerminalProvider({ program: { key: "codex" }, status: "idle" })).toBe("codex");
+  expect(detectTerminalProvider({ program: { key: "fish" }, status: null })).toBeNull();
+
+  // Incremental Claude JSONL transcript parsing
+  const st = createTranscriptState("claude");
+  const chunk1 = [
+    JSON.stringify({ type: "user", uuid: "u1", timestamp: "2026-12-04T06:00:00Z", message: { role: "user", content: "hello from terminal" } }),
+    JSON.stringify({ type: "user", uuid: "meta1", isMeta: true, message: { role: "user", content: "ignored meta" } }),
+    JSON.stringify({
+      type: "assistant", uuid: "a1", timestamp: "2026-12-04T06:00:01Z",
+      message: { role: "assistant", model: "gemini-4-neon", content: [{ type: "tool_use", id: "call-1", name: "Bash", input: { command: "git status" } }] },
+    }),
+  ].join("\n");
+  expect(appendClaudeTranscriptLines(st, chunk1)).toBe(true);
+  expect(st.messages).toHaveLength(2);
+  expect(st.messages[0]).toMatchObject({ role: "user", text: "hello from terminal" });
+  expect(st.messages[1].work[0]).toMatchObject({ id: "call-1", title: "Bash", detail: "git status", status: "running" });
+
+  // Second incremental delta attaches tool_result and final text to the SAME assistant turn
+  const chunk2 = [
+    JSON.stringify({
+      type: "user", uuid: "tr1", timestamp: "2026-12-04T06:00:02Z",
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call-1", content: "On branch master" }] },
+    }),
+    JSON.stringify({
+      type: "assistant", uuid: "a2", timestamp: "2026-12-04T06:00:03Z",
+      message: { role: "assistant", model: "gemini-4-neon", content: [{ type: "text", text: "You are on master." }] },
+    }),
+  ].join("\n");
+  expect(appendClaudeTranscriptLines(st, chunk2)).toBe(true);
+  expect(st.messages).toHaveLength(2);
+  expect(st.messages[1].work[0]).toMatchObject({ status: "done", output: "On branch master" });
+  expect(st.messages[1].text).toBe("You are on master.");
+
+  // Codex JSONL transcript parsing filters AGENTS.md preamble
+  const cxState = createTranscriptState("codex");
+  const codexChunk = [
+    JSON.stringify({ type: "turn_context", payload: { model: "deepseek-flash" } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions for /repo" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Explain build.rs" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "It generates default assets." }] } }),
+  ].join("\n");
+  expect(appendCodexTranscriptLines(cxState, codexChunk)).toBe(true);
+  expect(cxState.messages).toHaveLength(2);
+  expect(cxState.messages[0].text).toBe("Explain build.rs");
+  expect(cxState.messages[1].text).toBe("It generates default assets.");
+  expect(cxState.messages[1].model).toBe("deepseek-flash");
+});
+
+

@@ -351,6 +351,8 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         "openOverlay",
         "closeOverlay",
         "notify",
+        "streamStart",
+        "streamStop",
     ] {
         let state = state.clone();
         let key = name.to_owned();
@@ -358,6 +360,8 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
             state.borrow_mut().called.insert(key.clone());
             Ok(if name == "openOverlay" || name == "notify" {
                 "ks-overlay-1".into()
+            } else if name == "streamStart" {
+                "ks-stream-1".into()
             } else {
                 HostValue::Null
             })
@@ -366,6 +370,7 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
 
     let async_replies: Vec<(&str, Value)> = vec![
         ("exec", json!({ "code": 0, "stdout": "ok\n", "stderr": "" })),
+        ("streamNext", json!({ "kind": "exit", "code": 0 })),
         ("hc", json!({ "code": 0, "stdout": "0.1.22\n", "stderr": "" })),
         ("readTextFile", json!("{}")),
         ("writeTextFile", Value::Null),

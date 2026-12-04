@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
-// The shipped agents panel's Recently section, without a window or a core.
+// The shipped agents panel's priority sections (without Recently), without a window or a core.
 const source = (await readFile(new URL("../defaults/mods/sheet-side/agents.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
 
@@ -9,11 +9,13 @@ class Element {
   id = "";
   nodes: unknown[] = [];
   constructor() {
-    const state = { id: "", nodes: [] as unknown[] };
+    const state = { id: "", textColor: "", fontWeight: "", nodes: [] as unknown[] };
     let proxy: Element;
     proxy = new Proxy(function () {} as any, {
       get: (_target, key: string) => key === "then" || key === "catch" ? undefined : (...args: unknown[]) => {
         if (key === "id") state.id = args[0] as string;
+        if (key === "text_color") state.textColor = args[0] as string;
+        if (key === "font_semibold" || key === "font_medium" || key === "font_normal") state.fontWeight = key;
         if (key === "when" && args[0]) (args[1] as (el: Element) => void)(proxy);
         if (key === "child") state.nodes.push(args[0]);
         if (key === "children") state.nodes.push(...(args[0] as unknown[]));
@@ -27,7 +29,7 @@ class Element {
     return proxy;
   }
 }
-const STATES = new WeakMap<object, { id: string; nodes: unknown[] }>();
+const STATES = new WeakMap<object, { id: string; textColor: string; fontWeight: string; nodes: unknown[] }>();
 const TIPS = new WeakMap<object, string>();
 const CLICKS = new WeakMap<object, (e: unknown, cx: unknown) => void>();
 const element = () => new Element();
@@ -76,46 +78,29 @@ const agent = (address: string, status = "idle") => ({
   program: { name: "Claude", key: "claude", agent: true }, title: address, status, seq: 1,
 });
 
-test("an idle agent that worked within two hours reads as Recently, not Idle", () => {
+test("idle agents go directly under Idle with no Recently section", () => {
   const now = Date.now();
   const { agents } = harness({
     list: [agent("t1"), agent("t2")],
     changed: { t1: { s: "idle", at: now - 30 * 60 * 1000 }, t2: { s: "idle", at: now - 3 * 60 * 60 * 1000 } },
   });
   const ids = idsOf(agents.rows({}, false));
-  expect(ids).toContain("agent-section-status-recent");
+  expect(ids).not.toContain("agent-section-status-recent");
   expect(ids).toContain("agent-section-status-idle");
-  // t1 is in Recently; t2 aged out to Idle.
-  expect(ids).toContain("agent-recent-x-t1");
-  expect(ids).not.toContain("agent-recent-x-t2");
-});
-
-test("a dismissed Recently row moves to Idle and stays there until it works again", () => {
-  const now = Date.now();
-  const { agents, storage } = harness({
-    list: [agent("t1")],
-    changed: { t1: { s: "idle", at: now - 30 * 60 * 1000 } },
-  });
-  expect(agents.dismissed("t1")).toBe(false);
-  agents.dismiss("t1");
-  expect(JSON.parse(storage.get("recent.dismissed")!)).toHaveProperty("t1");
-  expect(agents.dismissed("t1")).toBe(true);
-  const ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-idle-x-t1");
+  expect(ids).toContain("agent-idle-x-t2");
   expect(ids).not.toContain("agent-recent-x-t1");
-  // Working again is a later change, so the dismissal no longer applies.
-  agents.changed.t1 = { s: "working", at: Date.now() + 1 };
-  expect(agents.dismissed("t1")).toBe(false);
 });
 
-test("the core's own clock marks a just-finished agent Recently on a fresh window", () => {
+test("recently finished agents on a fresh window also appear under Idle", () => {
   const now = Date.now();
-  // A window that only just opened has no change stamp of its own; the core's
-  // `since` says when the agent stopped.
   const { agents } = harness({ list: [{ ...agent("t1"), since: now - 10 * 60 * 1000 }, { ...agent("t2"), since: now - 5 * 60 * 60 * 1000 }] });
   agents.idleOpen = true;
   const ids = idsOf(agents.rows({}, false));
-  expect(ids).toContain("agent-recent-x-t1");
-  expect(ids).not.toContain("agent-recent-x-t2");
+  expect(ids).not.toContain("agent-section-status-recent");
+  expect(ids).toContain("agent-section-status-idle");
+  expect(ids).toContain("agent-idle-x-t1");
+  expect(ids).toContain("agent-idle-x-t2");
 });
 
 test("an agent row's hover label previews its note and where it lives", () => {
@@ -139,7 +124,7 @@ test("an agent row's hover label previews its note and where it lives", () => {
   expect(tip).toContain("Project");
 });
 
-test("priority sections render in exact order Needs you, Done, Working, Recently, Idle with a single Recently header", () => {
+test("priority sections render in exact order Needs you, Done, Working, Idle", () => {
   const now = Date.now();
   const { agents } = harness({
     list: [
@@ -148,8 +133,6 @@ test("priority sections render in exact order Needs you, Done, Working, Recently
       { ...agent("t-working", "working"), since: now - 2 * 60 * 1000 },
       { ...agent("t-done", "done"), since: now - 1 * 60 * 1000 },
       { ...agent("t-blocked", "blocked"), since: now - 3 * 60 * 1000 },
-      // Second recently-idle agent with an older changed.at than t-idle's changed.at
-      // (previously caused two separate Recently sections).
       { ...agent("t-recent-2", "idle"), since: now - 20 * 60 * 1000 },
     ],
     changed: {
@@ -166,7 +149,6 @@ test("priority sections render in exact order Needs you, Done, Working, Recently
     "agent-section-status-blocked",
     "agent-section-status-done",
     "agent-section-status-working",
-    "agent-section-status-recent",
     "agent-section-status-idle",
   ]);
 });
@@ -211,18 +193,20 @@ test("agent row follows tab name live, shows machine on the same line, and shows
   expect(textOf(tree, "agent-name-t1")).toEqual(["Renamed tab"]);
 });
 
-test("Idle rows show an x button that permanently deletes the agent", () => {
+test("Idle and Done rows show an x button that permanently deletes the agent", () => {
   const now = Date.now();
   const { agents, runs } = harness({
     list: [
       agent("t-recent", "idle"),
       agent("t-idle", "idle"),
+      agent("t-done", "done"),
       { ...agent("t-pinned", "idle"), pinned: true },
       agent("t-working", "working"),
     ],
     changed: {
       "t-recent": { s: "idle", at: now - 30 * 60 * 1000 },
       "t-idle": { s: "idle", at: now - 3 * 60 * 60 * 1000 },
+      "t-done": { s: "idle", at: now - 2 * 60 * 1000 },
       "t-pinned": { s: "idle", at: now - 3 * 60 * 60 * 1000 },
       "t-working": { s: "working", at: now - 5 * 60 * 1000 },
     },
@@ -230,9 +214,12 @@ test("Idle rows show an x button that permanently deletes the agent", () => {
   const tree = agents.rows({}, false);
   const ids = idsOf(tree);
   expect(ids).toContain("agent-idle-x-t-idle");
-  expect(ids).not.toContain("agent-idle-x-t-recent");
+  expect(ids).toContain("agent-idle-x-t-recent");
+  expect(ids).toContain("agent-done-x-t-done");
   expect(ids).not.toContain("agent-idle-x-t-pinned");
+  expect(ids).not.toContain("agent-done-x-t-pinned");
   expect(ids).not.toContain("agent-idle-x-t-working");
+  expect(ids).not.toContain("agent-done-x-t-working");
 
   let btn: object | null = null;
   walk(tree, (el) => { if (STATES.get(el)!.id === "agent-idle-x-t-idle") btn = el; });
@@ -247,6 +234,23 @@ test("Idle rows show an x button that permanently deletes the agent", () => {
   expect(notified).toBe(true);
   expect(agents.hovered).toBeNull();
   expect(runs).toEqual([{ name: "pane.close", args: { pane: "p-t-idle" } }]);
+
+  let doneBtn: object | null = null;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "agent-done-x-t-done") doneBtn = el; });
+  expect(doneBtn).not.toBeNull();
+  expect(TIPS.get(doneBtn!)).toBe("Delete agent");
+
+  agents.hovered = "t-done";
+  stopped = false;
+  notified = false;
+  CLICKS.get(doneBtn!)!({}, { stop_propagation: () => { stopped = true; }, notify: () => { notified = true; } });
+  expect(stopped).toBe(true);
+  expect(notified).toBe(true);
+  expect(agents.hovered).toBeNull();
+  expect(runs).toEqual([
+    { name: "pane.close", args: { pane: "p-t-idle" } },
+    { name: "pane.close", args: { pane: "p-t-done" } },
+  ]);
 });
 
 test("Idle remove falls back to terminal.kill when an agent has no pane", () => {
@@ -255,6 +259,128 @@ test("Idle remove falls back to terminal.kill when an agent has no pane", () => 
   agents.remove({ address: "t-orphan", pane: null }, { notify: () => { notified = true; } });
   expect(notified).toBe(true);
   expect(runs).toEqual([{ name: "terminal.kill", args: { terminal: "t-orphan" } }]);
+});
+
+test("focusing a Done agent keeps it in Done until focus moves elsewhere", () => {
+  const now = Date.now();
+  const list = [
+    { ...agent("t-done", "done"), focused: false, since: now - 60 * 1000 },
+    { ...agent("t-other", "working"), focused: true, since: now - 30 * 1000 },
+  ];
+  const { agents } = harness({
+    list,
+    changed: {
+      "t-done": { s: "idle", at: now - 60 * 1000 },
+      "t-other": { s: "working", at: now - 30 * 1000 },
+    },
+  });
+
+  // Initially t-done is in Done.
+  let ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-done");
+  expect(ids).not.toContain("agent-section-status-idle");
+  expect(ids.indexOf("agent-t-done")).toBeGreaterThan(ids.indexOf("agent-section-status-done"));
+
+  // User clicks t-done: core marks it seen -> status becomes idle while focused becomes true.
+  list[0].status = "idle";
+  list[0].focused = true;
+  list[1].focused = false;
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-done");
+  expect(ids).not.toContain("agent-section-status-idle");
+  expect(ids).not.toContain("agent-idle-x-t-done");
+
+  // Subsequent re-renders while still focused keep t-done in Done.
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-done");
+  expect(ids).not.toContain("agent-section-status-idle");
+
+  // Switching focus elsewhere releases t-done into Idle.
+  list[0].focused = false;
+  list[1].focused = true;
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).not.toContain("agent-section-status-done");
+  expect(ids).toContain("agent-section-status-idle");
+  expect(ids).toContain("agent-idle-x-t-done");
+
+  // Focusing an already-Idle agent keeps it in Idle.
+  list[0].focused = true;
+  list[1].focused = false;
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).not.toContain("agent-section-status-done");
+  expect(ids).toContain("agent-section-status-idle");
+});
+
+test("a Done agent held in Done moves to Working when active again, then Idle if finished while focused", () => {
+  const now = Date.now();
+  const list = [
+    { ...agent("t-done", "done"), focused: false, since: now - 60 * 1000 },
+  ];
+  const { agents } = harness({
+    list,
+    changed: { "t-done": { s: "idle", at: now - 60 * 1000 } },
+  });
+
+  agents.rows({}, false);
+
+  // Focused after Done -> stays in Done.
+  list[0].status = "idle";
+  list[0].focused = true;
+  let ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-done");
+
+  // User prompts the agent -> moves to Working.
+  list[0].status = "working";
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).not.toContain("agent-section-status-done");
+  expect(ids).toContain("agent-section-status-working");
+
+  // Finishes while still watched (working -> idle directly) -> goes to Idle.
+  list[0].status = "idle";
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).not.toContain("agent-section-status-done");
+  expect(ids).toContain("agent-section-status-idle");
+});
+
+test("Idle section header text is highlighted by default", () => {
+  const now = Date.now();
+  const { agents } = harness({
+    list: [agent("t-idle", "idle")],
+    changed: { "t-idle": { s: "idle", at: now - 10 * 60 * 1000 } },
+  });
+  const theme = { foreground: "#fg", muted: "#muted", dim: "#dim", hover: "#hover", selected: "#selected" };
+  const tree = agents.rows(theme, false);
+  let header: object | null = null;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "agent-section-status-idle") header = el; });
+  expect(header).not.toBeNull();
+  const headerState = STATES.get(header!)!;
+  expect(headerState.textColor).toBe("#fg");
+  const labelNode = headerState.nodes.find((n) => n != null && STATES.get(n as object)?.nodes.includes("Idle"));
+  expect(labelNode).toBeDefined();
+  expect(STATES.get(labelNode as object)!.fontWeight).toBe("font_semibold");
+});
+
+test("Idle agent row text stays bright with foreground color matching Done rows", () => {
+  const now = Date.now();
+  const { agents } = harness({
+    list: [
+      { ...agent("t-done", "done"), focused: false },
+      { ...agent("t-idle", "idle"), focused: false },
+    ],
+    changed: {
+      "t-done": { s: "idle", at: now - 2 * 60 * 1000 },
+      "t-idle": { s: "idle", at: now - 10 * 60 * 1000 },
+    },
+  });
+  const theme = { foreground: "#fg", muted: "#muted", dim: "#dim", hover: "#hover", selected: "#selected", done: "#done", idle: "#idle" };
+  const tree = agents.rows(theme, false);
+  const colorOf = (id: string) => {
+    let color = "";
+    walk(tree, (el) => { if (STATES.get(el)!.id === id) color = STATES.get(el)!.textColor; });
+    return color;
+  };
+  expect(colorOf("agent-name-t-done")).toBe("#fg");
+  expect(colorOf("agent-name-t-idle")).toBe("#fg");
 });
 
 

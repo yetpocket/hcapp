@@ -14,11 +14,9 @@ function formatAgentPath(cwd, machine) {
   return norm;
 }
 
-const rank = { blocked: 5, done: 4, working: 3, recent: 2, idle: 1 };
+const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
-// Idle agents active within this window sit under `Recently` before aging into `Idle`.
-const RECENT = 2 * 60 * 60 * 1000;
-const sections = { blocked: "Needs you", done: "Done", working: "Working", recent: "Recently", idle: "Idle" };
+const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
 
 // Keep the same title rules as the shipped Agents list.
@@ -107,7 +105,8 @@ export class AgentList {
     this.pendingPins = new Map();
     this.writingPins = new Set();
     this.restoringPins = new Set();
-    try { this.dismissedAt = JSON.parse(localStorage.getItem("recent.dismissed") ?? "{}") ?? {}; } catch { this.dismissedAt = {}; }
+    this.seenStatuses = new Map();
+    this.heldDone = new Set();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
@@ -208,30 +207,12 @@ export class AgentList {
     if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
   }
 
-  // When an agent last changed state (ms): what Recently measures from.
-  since(a) {
-    return this.changed[a.address]?.at ?? 0;
-  }
-
-  // Dismissed Recently rows: address -> when it was dismissed (ms). A row comes
-  // back if the agent works again, so the stamp is compared with its last change.
-  dismissed(address) {
-    const at = this.dismissedAt[address];
-    return at !== undefined && at >= this.since({ address });
-  }
-
   // Opens the task-note dialog for an agent (its `hctui.goal` and `hctui.summary`).
   note(address) {
     openOverlay({ mod: "agent-note", kind: "dialog", width: 440, props: { terminal: address } });
   }
 
-  dismiss(address) {
-    // Past this agent's last change, so the row stays put until it works again.
-    this.dismissedAt[address] = Math.max(Date.now(), this.since({ address }) + 1);
-    if (this.persist) localStorage.setItem("recent.dismissed", JSON.stringify(this.dismissedAt));
-  }
-
-  // Permanently closes an Idle agent's pane (ending its terminal, and its tab or space if sole).
+  // Permanently closes a Done or Idle agent's pane (ending its terminal, and its tab or space if sole).
   remove(agent, cx) {
     if (this.hovered === agent.address) this.hovered = null;
     if (agent.pane) run("pane.close", { pane: agent.pane });
@@ -239,7 +220,7 @@ export class AgentList {
     cx.notify();
   }
 
-  row(t, a, { label, cwd }, members, now, byPriority, folded, forced, isRecent = false, isIdle = false) {
+  row(t, a, { label, cwd }, members, now, byPriority, folded, forced, removableSection = null) {
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -279,7 +260,7 @@ export class AgentList {
           .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
         .child(div().id(`agent-name-${a.address}`).flex_1().min_w(0).truncate()
           .when(a.focused, el => el.font_medium())
-          .text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
+          .text_color(t.foreground).child(title))
         .child(div().id(`agent-machine-${a.address}`).flex_none().text_size(10.5).text_color(t.dim).child(machineLabel))
         .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
           .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
@@ -305,11 +286,7 @@ export class AgentList {
             .child(svg(`mods/workspace-chrome/${a.pinned ? "pin-off" : "pin"}.svg`).size(13))))
         .when(this.hovered !== a.address, el => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration)))
         .child(mark(t, a.status, byPriority && !a.pinned))
-        .when(isRecent, el => el.child(div().id(`agent-recent-x-${a.address}`)
-          .flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
-          .tooltip("Move to Idle").on_click((_e, cx) => { cx.stop_propagation(); this.dismiss(a.address); cx.notify(); })
-          .child(svg("mods/workspace-chrome/x.svg").size(11))))
-        .when(isIdle, el => el.child(div().id(`agent-idle-x-${a.address}`)
+        .when(Boolean(removableSection), el => el.child(div().id(`agent-${removableSection}-x-${a.address}`)
           .flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
           .tooltip("Delete agent").on_click((_e, cx) => { cx.stop_propagation(); this.remove(a, cx); })
           .child(svg("mods/workspace-chrome/x.svg").size(11)))))
@@ -335,7 +312,7 @@ export class AgentList {
   rows(t, rail) {
     const all = terminals();
     if (this.persist) this.restorePins(all);
-    const list = agents().map(agent => {
+    const rawList = agents().map(agent => {
       const request = this.pendingPins.get(agent.address);
       if (!request?.visible) return agent;
       if (request.accepted && agent.pinned === request.pinned) {
@@ -343,6 +320,24 @@ export class AgentList {
         return agent;
       }
       return { ...agent, pinned: request.pinned };
+    });
+    const liveAddresses = new Set(rawList.map(a => a.address));
+    for (const addr of this.heldDone) {
+      if (!liveAddresses.has(addr)) this.heldDone.delete(addr);
+    }
+    for (const addr of this.seenStatuses.keys()) {
+      if (!liveAddresses.has(addr)) this.seenStatuses.delete(addr);
+    }
+    // Keep a Done agent in the Done section while it remains focused; release it to Idle once focus moves elsewhere.
+    const list = rawList.map(agent => {
+      const prev = this.seenStatuses.get(agent.address);
+      this.seenStatuses.set(agent.address, agent.status);
+      if (agent.status === "idle" && agent.focused) {
+        if (prev === "done") this.heldDone.add(agent.address);
+      } else {
+        this.heldDone.delete(agent.address);
+      }
+      return this.heldDone.has(agent.address) ? { ...agent, status: "done" } : agent;
     });
     const listed = new Map(list.map(a => [a.address, a.status]));
     const families = new Map();
@@ -365,17 +360,10 @@ export class AgentList {
       .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
     const now = Date.now();
     this.track(list, now);
-    // An idle agent that was working within the last two hours, and isn't
-    // dismissed, reads as Recently (right after Working, ahead of Idle).
-    // The core's `since` is the agent's own clock, so a freshly opened window
-    // (which only now learns of an idle agent) still knows it just finished.
     const at = a => Math.max(this.changed[a.address]?.at ?? 0, a.since ?? 0);
-    const recently = a => a.status === "idle" && !this.dismissed(a.address)
-      && at(a) > 0 && now - at(a) <= RECENT;
     const top = list.filter(a => rail || a.pinned || !nested.has(a.address)).map(a => {
       const state = status(a);
-      const section = state === "idle" && recently(a) ? "recent" : state;
-      return { agent: a, state, section };
+      return { agent: a, state, section: state };
     });
     const byPriority = !groupedBySpace();
     if (byPriority) top.sort((a, b) => urgency(b.section) - urgency(a.section)
@@ -404,17 +392,18 @@ export class AgentList {
       const existing = groupById.get(id);
       if (existing) existing.members.push(item);
       else {
-        const group = { id, label, members: [item], state: byPriority ? section : null, recent: byPriority && section === "recent" };
+        const group = { id, label, members: [item], state: byPriority ? section : null };
         groupById.set(id, group);
         groups.push(group);
       }
     }
-    return groups.flatMap(({ id, label, members, state, recent }) => {
+    return groups.flatMap(({ id, label, members, state }) => {
       const isIdle = state === "idle";
       const open = isIdle ? this.idleOpen : !this.folded.has(id);
       const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
       const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
-        .text_color(isIdle || recent ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
+        .text_color(isIdle ? t.foreground : t[state] ?? t.dim)
+        .child(div().when(isIdle, el => el.font_semibold()).when(!isIdle, el => el.font_medium()).truncate().child(label))
         .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
         .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => {
@@ -427,19 +416,15 @@ export class AgentList {
         })
         .child(div().flex_1())
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
-        .when(!open || isIdle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)))
-        // Each Recently row can be dismissed to Idle; the heading does them all.
-        .when(Boolean(recent) && open, el => el.child(div().id("agents-recent-clear").text_size(11).text_color(t.dim).cursor_pointer()
-          .hover(s => s.text_color(t.foreground)).tooltip("Move all to Idle")
-          .on_click((_e, cx) => { cx.stop_propagation(); for (const { agent } of members) this.dismiss(agent.address); cx.notify(); })
-          .child("Clear")));
+        .when(!open || isIdle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
       const choices = helperChoices();
-      return [header, ...(open ? members.flatMap(({ agent: a, section }) => {
+      return [header, ...(open ? members.flatMap(({ agent: a }) => {
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
-        const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, section === "recent", isIdle);
+        const removableSection = state === "idle" || state === "done" ? state : null;
+        const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection);
         return [row,
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [])];

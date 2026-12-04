@@ -30,6 +30,18 @@ function element(): any {
   return proxy;
 }
 
+function findById(node: unknown, id: string): { id: string; nodes: unknown[]; clicks: ((e: unknown, cx: unknown) => void)[] } | null {
+  if (!node || typeof node !== "object" && typeof node !== "function") return null;
+  const st = STATES.get(node as object);
+  if (!st) return null;
+  if (st.id === id) return st;
+  for (const child of st.nodes) {
+    const found = findById(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
 function harness({
   options = {} as Record<string, unknown>,
   spaces = [] as any[],
@@ -38,12 +50,15 @@ function harness({
   agents = [{ key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, run: ["claude"], installed: true }, { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false, run: ["codex", "--no-daemon"], installed: true }],
   claudeSettings = null as string | null,
   homeDir = "/Users/dev",
+  initialShared = {} as Record<string, unknown>,
+  initialStorage = {} as Record<string, string>,
   execImpl = async (_cmd: string, _args: string[], _opts?: any) => ({ code: 0, stdout: `${homeDir}\0exact\0${homeDir}\0codes\0`, stderr: "" }),
 } = {}) {
   const calls: unknown[][] = [];
   const closed: unknown[] = [];
   const tasks: Promise<void>[] = [];
-  const storage = new Map<string, string>();
+  const storage = new Map<string, string>(Object.entries(initialStorage));
+  const sharedStore = new Map<string, unknown>(Object.entries(initialShared));
   const makeState = (initial = "") => {
     let value = initial;
     const handlers = new Map<string, (e: unknown, cx: unknown) => void>();
@@ -85,8 +100,8 @@ function harness({
     recentSpaces: () => [],
     run: (...args: unknown[]) => calls.push(args),
     settings: () => ({}),
-    shared: () => ({}),
-    setShared() {},
+    shared: (k: string) => sharedStore.has(k) ? sharedStore.get(k) : null,
+    setShared: (k: string, v: unknown) => { sharedStore.set(k, v); },
     spaces: () => spaces,
     watchFolder: () => Promise.resolve([]),
     window: () => ({ platform: "macos" }),
@@ -107,10 +122,12 @@ function harness({
   return {
     ...mod,
     dialog,
+    reopen: (nextOptions = options) => new mod.NewAgentDialog(nextOptions, cx),
     cx,
     calls,
     closed,
     storage,
+    sharedStore,
     settled: async () => { while (tasks.length) await Promise.all(tasks.splice(0)); },
   };
 }
@@ -212,3 +229,68 @@ test("starting on remote devbox in a new folder calls space.new and resolves rem
     },
   ]]);
 });
+
+test("reopening NewAgentDialog restores the last selected permission mode", async () => {
+  const theme = new Proxy({}, { get: () => "#ffffff" });
+  const h = harness();
+  await h.settled();
+  expect(h.dialog.mode).toBe("");
+
+  // Click the bypassPermissions pill in the rendered tree
+  const tree = h.dialog.render(theme);
+  const bypassBtn = findById(tree, "na-mode-bypassPermissions");
+  expect(bypassBtn).not.toBeNull();
+  bypassBtn!.clicks[0]({}, h.cx);
+  expect(h.dialog.mode).toBe("bypassPermissions");
+  expect(h.sharedStore.get("new-agent.mode")).toBe("bypassPermissions");
+
+  // Reopen the dialog (simulating a fresh overlay instance) -> mode is restored
+  const second = h.reopen();
+  await h.settled();
+  expect(second.mode).toBe("bypassPermissions");
+
+  // Explicitly choosing "跟随默认" ("") saves empty string and overrides prior selection
+  const secondTree = second.render(theme);
+  const defaultBtn = findById(secondTree, "na-mode-default");
+  expect(defaultBtn).not.toBeNull();
+  defaultBtn!.clicks[0]({}, h.cx);
+  expect(second.mode).toBe("");
+  expect(h.sharedStore.get("new-agent.mode")).toBe("");
+
+  const third = h.reopen();
+  await h.settled();
+  expect(third.mode).toBe("");
+});
+
+test("starting an agent saves its permission mode and falls back safely for incompatible agents", async () => {
+  const h = harness({
+    spaces: [{ id: "s1", name: "app", folder: "/Users/dev/codes/app", machine: null, active: true, tabs: [] }],
+  });
+  await h.settled();
+  h.dialog.mode = "plan";
+  h.dialog.start(h.cx);
+  await h.settled();
+  expect(h.sharedStore.get("new-agent.mode")).toBe("plan");
+
+  // Reopen on a machine that only has Codex (which does not support "plan")
+  const codexOnly = harness({
+    agents: [{ key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false, run: ["codex", "--no-daemon"], installed: true }],
+    initialShared: { "new-agent.mode": "plan" },
+  });
+  await codexOnly.settled();
+  expect(codexOnly.dialog.mode).toBe("");
+  // Saved Claude preference is not overwritten just by opening on a Codex-only machine
+  expect(codexOnly.sharedStore.get("new-agent.mode")).toBe("plan");
+
+  // Starting an agent without permission modes preserves the saved permission mode
+  const customOnly = harness({
+    agents: [{ key: "aider", name: "Aider", icon: "icons/agent.svg", tint: true, run: ["aider"], installed: true }],
+    initialShared: { "new-agent.mode": "bypassPermissions" },
+  });
+  await customOnly.settled();
+  expect(customOnly.dialog.mode).toBe("");
+  customOnly.dialog.start(customOnly.cx);
+  await customOnly.settled();
+  expect(customOnly.sharedStore.get("new-agent.mode")).toBe("bypassPermissions");
+});
+

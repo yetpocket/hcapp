@@ -200,7 +200,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
         shared.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
-    for name in ["run", "playSound", "setAgentOrder", "setWindowTitle", "setBadge", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes"] {
+    for name in ["run", "playSound", "setAgentOrder", "setWindowTitle", "setBadge", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes", "streamStart", "streamStop"] {
         let calls = calls.clone();
         module = module.function(name, move |a| {
             if name == "run" {
@@ -215,6 +215,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 .push((name.into(), (0..2).filter_map(|i| a.get(i).map(from_host)).collect()));
             Ok(if name == "openOverlay" || name == "notify" {
                 "fixture-overlay".into()
+            } else if name == "streamStart" {
+                "fixture-stream".into()
             } else {
                 HostValue::Null
             })
@@ -227,6 +229,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.async_function("knownAgents", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
+    module = module.async_function("streamNext", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
@@ -234,7 +237,15 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
         module = module.async_function(name, move |a| {
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
-                "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
+                "readTextFile"
+                    if first == "/fixture/app/settings.json"
+                        || first == "/fixture/.ssh/config"
+                        || first == "/fixture/.claude/settings.json"
+                        || first == "/fixture/.codex/config.toml"
+                        || first == "/fixture/.codex/models.json" =>
+                {
+                    Some(Value::Null)
+                }
                 "writeTextFile" if first == "/fixture/app/settings.json" => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
@@ -248,9 +259,19 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "hc" if first == json!(["machine", "add", "host", "--json"]) => {
                     Some(json!({"code":1,"stdout":"{\"error\":{\"kind\":\"host_key\",\"message\":\"unknown host key\"}}","stderr":""}))
                 }
+                "hc" if first.as_array().is_some_and(|a| a.first() == Some(&json!("get")) && a.last() == Some(&json!("--json"))) => {
+                    Some(json!({"code":0,"stdout":"{\"pid\":1234}","stderr":""}))
+                }
+                "hc" if first.as_array().is_some_and(|a| a.first() == Some(&json!("read"))) => {
+                    Some(json!({"code":0,"stdout":"","stderr":""}))
+                }
                 // The files panel lists a folder with sh: kind and name pairs.
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
+                }
+                // The chat mod polls the linked terminal's live session transcript with sh.
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("chat-sync")) => {
+                    Some(json!({"code":0,"stdout":"NONE\n","stderr":""}))
                 }
                 "exec" if first == "wsl.exe" && a.get(1).map(from_host) == Some(json!(["--list", "--quiet"])) => {
                     Some(json!({"code":0,"stdout":"Ubuntu\nDebian\ndocker-desktop\n","stderr":""}))
@@ -265,10 +286,14 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                             json!(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"]),
                             json!(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"]),
                             json!(["rev-parse", "--abbrev-ref", "HEAD"]),
+                            json!(["ls-files", "--cached", "--others", "--exclude-standard"]),
                         ]
                         .contains(&a.get(1).map(from_host).unwrap_or(Value::Null)) =>
                 {
                     Some(json!({"code":128,"stdout":"","stderr":"fixture: not a git repository"}))
+                }
+                "exec" if first == "find" || first == "ls" => {
+                    Some(json!({"code":0,"stdout":"","stderr":""}))
                 }
                 _ => None,
             };

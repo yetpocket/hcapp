@@ -9,6 +9,13 @@ pub fn launch(command: Vec<String>) -> Vec<String> {
     in_shell("\"$@\"; exec \"$0\" -li", "command $argv[2..]; exec $argv[1] -li", "\"$@\"; exec \"${SHELL:-sh}\" -i", command)
 }
 
+/// Runs a non-interactive command (such as a streaming CLI agent) inside the
+/// user's login/interactive shell so tools from nvm/mise/homebrew and profile
+/// env vars are loaded, then exits with the command's exact exit code.
+pub fn run_command(command: Vec<String>) -> Vec<String> {
+    in_shell("\"$@\"", "$argv[2..]", "\"$@\"", command)
+}
+
 /// Select the shell there, not the viewer's shell. The core may have started
 /// with only the SSH session's minimal PATH; load login and interactive profiles
 /// before checking or launching. Only our fixed scripts become shell source.
@@ -200,6 +207,39 @@ mod tests {
         assert!(String::from_utf8(out.stdout).unwrap().contains("herdr-has:printf\n"));
         let out = home.run(launch(vec!["/usr/bin/printf".into(), "%s".into(), "literal 'argument'".into()]), Some("/bin/tcsh"));
         assert!(String::from_utf8(out.stdout).unwrap().contains("literal 'argument'"));
+    }
+
+    #[test]
+    fn run_command_loads_login_profile_and_exits_with_child_code() {
+        let home = Home::new();
+        let config = home.0.join(".config/fish");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("config.fish"),
+            "set -gx HERDR_TEST_LOGIN loaded\nset -gx PATH \"$HOME/agent bin\" $PATH\n",
+        )
+        .unwrap();
+
+        let shells = ["/bin/bash", "/bin/zsh", "/opt/homebrew/bin/fish", "/usr/bin/fish"];
+        for shell in shells {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = home.run(
+                run_command(vec![
+                    "fixture_agent".into(),
+                    "-c".into(),
+                    "model_reasoning_effort=\"high\"".into(),
+                ]),
+                Some(shell),
+            );
+            assert!(out.status.success(), "{shell}: stderr={}", String::from_utf8_lossy(&out.stderr));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("<loaded>\n<-c>\n<model_reasoning_effort=\"high\">\n"),
+                "{shell}: {stdout:?}"
+            );
+        }
     }
 
     #[test]

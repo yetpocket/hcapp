@@ -196,10 +196,10 @@ its header (so the other takes the remaining sidebar, or both stay collapsed).
 Under a space with working agents, its row nests only those working-agent tabs
 with each tab's path (other tabs stay in the top tab bar); the space's chevron
 or a click on its row folds them. In Priority mode, Agents sections appear in
-order: Needs you, Done, Working, Recently, Idle; each agent row follows its tab
+order: Needs you, Done, Working, Idle; each agent row follows its tab
 name, shows its machine name on the same line, and shows its folder path below.
 Its space menu also offers the last closed spaces, which reopen at their folder. `sheet-tabs` shows tabs,
-opens the new-tab menu and remembers the Files or Changes panel per space. The
+opens the new-tab menu, toggles the right workspace between Chat (default) and Terminal (`work-mode` stack with the `chat` mod and `main` tab block), and remembers the Files or Changes panel per space. The
 welcome sets which panels are available in shared `"workspace.panels"`.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
@@ -208,8 +208,7 @@ space), and pane headers show their folder's git branch. An agent's task note
 titles its sidebar row when it has no name, sits softly beside its pane
 header's name, is the row's hover label (status, time, goal, summary, place),
 and names the toast when it needs you or finishes (its summary, else the
-place); an agent that finished in the last two hours stays under Recently
-until you look at it or clear it, and each Idle row's `x` button closes and
+place); each Done and Idle row's `x` button closes and
 ends that agent permanently.
 
 Under Settings > Look, Pane gaps sets the space between split panes
@@ -235,8 +234,9 @@ a space picker) and `win98` ("Herdr 98", a desktop in the `win98` mod).
 summary: it writes them with `hc label`, a terminal's or agent row's
 right-click menu and the sidebar's note button open it for that terminal, and
 the palette entry falls back to the focused one. `scripts/agent-context-hook.py` in the source tree
-fills the same labels from Claude Code hooks (`UserPromptSubmit` writes a goal
-only when none is set; `Stop` and `Notification` write the summary).
+fills the same labels from Claude Code hooks (`UserPromptSubmit` refreshes the
+goal on substantive prompts and refines it in the background with `claude -p`;
+`Stop` and `Notification` write the summary).
 Add a layout by writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
@@ -1481,6 +1481,9 @@ All of it is in `herdr.d.ts`. In short:
   not `process.run`; `on: space.machine` runs there, omitted means local).
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
+  For long-running streaming commands, `streamStart(cmd, args, { cwd, on, stdin, shell })` starts the
+  process (pass `shell: true` to load the user's login/interactive shell PATH and env vars) and returns a stream id; await `streamNext(id)` for `{ kind: "stdout" | "stderr" | "exit" | "error", ... }`
+  events line by line, and call `streamStop(id)` to stop it and kill its process group.
   `hc(args)` (`hc read <t>` gives a terminal's text),
   `home()`, `appHome()`, `playSound("done" | "blocked" | file)`.
   `knownAgents({ on })`: the agents people can start (programs.json's
