@@ -131,6 +131,10 @@ terminal scrollback or delete transcript files. Chat's model badge reflects
 Claude Code's `/model` confirmation before the next reply. The permission
 badge uses the agent's reported mode or explicit launch flags, not Chat's
 saved default. The pickers set the next Chat launch, not the running agent.
+While a terminal response or send/upload is pending, Enter leaves the next draft
+and attachments untouched. Stop targets the thread's linked terminal; deleting
+inactive Chat history does not interrupt the current agent. If the active chat
+changes while choosing attachments, choose the files again in the intended chat.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

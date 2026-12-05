@@ -50,8 +50,11 @@ export function checkExample(source: string, ref: Reference): string[] {
   const verbs = new Set([...ref.help.matchAll(/^\s+herdr-app\s+([\w-]+)/gm)].map(m => m[1]));
   verbs.add("--help"); // The help used to build this reference was obtained with this flag.
   for (const words of shellCommands(source)) {
-    const start = words.findIndex(w => /^(?:\.\/|[\w./-]+\/)?herdr-app(?:\.exe)?$/.test(w));
-    if (start < 0) continue;
+    // A package/path argument named herdr-app is not an app invocation.
+    // Allow leading environment assignments and simple shell exec wrappers.
+    let start = 0;
+    while (start < words.length && (/^[A-Za-z_]\w*=/.test(words[start]) || ["env", "exec", "command"].includes(words[start]))) start++;
+    if (!/^(?:\.\/|[\w./-]+\/)?herdr-app(?:\.exe)?$/.test(words[start] ?? "")) continue;
     const args = words.slice(start + 1);
     const verb = args.shift();
     if (!verb) continue;

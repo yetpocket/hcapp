@@ -662,6 +662,9 @@ export class NewAgentDialog {
     const agent = this.selectedAgent();
     const argv = buildAgentArgv(agent, { model: this.model, mode: this.mode, effort: this.effort });
     const task = buildTaskText(this.prompt, this.attachments);
+    const launchedModel = this.model;
+    const launchedMode = this.mode;
+    const launchedEffort = this.effort;
 
     this.launching = true;
     this.error = null;
@@ -672,10 +675,15 @@ export class NewAgentDialog {
         let homeDir = this.homes[on ?? ""];
         if (!homeDir && on && (rawFolder === "~" || rawFolder.startsWith("~/"))) {
           const r = await exec("sh", ["-c", 'printf "%s" "$HOME"'], { on });
-          if (r.code === 0 && r.stdout.trim()) {
-            homeDir = r.stdout.trim();
-            this.homes[on] = homeDir;
+          const resolvedHome = r.code === 0 ? r.stdout.trim() : "";
+          if (!resolvedHome) {
+            this.launching = false;
+            this.error = (r.stderr || r.stdout || "").trim() || "Folder not found";
+            cx.notify();
+            return;
           }
+          homeDir = resolvedHome;
+          this.homes[on] = homeDir;
         }
         let targetFolder = expandHome(rawFolder, homeDir);
         if (targetFolder === "~") targetFolder = homeDir || "";
@@ -692,13 +700,13 @@ export class NewAgentDialog {
           cwd: recordedFolder,
           agent: agent.key,
           agentName: agent.name,
-          model: this.model,
-          modelLabel: this.model ? this.modelDisplayLabel(this.model) : "",
-          mode: this.mode,
-          effort: this.effort,
+          model: launchedModel,
+          modelLabel: launchedModel ? this.modelDisplayLabel(launchedModel) : "",
+          mode: launchedMode,
+          effort: launchedEffort,
         };
         this.saveRecents(recordSetup(this.recents, setup));
-        if (modesForAgent(agent).length) this.saveLastMode(this.mode);
+        if (modesForAgent(agent).length) this.saveLastMode(launchedMode);
         this.saveDraft("");
 
         const ps = panes();

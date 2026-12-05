@@ -132,6 +132,16 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 | `place` | no |
 | `name` | no |
 
+## `machine.mosh`
+
+Open a local terminal running mosh to a machine or ssh target (user@host[:port]); it stays connected across sleep and network changes. name defaults to the host; folder starts the remote shell there.
+
+| Argument | Required |
+|---|---|
+| `target` | yes |
+| `name` | no |
+| `folder` | no |
+
 ## `terminal.keep`
 
 Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".

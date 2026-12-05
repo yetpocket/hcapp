@@ -32,6 +32,19 @@ describe("CLI examples", () => {
     expect(checkExample("herdr-app do pane.split --direction herdr-app", ref)).toEqual([]);
   });
 
+  test("only checks executable positions, not another program's arguments", () => {
+    for (const source of [
+      "cargo test --locked -p herdr-app -p herdr-shell",
+      "brew install --cask herdr-app",
+      "printf '%s' herdr-app --not-our-flag",
+      "cd herdr-app",
+    ]) expect(checkExample(source, ref)).toEqual([]);
+    expect(checkExample("HERDR_APP_HOME=/tmp/test herdr-app status", ref)).toEqual([]);
+    expect(checkExample("env HERDR_APP_HOME=/tmp/test herdr-app wat", ref)).toEqual(["unknown command or flag: wat"]);
+    expect(checkExample("cargo test -p herdr-app && herdr-app wat", ref)).toEqual(["unknown command or flag: wat"]);
+    expect(checkExample("printf text | ./target/debug/herdr-app wat", ref)).toEqual(["unknown command or flag: wat"]);
+  });
+
   test("reports inline and fenced examples with file and line", () => {
     expect(checkMarkdown("README.md", "Text `herdr-app wat`.\n\n```sh\nherdr-app ls --wat\n```", ref)).toEqual([
       "README.md:1: unknown command or flag: wat",

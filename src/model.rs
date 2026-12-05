@@ -937,6 +937,32 @@ mod tests {
     }
 
     #[test]
+    fn explicit_pane_swap_targets_refuse_other_tabs_and_spaces_without_side_effects() {
+        let mut m = model_with_one();
+        m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));
+        m.add_space("p2", "web", "/w", Tab::new("c3", "deploy", "x3", "t3"));
+        m.select_tab("c1");
+        let snapshot = format!("{:?}", m.spaces);
+        // A swap needs both ends to be panes of the same tab: a pane in another
+        // tab of the shown space, in another space, a container, or unknown, are
+        // all refused with the layout, focus and zoom untouched.
+        for target in ["x2", "x3", "c1", "missing"] {
+            assert_eq!(m.swap_panes("x1", target), Err(if matches!(target, "x2" | "x3") {
+                format!("pane.swap target {target:?} is in another tab")
+            } else {
+                format!("no target pane {target:?}")
+            }), "{target}");
+            assert_eq!(format!("{:?}", m.spaces), snapshot, "{target}");
+            assert_eq!(m.focused_pane().as_deref(), Some("x1"), "{target}");
+        }
+        // An explicit pane anywhere else is a navigation target, not a swap
+        // error: focusing it selects its tab and space.
+        assert!(m.focus_pane("x3"));
+        assert_eq!(m.active.as_deref(), Some("p2"));
+        assert_eq!(m.focused_pane().as_deref(), Some("x3"));
+    }
+
+    #[test]
     fn invalid_pane_moves_leave_the_model_alone() {
         let mut m = model_with_one();
         m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));

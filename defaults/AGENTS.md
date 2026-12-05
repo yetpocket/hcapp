@@ -200,7 +200,13 @@ with each tab's path (other tabs stay in the top tab bar); the space's chevron
 or a click on its row folds them. In Priority mode, Agents sections appear in
 order: Needs you, Done, Working, Idle; each agent row follows its tab
 name, shows its machine name on the same line, and shows its folder path below.
-Its space menu also offers the last closed spaces, which reopen at their folder. `sheet-tabs` shows tabs,
+Its space menu also offers the last closed spaces, which reopen at their folder.
+New-space and new-agent dialogs keep their input and show an error if a remote
+`~` folder cannot resolve its home; they do not launch with an unexpanded path.
+Agent launch recents record the model, permission mode and effort actually used
+at submission, even if the controls change during remote lookups. A failed
+worktree lookup leaves the dialog and its draft open without saving a launch.
+`sheet-tabs` shows tabs,
 opens the new-tab menu, toggles the right workspace between Chat (default) and Terminal (`work-mode` stack with the `chat` mod and `main` tab block), and remembers the Files or Changes panel per space. The
 welcome sets which panels are available in shared `"workspace.panels"`.
 Chat follows the linked terminal's live Claude Code or Codex session. It keeps
@@ -212,7 +218,18 @@ session brings its messages back. Terminal scrollback is unchanged. Chat's
 model badge follows the running session, including Claude Code's `/model`
 confirmation before the next reply. Chat's permission badge uses the agent's
 reported mode or explicit launch flags, not Chat's saved default. Chat's pickers
-set the next launch from Chat; change the running model or permissions in Terminal.
+set the next launch from Chat; change the running model or permissions in
+Terminal.
+Enter leaves the next draft and its attachments intact while the terminal is
+working or a send/upload is pending. Stop targets the active thread's linked
+terminal, not a newly focused pane; deleting an inactive history entry does not
+interrupt the current agent. A stopped fallback response keeps its partial text
+(or “Stopped” when empty). If the active chat changes while the file picker is
+open, its result is not attached to the new chat; choose the files again there.
+Chat storage skips malformed thread/message entries without discarding the other
+valid conversations; loading alone does not rewrite the saved data. Terminal
+transcript polling retains incomplete JSONL records until their remaining bytes
+arrive, so a write split across polls does not lose a message.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. An agent's task note
@@ -545,9 +562,9 @@ layout's look and a block can differ:
   screen fill the padding with the terminal's default background unless one
   single color covers at least 80% of the visible cells. That color stays
   while it covers at least 70% of the visible cells or 80% of the perimeter.
-  A different color reaches the padding where it runs for four or more
-  consecutive cells along the edge or straight inward from it. A short colored
-  accent inside that band or at its end leaves the band continuous.
+  A different color reaches the padding when it forms a full-width top or
+  bottom bar or a full-height sidebar. A short colored accent can interrupt
+  that band. Tabs and pills that occupy only part of an edge stay in the grid.
   A terminal also displayed in an agent block keeps its existing padding colors.
 - `terminal_scroll_speed`: wheel and trackpad multiplier (default 1, clamped
   to 0.1..5), including mouse reports to programs. Small moves accumulate.
@@ -1031,6 +1048,10 @@ What's about the user, never a look:
 - `font_ligatures`: programming ligatures are off by default; set `true` to
   enable them in terminal fonts such as JetBrains Mono and Fira Code. The cursor
   and background changes (including selections) break ligatures so individual cells stay clear.
+- `terminal_rtl` reorders right-to-left text in terminal panes. Off by default.
+  Programs that already reorder RTL text, such as terminal Emacs, will show it
+  reversed. RTL columns separated by spaces can swap, and some Arabic letters
+  may stay disconnected.
 - `theme`: a theme name or `{light, dark}`; used where the layout sets none.
   The theme picker overrides any layout and stays on that layout.
 - `colors`: theme color overrides (`{"accent":"#ff8800"}`), with the same
