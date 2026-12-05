@@ -191,6 +191,21 @@ test("local Browse button uses pickFolder and updates the input", async () => {
   expect(h.inputValue()).toBe("~/Desktop/demo");
 });
 
+test("a failed remote HOME resolve errors instead of creating a space with a literal ~ path", async () => {
+  const h = harness({
+    options: { machine: "devbox" },
+    machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
+    execImpl: async () => ({ code: 1, stdout: "", stderr: "no route to host" }),
+  });
+  await h.settled();
+  h.dialog.text = "~/codes";
+  h.dialog.submit(h.cx);
+  await h.settled();
+  expect(h.calls).toEqual([]);
+  expect(h.closed).toEqual([]);
+  expect(h.dialog.error).toBe("no route to host");
+});
+
 if (process.platform !== "win32") {
   test("listDirectories runs cleanly on real POSIX sh for exact, trailing-slash and prefix paths", async () => {
     const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "herdr-dirs-")));

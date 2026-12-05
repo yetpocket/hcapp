@@ -500,9 +500,15 @@ export default class Chat extends View {
           sync.byteOffset = Number(sizeStr) || 0;
           sync.screenPreview = "";
 
+          // JSONL writes may be observed mid-record. Keep the unfinished tail
+          // with this transcript so the next delta completes it instead of losing it.
+          const chunk = (sync.transcript.pendingLine ?? "") + body;
+          const newline = chunk.lastIndexOf("\n");
+          sync.transcript.pendingLine = chunk.slice(newline + 1);
+          const complete = chunk.slice(0, newline + 1);
           const parsedChanged = sync.provider === "codex"
-            ? appendCodexTranscriptLines(sync.transcript, body)
-            : appendClaudeTranscriptLines(sync.transcript, body);
+            ? appendCodexTranscriptLines(sync.transcript, complete)
+            : appendClaudeTranscriptLines(sync.transcript, complete);
 
           if (parsedChanged || kind === "FULL") {
             changed = true;
@@ -976,20 +982,26 @@ export default class Chat extends View {
   }
 
   stopThread(threadId, cx) {
-    const ctx = this.currentContext();
-    if (ctx.terminalId) {
-      const sync = this.termSync.get(ctx.terminalId);
-      const termInfo = this.getTerminalInfo(ctx.terminalId);
+    const thread = this.threads.find(t => t.id === threadId);
+    const scopeKey = thread ? threadScopeKey(thread) : null;
+    const scoped = this.scopeThreads(scopeKey);
+    const activeId = scoped.find(t => t.id === this.activeMap[scopeKey])?.id ?? scoped[0]?.id;
+    const terminalId = thread?.terminalId;
+    // A history item is not the live terminal's active conversation. Never
+    // interrupt whatever happens to be focused when its delete callback runs.
+    if (terminalId && activeId === threadId) {
+      const sync = this.termSync.get(terminalId);
+      const termInfo = this.getTerminalInfo(terminalId);
       if (sync?.pendingPrompt || termInfo?.status === "working") {
         if (sync) sync.pendingPrompt = null;
         if (cx) {
           cx.spawn(async cx => {
-            try { await hc(["interrupt", ctx.terminalId]); } catch {}
+            try { await hc(["interrupt", terminalId]); } catch {}
             this.pollActiveTerminal(cx, true);
           });
           cx.notify();
         } else {
-          hc(["interrupt", ctx.terminalId]).catch(() => {});
+          hc(["interrupt", terminalId]).catch(() => {});
         }
       }
     }
@@ -997,7 +1009,6 @@ export default class Chat extends View {
     if (!sid) return;
     this.activeStreams.delete(threadId);
     streamStop(sid);
-    const thread = this.threads.find(t => t.id === threadId);
     if (thread) {
       const last = thread.messages[thread.messages.length - 1];
       if (last && last.role === "assistant" && last.streaming) {
@@ -1033,6 +1044,10 @@ export default class Chat extends View {
         return;
       }
     }
+
+    // Enter and stale send-button callbacks use this path too. Keep a queued
+    // draft intact while a response or attachment upload is still in progress.
+    if (ctx.terminalId && this.isTerminalBusy(ctx.terminalId, this.getTerminalInfo(ctx.terminalId))) return;
 
     const prefs = this.effectivePrefs();
     const provider = thread.provider || prefs.provider;
@@ -1218,9 +1233,10 @@ export default class Chat extends View {
         turnState.error = String(err?.message ?? err ?? "Stream interrupted");
         exitCode = -1;
       } finally {
-        if (this.activeStreams.get(thread.id) === streamId) {
-          this.activeStreams.delete(thread.id);
-        }
+        // Stop/delete already finalized this message. A cancelled reader must
+        // not erase its stopped marker or overwrite a newer turn in this thread.
+        if (this.activeStreams.get(thread.id) !== streamId) return;
+        this.activeStreams.delete(thread.id);
         finalizeTurnState(turnState, exitCode, stderrLines);
         if (turnState.sessionId) thread.sessionId = turnState.sessionId;
         assistantMsg.text = turnState.text;
@@ -1347,10 +1363,15 @@ export default class Chat extends View {
   }
 
   attachFiles(cx) {
+    const scopeKey = this.currentContext().scopeKey;
     cx.spawn(async cx => {
       try {
         const picked = await pickFiles({ prompt: "Attach", multiple: true });
         if (!Array.isArray(picked) || !picked.length) return;
+        if (this.currentContext().scopeKey !== scopeKey) {
+          notify({ title: "Files not attached", body: "The active chat changed while choosing files. Choose them again in the intended chat.", level: "warning" });
+          return;
+        }
         this.addAttachmentPaths(picked, cx);
       } catch {}
     });

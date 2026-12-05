@@ -124,3 +124,62 @@ fn commands_need_no_window_or_app_home() {
     }
     assert!(!home.exists(), "listing commands must not initialize an app home");
 }
+
+#[test]
+fn help_version_and_skill_are_headless_and_do_not_initialize_user_data() {
+    let home = std::env::temp_dir().join(format!(
+        "herdr-app-info-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    ));
+    for (arg, expected) in [
+        ("--help", "Usage:"),
+        ("--version", "herdr-app "),
+        ("--skill", "herdr-app: drive the person's window"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_herdr-app"))
+            .arg(arg)
+            .env("HERDR_APP_HOME", &home)
+            .env("HC_SESSION", format!("headless-info-{}", std::process::id()))
+            .env("HC_SOCKET", home.join("no-core.sock"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("HC_SCOPE")
+            .output().unwrap();
+        assert!(output.status.success(), "{arg}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected), "{arg}: {:?}", output.stdout);
+        assert!(!home.exists(), "{arg} must not create an app/core home");
+    }
+}
+
+#[test]
+fn malformed_cli_actions_fail_before_contacting_a_window_or_creating_data() {
+    let home = std::env::temp_dir().join(format!(
+        "herdr-app-invalid-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    ));
+    for (args, expected) in [
+        (vec!["do", "pane.split", "--direction"], "needs a value"),
+        (vec!["do", "pane.split", "{\"direction\":"], "args are not JSON"),
+        (vec!["do", "pane.split", "right"], "expected --<arg>"),
+        (vec!["shot", "image.jpg"], "screenshot path must end in .png"),
+        (vec!["status", "unexpected"], "usage:"),
+        (vec!["not-an-app-command"], "unknown argument"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_herdr-app"))
+            .args(&args)
+            .env("HERDR_APP_HOME", &home)
+            .env("HC_SESSION", format!("headless-invalid-{}", std::process::id()))
+            .env("HC_SOCKET", home.join("no-core.sock"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("HC_SCOPE")
+            .output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!stderr.contains("no Herdr window"), "validation must precede the socket lookup: {stderr}");
+        assert!(!home.exists(), "{args:?} must not create an app/core home");
+    }
+}

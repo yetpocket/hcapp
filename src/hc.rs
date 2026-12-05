@@ -718,6 +718,52 @@ mod tests {
     }
 
     #[test]
+    fn lost_and_restarted_terminals_are_kept_or_brought_back_live() {
+        let event = |seq: u64, kind: &str, t: &str, data: Value| {
+            format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": kind, "terminal": t, "data": data}}))
+        };
+        let rec = |a: &str| json!({"address": a, "state": "live", "pid": 9, "foreground": {"pid": 9, "name": "sh"}, "labels": {}});
+        let mut lines = EventLines::new(&json!({"seq": 0, "terminals": [rec("t1"), rec("t2")]}));
+        // A dropped stream is not a dead program: "lost" keeps it live, clears
+        // the stale pid/foreground, and it stays among live().
+        let lost = json!({"reason": "core restarted", "exit_code": null, "signal": null, "finished_ms": null});
+        assert!(lines.push(event(1, "lost", "t1", lost).as_bytes()).terminals);
+        let live = lines.live();
+        let terminals = live["terminals"].as_array().unwrap();
+        let addresses: Vec<_> = terminals.iter().map(|t| t["address"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(addresses, ["t1", "t2"]);
+        let t1 = &terminals[0];
+        assert_eq!(t1["state"], "live");
+        assert_eq!(t1["pid"], Value::Null);
+        assert!(t1.get("foreground").is_none(), "a lost stream has no foreground");
+        // The program came back under a fresh record: "restarted" replaces it, live again.
+        let back = json!({"address": "t1", "state": "live", "pid": 11, "labels": {}});
+        assert!(lines.push(event(2, "restarted", "t1", back).as_bytes()).terminals);
+        assert_eq!(lines.live()["terminals"][0]["pid"], 11);
+    }
+
+    #[test]
+    fn stale_events_and_events_for_unknown_terminals_leave_the_list_alone() {
+        let event = |seq: u64, kind: &str, t: &str, data: Value| {
+            format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": kind, "terminal": t, "data": data}}))
+        };
+        let mut lines = EventLines::new(&json!({"seq": 10, "terminals": [{"address": "t1", "state": "live", "title": ""}]}));
+        // Older than the snapshot, and equal to it: both dropped, whatever they say.
+        assert!(!lines.push(event(9, "removed", "t1", json!({})).as_bytes()).terminals);
+        assert!(!lines.push(event(10, "removed", "t1", json!({})).as_bytes()).terminals);
+        assert_eq!(lines.live()["terminals"].as_array().unwrap().len(), 1);
+        // A status/title for a terminal the snapshot missed does not invent one
+        // (only created/restarted, or labels with a record, place it).
+        assert!(!lines.push(event(11, "status", "ghost", json!({"status": {"state": "working"}})).as_bytes()).terminals);
+        assert!(!lines.push(event(12, "title", "ghost", json!({"title": "x"})).as_bytes()).terminals);
+        assert_eq!(lines.live()["terminals"].as_array().unwrap().len(), 1);
+        // A later created does place it, so the following events find it.
+        let rec = json!({"address": "ghost", "state": "live"});
+        assert!(lines.push(event(13, "created", "ghost", rec).as_bytes()).terminals);
+        assert_eq!(lines.live()["terminals"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn agent_times_follow_state_words_and_support_older_cores() {
         let mut lines = EventLines::new(&json!({"terminals": [
             {"address": "t1", "state": "live", "status": {"state": "working"}, "status_ms": 123},
