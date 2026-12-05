@@ -106,6 +106,8 @@ import {
   knownAgents,
   pickFolder,
   pickFiles,
+  pasteClipboard,
+  stageImage,
   playSound,
   run,
   machines,
@@ -483,6 +485,8 @@ export default class KitchenSink extends View {
     const repeatingTimer = cx.timer.every(5000, () => {});
     repeatingTimer.cancel();
 
+    pasteClipboard();
+    stageImage("/fixture/project/pixel.png");
     this.watch = watchFolder("/fixture/project");
     this.watch.cancel();
 
