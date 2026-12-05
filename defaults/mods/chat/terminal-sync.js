@@ -25,6 +25,7 @@ export function detectTerminalProvider(termInfo) {
   const progKey = String(termInfo.program?.key ?? "").toLowerCase();
   const progName = String(termInfo.program?.name ?? "").toLowerCase();
   const fgName = String(termInfo.foreground?.name ?? "").toLowerCase();
+  const fgProgram = executableName(foregroundAgentArgv(termInfo)[0]);
   const fgArgv = Array.isArray(termInfo.foreground?.argv)
     ? termInfo.foreground.argv.join(" ").toLowerCase()
     : "";
@@ -34,6 +35,7 @@ export function detectTerminalProvider(termInfo) {
     app.includes("claude") ||
     progKey === "claude" ||
     progName.includes("claude") ||
+    fgProgram === "claude" ||
     /(?:^|\/|\s)claude(?:\s|$)/.test(fgName) ||
     /(?:^|\/|\s)claude(?:\s|$)/.test(fgArgv)
   ) {
@@ -43,6 +45,7 @@ export function detectTerminalProvider(termInfo) {
     app.includes("codex") ||
     progKey === "codex" ||
     progName.includes("codex") ||
+    fgProgram === "codex" ||
     /(?:^|\/|\s)codex(?:\s|$)/.test(fgName) ||
     /(?:^|\/|\s)codex(?:\s|$)/.test(fgArgv)
   ) {
@@ -54,6 +57,61 @@ export function detectTerminalProvider(termInfo) {
   if (termInfo.status && /(?:^|\/|\s)claude(?:\s|$)/.test(argv)) return "claude";
   if (termInfo.status && /(?:^|\/|\s)codex(?:\s|$)/.test(argv)) return "codex";
   return null;
+}
+
+function claudePermissionMode(value) {
+  return ["default", "acceptEdits", "plan", "bypassPermissions", "auto", "dontAsk"].includes(value) ? value : null;
+}
+
+function executableName(path) {
+  return String(path ?? "").split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, "");
+}
+
+function foregroundAgentArgv(termInfo) {
+  const argv = termInfo?.foreground?.argv;
+  if (!Array.isArray(argv)) return [];
+  // Foreground detection can report the launcher shell instead of its child.
+  // Match only Herdr's login/interactive wrappers (window.rs / remote_shell.rs),
+  // where the agent and flags are separate argv entries, not shell source.
+  const [shell, flags, script, shellArg0] = argv;
+  if (shell !== shellArg0) return argv;
+  const shellName = executableName(shell);
+  const stay = flags === "-lic" ? "-li" : flags === "-ic" ? "-i" : null;
+  if (!stay) return argv;
+  const isWrapper = shellName === "fish"
+    ? script === `command $argv[2..]; exec $argv[1] ${stay}`
+    : ["sh", "bash", "zsh", "dash", "ksh"].includes(shellName) && script === `"$@"; exec "$0" ${stay}`;
+  return isWrapper ? argv.slice(4) : argv;
+}
+
+// Don't use the terminal's original launch argv; it can still name the old
+// agent after the wrapper has exec'd a plain interactive shell.
+export function terminalLaunchPermissionMode(termInfo, provider) {
+  const argv = foregroundAgentArgv(termInfo);
+  if (!["claude", "codex"].includes(provider) || executableName(argv[0]) !== provider) return null;
+
+  let mode = null;
+  for (let i = 1; i < argv.length; i++) {
+    // Stop at the prompt, --, or an option we can't safely consume. In particular,
+    // a prompt whose text looks like a switch must not be mistaken for one after --.
+    const [flag, value] = argv[i].split(/=(.*)/s, 2);
+    if (provider === "claude") {
+      if (flag === "--dangerously-skip-permissions" && value === undefined) return "bypassPermissions";
+      if (flag === "--permission-mode") mode = value ?? argv[++i] ?? null;
+      else if (["--model", "--effort", "--resume", "--session-id"].includes(flag)) {
+        if (value === undefined) i++;
+      } else break;
+    } else if (provider === "codex") {
+      if (flag === "--dangerously-bypass-approvals-and-sandbox" && value === undefined) return "bypassPermissions";
+      if (flag === "--full-auto" && value === undefined) mode = "acceptEdits";
+      else if (flag === "-s" || flag === "--sandbox") {
+        mode = (value ?? argv[++i]) === "read-only" ? "readOnly" : null;
+      } else if (["-m", "--model", "-c", "--config", "-i", "--image"].includes(flag)) {
+        if (value === undefined) i++;
+      } else if (flag !== "--no-daemon") break;
+    }
+  }
+  return provider === "claude" ? claudePermissionMode(mode) : mode;
 }
 
 function attachmentPath(item) {
@@ -202,6 +260,7 @@ export function createTranscriptState(provider = "claude") {
     provider,
     model: null,
     modelSelection: null, // Claude Code's /model display name, not the backend model ID
+    permissionMode: null,
     messages: [],
     _claudeModelCommand: false,
     _assistant: null,
@@ -232,6 +291,13 @@ export function appendClaudeTranscriptLines(state, chunk) {
     }
 
     const type = obj.type;
+    if (type === "permission-mode" || (type === "user" && obj.permissionMode !== undefined)) {
+      const mode = claudePermissionMode(obj.permissionMode) || "custom";
+      if (state.permissionMode !== mode) {
+        state.permissionMode = mode;
+        changed = true;
+      }
+    }
     if (type !== "user" && type !== "assistant") continue;
     const msg = obj.message;
     if (!msg || typeof msg !== "object") continue;
@@ -423,10 +489,22 @@ export function appendCodexTranscriptLines(state, chunk) {
     const at = parseTimestamp(obj.timestamp);
     const p = obj.payload;
 
-    if (obj.type === "turn_context" && p && typeof p.model === "string" && p.model) {
-      if (state.model !== p.model) {
+    if (obj.type === "turn_context" && p) {
+      if (typeof p.model === "string" && p.model && state.model !== p.model) {
         state.model = p.model;
         changed = true;
+      }
+      const sandbox = p.sandbox_policy?.type;
+      const approval = p.approval_policy;
+      if (sandbox && approval) {
+        const mode = sandbox === "danger-full-access" && approval === "never" ? "bypassPermissions"
+          : sandbox === "workspace-write" && approval === "on-request" ? "acceptEdits"
+          : sandbox === "read-only" ? "readOnly"
+          : "custom";
+        if (state.permissionMode !== mode) {
+          state.permissionMode = mode;
+          changed = true;
+        }
       }
       continue;
     }

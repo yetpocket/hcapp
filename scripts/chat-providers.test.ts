@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  PERMISSION_MODES,
   parseClaudeSettings,
   parseCodexToml,
   parseCodexCatalog,
@@ -29,6 +30,7 @@ import {
   shellQuote,
   isFishShell,
   detectTerminalProvider,
+  terminalLaunchPermissionMode,
   formatPromptForTerminal,
   buildInteractiveLaunchCommand,
   createTranscriptState,
@@ -544,7 +546,7 @@ test("chat clears an exited Claude session and leaves a fresh session empty unti
   const reads: string[][] = [];
   const binding = {
     View: class {}, checking: () => false,
-    detectTerminalProvider, SESSION_POLL_SCRIPT, stripAnsi,
+    detectTerminalProvider, terminalLaunchPermissionMode, PERMISSION_MODES, SESSION_POLL_SCRIPT, stripAnsi,
     createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines,
     findModelInfo,
     deriveThreadTitle: (text: string) => text,
@@ -562,6 +564,7 @@ test("chat clears an exited Claude session and leaves a fresh session empty unti
   chat.catalog = buildCatalog();
   chat.currentContext = () => ctx;
   chat.getTerminalInfo = () => info;
+  chat.findThread = () => thread;
   chat.activeThread = () => thread;
   chat.lastScopeKey = ctx.scopeKey;
   const tasks: Promise<void>[] = [];
@@ -604,7 +607,12 @@ test("chat clears an exited Claude session and leaves a fresh session empty unti
   expect(chat.composerModel(ctx, thread, info).label).toBe("traex/GPT 6.2 Sol");
   expect(await poll(freshDelta(750, modelCommand, confirmation))).toEqual(["new turn", "reply"]);
   expect(chat.composerModel(ctx, thread, info).label).toBe("another/Selected Model");
-  expect(thread).toMatchObject({ provider: "codex", model: "next-launch-model" });
+  const permissionRedraws = redraws;
+  const permission = JSON.stringify({ type: "permission-mode", permissionMode: "bypassPermissions" });
+  expect(await poll(freshDelta(900, permission))).toEqual(["new turn", "reply"]);
+  expect(redraws).toBe(permissionRedraws + 1);
+  expect(chat.composerPermission(ctx, thread, info).label).toBe("Full access");
+  expect(thread).toMatchObject({ provider: "codex", model: "next-launch-model", permissionMode: "acceptEdits" });
   expect(await poll(`FULL\tclaude\told\t10\t/old.jsonl\n${event("old turn")}\n`)).toEqual(["old turn"]);
   expect(chat.composerModel(ctx, thread, info).label).toBe("Model not reported");
   expect(await poll("NONE\n")).toEqual([]);
@@ -614,6 +622,160 @@ test("chat clears an exited Claude session and leaves a fresh session empty unti
   expect(await poll("WAITING\tclaude\tthird\n")).toEqual([]);
   expect(thread.sessionId).toBe("third");
   expect(thread.messages).toEqual([saved]);
+});
+
+test("switching agents reuses preloaded transcripts and distinguishes loading from a new chat", async () => {
+  const source = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export default /gm, "");
+  const terminal = (address: string, pid: number) => ({ address, pid, cwd: "/repo", report: { app: "claude-code" } });
+  const a = terminal("devbox/t1", 101);
+  const b = terminal("devbox/t2", 102);
+  const c = terminal("t3", 103);
+  const d = terminal("t4", 104);
+  const scope = (id: string) => ({ terminalId: id, scopeKey: `terminal:${id}`, machine: id.includes("/") ? "devbox" : null });
+  const requests: { pid: string; on: string | null; resolve: (reply: { code: number; stdout: string }) => void }[] = [];
+  const bindings = {
+    View: class {}, checking: () => false,
+    terminals: () => [a, b, c, d],
+    agents: () => [d, c, b, a].map((t, i) => ({ address: t.address, seq: i })),
+    detectTerminalProvider, SESSION_POLL_SCRIPT, appendClaudeTranscriptLines, createTranscriptState,
+    threadScopeKey, createThread, deriveThreadTitle: (text: string) => text,
+    saveThreads() {}, saveActiveMap() {},
+    exec: (_cmd: string, args: string[], opts: { on: string | null }) => new Promise(resolve => requests.push({ pid: args[3], on: opts.on, resolve })),
+  };
+  const Chat = new Function(...Object.keys(bindings), `${source}\nreturn Chat;`)(...Object.values(bindings));
+  const chat = new Chat();
+  chat.termSync = new Map();
+  chat.threads = [];
+  chat.activeMap = {};
+  chat.effectivePrefs = () => ({});
+  chat.lastScopeKey = scope(a.address).scopeKey;
+  const tasks: Promise<void>[] = [];
+  let redraws = 0;
+  const cx = { spawn: (fn: (cx: any) => Promise<void>) => tasks.push(fn(cx)), notify() { redraws++; } };
+  const resolve = async (reply: string, code = 0) => {
+    requests.shift()!.resolve({ code, stdout: reply });
+    await tasks.shift();
+  };
+  const transcript = (id: string, text: string) => `FULL\tclaude\t${id}\t100\t/${id}.jsonl\n${JSON.stringify({ type: "user", message: { content: text } })}\n`;
+
+  expect(chat.terminalLoadingState(scope(a.address), a)).toBe("loading");
+  const threadA = chat.activeThread(scope(a.address));
+  chat.pollTerminal(cx, scope(a.address), true);
+  await resolve(transcript("session-a", "Agent A"));
+  expect(chat.terminalLoadingState(scope(a.address), a)).toBeNull();
+
+  chat.preloadAgentTranscript(cx, a.address);
+  chat.preloadAgentTranscript(cx, a.address);
+  expect(requests.map(({ pid, on }) => ({ pid, on }))).toEqual([{ pid: "102", on: "devbox" }]);
+  const beforePreload = redraws;
+  await resolve(transcript("session-b", "Agent B"));
+  expect(redraws).toBe(beforePreload);
+  expect(chat.threads).toEqual([threadA]); // Preloading doesn't create background threads.
+
+  chat.lastScopeKey = scope(b.address).scopeKey;
+  const threadB = chat.activeThread(scope(b.address));
+  expect(threadB).toMatchObject({ title: "Agent B", sessionId: "session-b" });
+  chat.pollTerminal(cx, scope(b.address), true);
+  expect(chat.displayedMessages(scope(b.address), threadB, b).map((msg: any) => msg.text)).toEqual(["Agent B"]);
+  expect(chat.terminalLoadingState(scope(b.address), b)).toBeNull();
+  await resolve("UNCHANGED\n");
+
+  chat.preloadAgentTranscript(cx, b.address);
+  expect(requests.map(({ pid }) => pid)).toEqual(["103"]);
+  await resolve("WAITING\tclaude\tnew-session\n");
+  chat.preloadAgentTranscript(cx, b.address);
+  expect(requests).toHaveLength(0); // The fourth agent is outside the recent preload window.
+  expect(chat.terminalLoadingState(scope(c.address), c)).toBeNull();
+  expect(chat.displayedMessages(scope(c.address), chat.activeThread(scope(c.address)), c)).toEqual([]);
+
+  chat.lastScopeKey = scope(d.address).scopeKey;
+  chat.pollTerminal(cx, scope(d.address), true);
+  await resolve("", 1);
+  expect(chat.terminalLoadingState(scope(d.address), d)).toBe("retrying");
+  chat.pollTerminal(cx, scope(d.address), true);
+  await resolve("WAITING\tclaude\tother-new-session\n");
+  expect(chat.terminalLoadingState(scope(d.address), d)).toBeNull();
+  expect(chat.displayedMessages(scope(a.address), threadA, a).map((msg: any) => msg.text)).toEqual(["Agent A"]);
+});
+
+test("Chat shows a new Claude agent's live permissions without saving its mode as a Chat preference", async () => {
+  const source = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export default /gm, "");
+  const Chat = new Function("View", "PERMISSION_MODES", "detectTerminalProvider", "terminalLaunchPermissionMode", `${source}\nreturn Chat;`)(
+    class {}, PERMISSION_MODES, detectTerminalProvider, terminalLaunchPermissionMode,
+  );
+  const chat = new Chat();
+  const ctx = { terminalId: "t1" };
+  const thread = { permissionMode: "acceptEdits" };
+  const info = {
+    report: { app: "claude-code" },
+    foreground: { argv: ["claude.exe", "--model", "sonnet", "--dangerously-skip-permissions", "Check the diff"] },
+  };
+  chat.termSync = new Map();
+  chat.findThread = () => thread;
+  chat.activeThread = () => thread;
+  const badge = (term = info) => chat.composerPermission(ctx, thread, term);
+  expect(badge()).toMatchObject({ label: "Full access", danger: true, live: true });
+
+  const sync = chat.ensureTermSync(ctx.terminalId);
+  chat.bindTerminalSession(ctx, sync, "claude", "first");
+  sync.transcript = createTranscriptState("claude");
+  const event = (permissionMode: string) => JSON.stringify({ type: "permission-mode", permissionMode });
+  expect(appendClaudeTranscriptLines(sync.transcript, event("plan"))).toBe(true);
+  expect(appendClaudeTranscriptLines(sync.transcript, event("plan"))).toBe(false);
+  expect(sync.transcript.messages).toHaveLength(0);
+  expect(badge()).toMatchObject({ label: "Plan", danger: false, live: true });
+
+  chat.bindTerminalSession(ctx, sync, "claude", "second");
+  const fresh = { ...info, foreground: { argv: ["claude"] } };
+  expect(badge(fresh)).toMatchObject({ label: "Permissions not reported", danger: false, live: true });
+  chat.bindTerminalSession(ctx, sync, null, null);
+  const shell = { report: { app: "" }, foreground: { argv: ["zsh"] }, argv: info.foreground.argv };
+  expect(badge(shell)).toMatchObject({ label: "Auto-edit", danger: false, live: false });
+  expect(thread.permissionMode).toBe("acceptEdits");
+});
+
+test("fresh agents expose permission flags even when the foreground is Herdr's launcher shell", () => {
+  const fish = "/usr/bin/fish";
+  const fishWrapper = "command $argv[2..]; exec $argv[1] -li";
+  const wrapped = {
+    foreground: { name: "fish", argv: [fish, "-lic", fishWrapper, fish, "claude", "--dangerously-skip-permissions"] },
+  };
+  expect(detectTerminalProvider(wrapped)).toBe("claude");
+  expect(terminalLaunchPermissionMode(wrapped, "claude")).toBe("bypassPermissions");
+
+  const bash = "/bin/bash";
+  const posixWrapper = '"$@"; exec "$0" -i';
+  const codex = { foreground: { argv: [bash, "-ic", posixWrapper, bash, "codex", "--full-auto"] } };
+  expect(terminalLaunchPermissionMode(codex, "codex")).toBe("acceptEdits");
+
+  // Original launch arguments can outlive the agent; arbitrary shell source
+  // might also mention a flag without actually passing it to an agent.
+  expect(terminalLaunchPermissionMode({ argv: wrapped.foreground.argv, foreground: { argv: [fish, "-li"] } }, "claude")).toBeNull();
+  expect(terminalLaunchPermissionMode({ foreground: { argv: [fish, "-lic", "echo $argv", fish, "claude", "--dangerously-skip-permissions"] } }, "claude")).toBeNull();
+  expect(terminalLaunchPermissionMode({ foreground: { argv: [fish, "-lic", fishWrapper, fish, "claude", "--", "--dangerously-skip-permissions"] } }, "claude")).toBeNull();
+});
+
+test("permission badges distinguish agent flags from prompts and sandboxed Codex turns", () => {
+  const launchMode = (provider: string, ...argv: string[]) => terminalLaunchPermissionMode({ foreground: { argv } }, provider);
+  expect(launchMode("claude", "/bin/claude", "--permission-mode=acceptEdits")).toBe("acceptEdits");
+  expect(launchMode("claude", "claude", "--model", "--dangerously-skip-permissions")).toBeNull();
+  expect(launchMode("claude", "claude", "--", "--dangerously-skip-permissions")).toBeNull();
+  expect(launchMode("claude", "claude", "Echo --dangerously-skip-permissions")).toBeNull();
+  expect(launchMode("codex", "codex", "--no-daemon", "-m", "model", "--dangerously-bypass-approvals-and-sandbox")).toBe("bypassPermissions");
+  expect(launchMode("codex", "codex", "--full-auto")).toBe("acceptEdits");
+  const state = createTranscriptState("codex");
+  const turn = (approval_policy: string, sandbox: string) => JSON.stringify({
+    type: "turn_context", payload: { approval_policy, sandbox_policy: { type: sandbox } },
+  });
+  expect(appendCodexTranscriptLines(state, turn("never", "danger-full-access"))).toBe(true);
+  expect(state.permissionMode).toBe("bypassPermissions");
+  expect(appendCodexTranscriptLines(state, turn("never", "read-only"))).toBe(true);
+  expect(state.permissionMode).toBe("readOnly");
+  expect(state.messages).toHaveLength(0);
 });
 
 test("terminal-sync builds interactive launch commands and parses Claude/Codex transcripts incrementally", () => {

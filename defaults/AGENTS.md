@@ -203,13 +203,16 @@ name, shows its machine name on the same line, and shows its folder path below.
 Its space menu also offers the last closed spaces, which reopen at their folder. `sheet-tabs` shows tabs,
 opens the new-tab menu, toggles the right workspace between Chat (default) and Terminal (`work-mode` stack with the `chat` mod and `main` tab block), and remembers the Files or Changes panel per space. The
 welcome sets which panels are available in shared `"workspace.panels"`.
-Chat follows the linked terminal's live Claude Code or Codex session. Exiting a
-synced session clears its conversation from Chat without deleting the transcript;
+Chat follows the linked terminal's live Claude Code or Codex session. It keeps
+loaded conversations ready when switching agents and shows a loading message
+if it still needs to read a transcript. Exiting a synced session clears its
+conversation from Chat without deleting the transcript;
 starting Claude Code fresh shows no old messages, and explicitly resuming an old
 session brings its messages back. Terminal scrollback is unchanged. Chat's
 model badge follows the running session, including Claude Code's `/model`
-confirmation before the next reply. Chat's picker sets the next launch from
-Chat; use `/model` in Terminal to change the running session.
+confirmation before the next reply. Chat's permission badge uses the agent's
+reported mode or explicit launch flags, not Chat's saved default. Chat's pickers
+set the next launch from Chat; change the running model or permissions in Terminal.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. An agent's task note

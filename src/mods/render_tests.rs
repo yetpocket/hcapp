@@ -1535,6 +1535,44 @@ fn chat_supports_copying_content_and_switching_permission_mode_at_bottom(cx: &mu
 }
 
 #[gpui::test]
+fn chat_shows_live_full_access_while_the_terminal_reports_the_launcher_shell(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "idle", "report": {"app":"claude-code"},
+        "foreground": {"name":"fish", "argv":[
+            "/usr/bin/fish", "-lic", "command $argv[2..]; exec $argv[1] -li", "/usr/bin/fish",
+            "claude", "--model", "sonnet", "--dangerously-skip-permissions"
+        ]}
+    }]));
+    let setup = r#"
+        this.activeThread(this.currentContext()).permissionMode = "acceptEdits";
+        this.modeOpen = true;
+    "#;
+    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
+    let pill = tree.lines().skip_while(|line| !line.contains("chat-mode-pill"))
+        .take_while(|line| !line.contains("chat-model-pill")).collect::<Vec<_>>().join("\n");
+    assert!(pill.contains("Full access") && !pill.contains("Auto-edit"), "{tree}");
+    assert!(tree.contains("Permission mode for next Chat launch"), "{tree}");
+}
+
+#[gpui::test]
+fn chat_shows_loading_instead_of_starter_prompts_until_the_agent_transcript_is_checked(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "idle", "report": {"app":"claude-code"}
+    }]));
+    let loading = describe_with_values(cx, &staged, "mods/chat", values.clone(), None).unwrap();
+    assert!(loading.contains("Loading conversation") && !loading.contains("starter-0"), "{loading}");
+    let ready = describe_with_values(cx, &staged, "mods/chat", values,
+        Some("this.ensureTermSync(this.currentContext().terminalId).hasLoaded = true;")).unwrap();
+    assert!(ready.contains("starter-0") && !ready.contains("chat-terminal-loading"), "{ready}");
+}
+
+#[gpui::test]
 fn palette_lists_the_entries_mods_declare_in_their_mod_json(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

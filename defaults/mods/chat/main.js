@@ -5,7 +5,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
 import {
-  spaces, panes, terminals, focused, home, checking, theme, settings, window, run, exec, hc,
+  spaces, panes, terminals, agents, focused, home, checking, theme, settings, window, run, exec, hc,
   readTextFile, knownAgents, pickFiles, pasteClipboard, stageImage, streamStart, streamNext, streamStop,
   nextCommand, notify,
 } from "herdr";
@@ -15,7 +15,7 @@ import {
   createTurnState, applyStreamLine, finalizeTurnState,
 } from "./providers.js";
 import {
-  isFishShell, detectTerminalProvider, formatPromptForTerminal,
+  isFishShell, detectTerminalProvider, formatPromptForTerminal, terminalLaunchPermissionMode,
   buildInteractiveLaunchCommand, createTranscriptState,
   appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
 } from "./terminal-sync.js";
@@ -127,6 +127,7 @@ export default class Chat extends View {
     this.activeStreams = new Map(); // threadId -> streamId (fallback when no terminal)
     this.termSync = new Map(); // terminalId -> live transcript & screen sync state
     this.lastTermSignal = ""; // detects turn/status/terminal changes for immediate refresh
+    this.preloadingTranscript = false;
     this.expandedWork = new Set(); // messageId -> expanded
     this.copiedId = null;
     this.selectedText = "";
@@ -210,9 +211,14 @@ export default class Chat extends View {
       }
     });
 
-    this.loadCatalog(cx, null);
     cx.timer.every(900, cx => {
-      if (window()?.visible) this.pollActiveTerminal(cx, false);
+      if (!window()?.visible) return;
+      const ctx = this.currentContext();
+      const sync = this.termSync.get(ctx.terminalId);
+      this.pollActiveTerminal(cx);
+      if (!ctx.terminalId || sync?.hasLoaded || sync?.loadFailed) {
+        this.preloadAgentTranscript(cx, ctx.terminalId);
+      }
     });
   }
 
@@ -262,6 +268,12 @@ export default class Chat extends View {
     };
   }
 
+  findThread(ctx) {
+    const id = this.activeMap[ctx.scopeKey];
+    return (id ? this.threads.find(t => t.id === id && threadScopeKey(t) === ctx.scopeKey) : null)
+      ?? this.scopeThreads(ctx.scopeKey)[0] ?? null;
+  }
+
   scopeThreads(scopeKey) {
     return this.threads
       .filter(t => threadScopeKey(t) === scopeKey)
@@ -290,14 +302,7 @@ export default class Chat extends View {
   }
 
   activeThread(ctx) {
-    const activeId = this.activeMap[ctx.scopeKey];
-    let thread = activeId
-      ? this.threads.find(t => t.id === activeId && threadScopeKey(t) === ctx.scopeKey)
-      : null;
-    if (!thread) {
-      const existing = this.scopeThreads(ctx.scopeKey);
-      thread = existing[0] ?? null;
-    }
+    let thread = this.findThread(ctx);
     if (!thread) {
       thread = createThread({
         scopeKey: ctx.scopeKey,
@@ -307,6 +312,8 @@ export default class Chat extends View {
         machine: ctx.machine,
         prefs: this.effectivePrefs(),
       });
+      const sync = this.termSync.get(ctx.terminalId);
+      if (sync?.hasLoaded) this.updateThreadFromTerminal(thread, sync);
       this.threads.unshift(thread);
       this.activeMap[ctx.scopeKey] = thread.id;
       if (!checking()) {
@@ -333,6 +340,8 @@ export default class Chat extends View {
         provider: null,
         sessionId: null,
         transcript: null,
+        hasLoaded: false,
+        loadFailed: false,
         sawSession: false,
         screenPreview: "",
         pendingPrompt: null,
@@ -341,6 +350,13 @@ export default class Chat extends View {
       this.termSync.set(terminalId, sync);
     }
     return sync;
+  }
+
+  updateThreadFromTerminal(thread, sync) {
+    thread.sessionId = sync.sessionId;
+    thread.bannerError = null;
+    const firstUser = sync.transcript?.messages.find(m => m.role === "user" && m.text);
+    if (firstUser) thread.title = deriveThreadTitle(firstUser.text);
   }
 
   bindTerminalSession(ctx, sync, provider, sessionId) {
@@ -364,10 +380,12 @@ export default class Chat extends View {
       }
     }
 
-    const thread = this.activeThread(ctx);
-    thread.sessionId = sessionId;
-    thread.title = "New chat";
-    thread.bannerError = null;
+    const thread = this.findThread(ctx);
+    if (thread) {
+      thread.sessionId = sessionId;
+      thread.title = "New chat";
+      thread.bannerError = null;
+    }
     if (this.lastScopeKey === ctx.scopeKey) {
       this.selectedText = "";
       this.shouldScrollBottom = true;
@@ -443,12 +461,37 @@ export default class Chat extends View {
   }
 
   pollActiveTerminal(cx, force = false) {
-    if (checking()) return;
-    const ctx = this.currentContext();
+    if (!checking()) this.pollTerminal(cx, this.currentContext(), force);
+  }
+
+  preloadAgentTranscript(cx, activeTerminalId) {
+    if (checking() || this.preloadingTranscript) return;
+    const infos = new Map(terminals().map(term => [term.address, term]));
+    // Warm the most recently active agents one at a time. Never fetch every
+    // terminal's history on startup, or let preloading block the active poll.
+    const recent = agents().filter(agent => {
+      const info = infos.get(agent.address);
+      return info && ["claude", "codex"].includes(detectTerminalProvider(info));
+    }).sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0)).slice(0, 3);
+    const agent = recent.find(a => a.address !== activeTerminalId && !this.termSync.has(a.address));
+    if (!agent) return;
+    const terminalId = agent.address;
+    const info = infos.get(terminalId);
+    const slash = terminalId.lastIndexOf("/");
+    const ctx = {
+      terminalId,
+      scopeKey: `terminal:${terminalId}`,
+      machine: slash === -1 ? null : terminalId.slice(0, slash),
+      cwd: info.cwd ?? "",
+    };
+    this.preloadingTranscript = true;
+    this.pollTerminal(cx, ctx, true, info, () => { this.preloadingTranscript = false; });
+  }
+
+  pollTerminal(cx, ctx, force, termInfo = this.getTerminalInfo(ctx.terminalId), onComplete) {
     const terminalId = ctx.terminalId;
     if (!terminalId) return;
 
-    const termInfo = this.getTerminalInfo(terminalId);
     const sync = this.ensureTermSync(terminalId);
     if (sync.inFlight) return;
 
@@ -464,6 +507,8 @@ export default class Chat extends View {
     const cwd = ctx.cwd ?? "";
 
     cx.spawn(async cx => {
+      let changed = false;
+      let loaded = false;
       try {
         let pid = termInfo?.pid ?? sync.pid ?? null;
         if (!pid) {
@@ -488,7 +533,6 @@ export default class Chat extends View {
         const nl = out.indexOf("\n");
         const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
         const body = nl >= 0 ? out.slice(nl + 1) : "";
-        let changed = false;
 
         const [kind, provider, sessionId, sizeStr, filePath] = header.split("\t");
         if (kind === "FULL" || kind === "DELTA") {
@@ -506,11 +550,8 @@ export default class Chat extends View {
 
           if (parsedChanged || kind === "FULL") {
             changed = true;
-            const thread = this.activeThread(ctx);
-            thread.sessionId = sync.sessionId;
-            thread.bannerError = null;
-            const firstUser = sync.transcript.messages.find(m => m.role === "user" && m.text);
-            if (firstUser) thread.title = deriveThreadTitle(firstUser.text);
+            const thread = this.findThread(ctx);
+            if (thread) this.updateThreadFromTerminal(thread, sync);
             if (this.lastScopeKey === ctx.scopeKey) this.shouldScrollBottom = true;
           }
 
@@ -556,15 +597,21 @@ export default class Chat extends View {
           }
         }
 
+        loaded = ["FULL", "DELTA", "UNCHANGED", "WAITING", "NONE"].includes(kind);
         if (sync.pendingPrompt && Date.now() - sync.pendingPrompt.at > 25000 && termInfo?.status !== "working") {
           sync.pendingPrompt = null;
           changed = true;
         }
 
-        if (changed) cx.notify();
       } catch {
       } finally {
+        if (loaded && !sync.hasLoaded) changed = true;
+        if (sync.loadFailed !== !loaded) changed = true;
+        sync.hasLoaded ||= loaded;
+        sync.loadFailed = !loaded;
         sync.inFlight = false;
+        onComplete?.();
+        if (changed && this.lastScopeKey === ctx.scopeKey) cx.notify();
       }
     });
   }
@@ -1442,7 +1489,7 @@ export default class Chat extends View {
     this.selectedText = s?.text || "";
   }
 
-  renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, cx) {
+  renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, loading, cx) {
     const iconBtn = (id, icon, tip, active, onClick) =>
       div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .when(active, el => el.bg(t.selected).text_color(t.foreground))
@@ -1457,7 +1504,8 @@ export default class Chat extends View {
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().text_size(12.5)
         .child(div().flex_none().font_medium().text_color(t.muted).child(ctx.spaceName))
         .child(div().flex_none().text_color(t.dim).child("/"))
-        .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(thread.title || "New chat"))
+        .child(div().min_w(0).truncate().font_medium().text_color(t.foreground)
+          .child(loading ? ctx.terminalName || "Chat" : thread.title || "New chat"))
         .when(Boolean(ctx.branch), el => el.child(
           div().flex_none().ml(4).px(6).h(19).flex().items_center().rounded(5)
             .bg(t.raised).text_size(11).text_color(t.dim).child(ctx.branch)
@@ -1680,6 +1728,23 @@ export default class Chat extends View {
       ));
   }
 
+  terminalLoadingState(ctx, termInfo) {
+    if (!ctx.terminalId) return null;
+    const sync = this.termSync.get(ctx.terminalId);
+    if (sync?.hasLoaded || sync?.screenPreview) return null;
+    const provider = sync?.provider || detectTerminalProvider(termInfo);
+    if (provider !== "claude" && provider !== "codex") return null;
+    return sync?.loadFailed ? "retrying" : "loading";
+  }
+
+  renderTerminalLoading(t, state) {
+    return v_flex().id("chat-terminal-loading").flex_1().w_full().items_center().justify_center().gap(8)
+      .child(svg("mods/chat/history.svg").size(18).text_color(t.dim))
+      .child(div().text_size(13).text_color(t.muted).child(state === "retrying"
+        ? "Couldn’t load the conversation. Retrying…"
+        : "Loading conversation…"));
+  }
+
   renderEmptyState(t, ctx, thread, screenPreview) {
     const prompts = [
       "Summarize the structure of this repo",
@@ -1850,10 +1915,31 @@ export default class Chat extends View {
           }))));
   }
 
-  renderModePicker(t, thread) {
+  composerPermission(ctx, thread, termInfo) {
+    const sync = this.termSync.get(ctx.terminalId);
+    const provider = sync?.provider || detectTerminalProvider(termInfo);
+    const live = provider === "claude" || provider === "codex";
+    const reported = live ? sync?.transcript?.permissionMode : null;
+    const launchMode = live && !reported ? terminalLaunchPermissionMode(termInfo, provider) : null;
+    const id = live ? (reported || launchMode) : thread.permissionMode;
+    const info = PERMISSION_MODES.find(m => m.id === id) ?? (!live ? PERMISSION_MODES[0] : null);
+    const otherLabels = { auto: "Auto", dontAsk: "Don't ask", readOnly: "Read-only", custom: "Custom permissions" };
+    const label = info?.label || otherLabels[id] || "Permissions not reported";
+    const source = reported ? "Terminal permission mode" : launchMode ? "Terminal launch mode" : "Terminal permissions";
+    return {
+      live,
+      label,
+      danger: id === "bypassPermissions",
+      tooltip: live ? `${source}: ${label} · Configure next Chat launch` : `Permission mode: ${label} — ${info.description}`,
+    };
+  }
+
+  renderModePicker(t, thread, live) {
     return div().id("chat-mode-popover").w_full().max_w(780).mb(8)
       .child(v_flex().w(310).p(8).gap(2).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
-        .child(div().px(8).py(4).text_size(11).font_medium().text_color(t.dim).child("Permission mode"))
+        .child(div().px(8).py(4).text_size(11).font_medium().text_color(t.dim).child(live ? "Permission mode for next Chat launch" : "Permission mode"))
+        .when(live, el => el.child(div().px(8).pb(4).text_size(11).text_color(t.dim)
+          .child("To change the running session’s permissions, use Terminal.")))
         .children(PERMISSION_MODES.map(m => {
           const active = thread.permissionMode === m.id;
           const danger = m.id === "bypassPermissions";
@@ -1870,17 +1956,16 @@ export default class Chat extends View {
         })));
   }
 
-  renderComposer(t, thread, model, running) {
+  renderComposer(t, thread, model, permission, running) {
     const atts = this.attachments.map(normalizeAttachment).filter(Boolean);
     const canSend = Boolean(this.draft.trim() || atts.length);
     const effortLabel = model.live ? "" : formatEffort(thread.effort);
-    const modeInfo = PERMISSION_MODES.find(m => m.id === thread.permissionMode) ?? PERMISSION_MODES[0];
-    const dangerMode = modeInfo.id === "bypassPermissions";
+    const dangerMode = permission.danger;
 
     return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
       .when(Boolean(this.trigger && this.currentMenuItems().length > 0), el => el.child(this.renderAutocompletePopup(t)))
       .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread, model.live)))
-      .when(this.modeOpen, el => el.child(this.renderModePicker(t, thread)))
+      .when(this.modeOpen, el => el.child(this.renderModePicker(t, thread, permission.live)))
       // Composer card matching t3code
       .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
         .rounded(16).bg(t.surface).border(1)
@@ -1942,7 +2027,7 @@ export default class Chat extends View {
               .when(this.modeOpen, el => el.bg(t.selected).text_color(dangerMode ? t.blocked : t.foreground))
               .when(!this.modeOpen && dangerMode, el => el.bg(alpha(t.blocked, "18")).text_color(t.blocked).hover(s => s.bg(alpha(t.blocked, "28"))))
               .when(!this.modeOpen && !dangerMode, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
-              .tooltip(`Permission mode: ${modeInfo.label} — ${modeInfo.description}`)
+              .tooltip(permission.tooltip)
               .on_click((_e, cx) => {
                 this.modeOpen = !this.modeOpen;
                 this.pickerOpen = false;
@@ -1950,7 +2035,7 @@ export default class Chat extends View {
                 cx.notify();
               })
               .child(svg(dangerMode ? "mods/chat/alert-circle.svg" : "mods/chat/sliders.svg").size(12))
-              .child(div().font_medium().child(modeInfo.label))
+              .child(div().font_medium().child(permission.label))
               .child(svg("mods/workspace-chrome/chevron-down.svg").size(11).text_color(dangerMode ? t.blocked : t.dim))))
           .child(h_flex().gap(8).items_center()
             // Model + Effort selector pill (matches Image #1 `DeepSeek-Flash High`)
@@ -1994,12 +2079,15 @@ export default class Chat extends View {
     this.syncScope(ctx);
     const termInfo = this.getTerminalInfo(ctx.terminalId);
     if (!checking()) {
-      this.loadCatalog(cx, ctx.machine, ctx.cwd);
-      this.ensureWorkspaceIndex(cx, ctx);
       const signal = `${ctx.terminalId ?? ""}:${termInfo?.status ?? ""}:${termInfo?.turn ?? ""}:${termInfo?.program?.key ?? ""}:${termInfo?.foreground?.pid ?? ""}`;
-      if (ctx.terminalId && signal !== this.lastTermSignal) {
+      if (signal !== this.lastTermSignal) {
         this.lastTermSignal = signal;
-        this.pollActiveTerminal(cx, true);
+        this.pollTerminal(cx, ctx, true, termInfo);
+      }
+      // Fetch the transcript before starting model and completion discovery.
+      if (this.terminalLoadingState(ctx, termInfo) !== "loading") {
+        this.loadCatalog(cx, ctx.machine, ctx.cwd);
+        this.ensureWorkspaceIndex(cx, ctx);
       }
     }
 
@@ -2007,8 +2095,10 @@ export default class Chat extends View {
     const allScopeThreads = this.scopeThreads(ctx.scopeKey);
     const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
     const messages = this.displayedMessages(ctx, thread, termInfo);
+    const loading = messages.length === 0 && this.terminalLoadingState(ctx, termInfo);
     const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
     const model = this.composerModel(ctx, thread, termInfo);
+    const permission = this.composerPermission(ctx, thread, termInfo);
 
     if (this.shouldScrollBottom && messages.length > 0) {
       this.shouldScrollBottom = false;
@@ -2025,14 +2115,15 @@ export default class Chat extends View {
         const paths = Array.isArray(e?.paths) ? e.paths : [];
         if (paths.length) this.addAttachmentPaths(paths, cx);
       })
-      .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, cx))
+      .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, loading, cx))
       .when(headerPopover !== null, el => el.child(headerPopover))
       .when(banner !== null, el => el.child(banner))
       // Scrollable timeline
       .child(div().relative().flex_1().min_h(0).w_full()
         .child(v_flex().id("chat-timeline").size_full().px(20).py(12).items_center()
           .overflow_y_scroll().track_scroll(this.timelineScroll)
-          .when(messages.length === 0, el => el.child(this.renderEmptyState(t, ctx, thread, sync?.screenPreview || "")))
+          .when(Boolean(loading), el => el.child(this.renderTerminalLoading(t, loading)))
+          .when(messages.length === 0 && !loading, el => el.child(this.renderEmptyState(t, ctx, thread, sync?.screenPreview || "")))
           .when(messages.length > 0, el => el.children(
             messages.map((msg, idx) =>
               div().id(`row-${msg.id}`).w_full().max_w(780)
@@ -2041,6 +2132,6 @@ export default class Chat extends View {
           )))
         .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8)))
       // Bottom composer
-      .child(this.renderComposer(t, thread, model, running));
+      .child(this.renderComposer(t, thread, model, permission, running));
   }
 }

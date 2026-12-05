@@ -102,9 +102,13 @@ down` when done.
 
 ## Contributing
 
-Work on a branch and open a pull request to `master`. CI must pass and Can
-approves; merges are squashed. Commit messages: lowercase conventional
-commits, single line, no AI co-author lines. Only Can releases (a `v*` tag, after `just api-bless` and `just pre-release`).
+Work on a branch. If you create a branch for a request, push it to `origin`
+and open a GitHub pull request targeting `master` in `taikulawo/hcapp` before
+reporting the work complete. If a PR for that branch is already open, update
+it instead. Include the PR link in your handoff. Never open PRs upstream.
+CI must pass and Can approves; merges are squashed. Commit messages: lowercase
+conventional commits, single line, no AI co-author lines. Only Can releases
+(a `v*` tag, after `just api-bless` and `just pre-release`).
 
 CHANGELOG.md: every release gets a `## [x.y.z] - YYYY-MM-DD` section
 (`### New` / `### Fixed`), written at release time from the commits since the
