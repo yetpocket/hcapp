@@ -333,6 +333,7 @@ export default class Chat extends View {
         provider: null,
         sessionId: null,
         transcript: null,
+        sawSession: false,
         screenPreview: "",
         pendingPrompt: null,
         lastPollAt: 0,
@@ -340,6 +341,38 @@ export default class Chat extends View {
       this.termSync.set(terminalId, sync);
     }
     return sync;
+  }
+
+  bindTerminalSession(ctx, sync, provider, sessionId) {
+    const sameSession = sync.provider === provider && sync.sessionId === sessionId;
+    if (sameSession) return false;
+
+    sync.provider = provider;
+    sync.sessionId = sessionId;
+    sync.filePath = "";
+    sync.byteOffset = 0;
+    sync.transcript = null;
+    sync.sawSession ||= Boolean(provider);
+    sync.screenPreview = "";
+    // An optimistic prompt belongs to the session it was sent to. A prompt
+    // that launched an agent has no session yet; keep it for the first poll.
+    if (sync.pendingPrompt) {
+      if (sync.pendingPrompt.sessionId) {
+        sync.pendingPrompt = null;
+      } else if (sessionId) {
+        sync.pendingPrompt.sessionId = sessionId;
+      }
+    }
+
+    const thread = this.activeThread(ctx);
+    thread.sessionId = sessionId;
+    thread.title = "New chat";
+    thread.bannerError = null;
+    if (this.lastScopeKey === ctx.scopeKey) {
+      this.selectedText = "";
+      this.shouldScrollBottom = true;
+    }
+    return true;
   }
 
   isTerminalBusy(terminalId, termInfo) {
@@ -358,7 +391,7 @@ export default class Chat extends View {
     if (!sync) return thread.messages;
 
     const busy = termInfo?.status === "working";
-    let base = sync.transcript && sync.transcript.messages.length > 0
+    let base = sync.transcript
       ? sync.transcript.messages.map((m, idx, arr) => {
           const isLastAssistant = idx === arr.length - 1 && m.role === "assistant";
           const work = Array.isArray(m.work)
@@ -373,7 +406,7 @@ export default class Chat extends View {
             streaming: isLastAssistant && busy,
           };
         })
-      : thread.messages;
+      : sync.sawSession ? [] : thread.messages;
 
     if (sync.pendingPrompt) {
       const p = sync.pendingPrompt;
@@ -398,7 +431,7 @@ export default class Chat extends View {
             error: null,
             streaming: true,
             provider: sync.provider || thread.provider,
-            model: sync.transcript?.model || thread.model,
+            model: sync.provider ? (sync.transcript?.model || "") : thread.model,
             at: p.at,
             durationMs: 0,
           },
@@ -446,7 +479,7 @@ export default class Chat extends View {
 
         const r = await exec(
           "sh",
-          ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(pid ?? ""), cwd, sync.filePath || "", String(sync.byteOffset || 0), providerHint],
+          ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(pid ?? ""), cwd, sync.filePath, String(sync.byteOffset), providerHint],
           { on: machine, timeout: 8000 }
         );
         if (r.code !== 0) return;
@@ -457,16 +490,14 @@ export default class Chat extends View {
         const body = nl >= 0 ? out.slice(nl + 1) : "";
         let changed = false;
 
-        if (header.startsWith("FULL\t") || header.startsWith("DELTA\t")) {
-          const [kind, provider, sessionId, sizeStr, filePath] = header.split("\t");
-          const size = Number(sizeStr) || 0;
+        const [kind, provider, sessionId, sizeStr, filePath] = header.split("\t");
+        if (kind === "FULL" || kind === "DELTA") {
+          changed = this.bindTerminalSession(ctx, sync, provider, sessionId);
           if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
-            sync.transcript = createTranscriptState(provider || "claude");
+            sync.transcript = createTranscriptState(provider);
           }
-          sync.provider = provider || sync.provider || "claude";
-          sync.sessionId = sessionId || sync.sessionId;
-          sync.filePath = filePath || sync.filePath;
-          sync.byteOffset = size;
+          sync.filePath = filePath;
+          sync.byteOffset = Number(sizeStr) || 0;
           sync.screenPreview = "";
 
           const parsedChanged = sync.provider === "codex"
@@ -476,13 +507,11 @@ export default class Chat extends View {
           if (parsedChanged || kind === "FULL") {
             changed = true;
             const thread = this.activeThread(ctx);
-            thread.provider = sync.provider;
-            if (sync.transcript.model) thread.model = sync.transcript.model;
-            if (sync.sessionId) thread.sessionId = sync.sessionId;
+            thread.sessionId = sync.sessionId;
             thread.bannerError = null;
             const firstUser = sync.transcript.messages.find(m => m.role === "user" && m.text);
             if (firstUser) thread.title = deriveThreadTitle(firstUser.text);
-            this.shouldScrollBottom = true;
+            if (this.lastScopeKey === ctx.scopeKey) this.shouldScrollBottom = true;
           }
 
           if (sync.pendingPrompt && sync.transcript.messages.length > 0) {
@@ -495,21 +524,36 @@ export default class Chat extends View {
               changed = true;
             }
           }
-        } else if (header === "NONE") {
-          // No structured agent JSONL yet (plain shell or non-Claude/Codex CLI):
-          // read live terminal screen/history so Terminal output is still visible in Chat.
-          try {
-            const readRes = await hc(["read", terminalId, "--lines", "120"]);
-            if (readRes.code === 0) {
-              const cleaned = stripAnsi(readRes.stdout ?? "")
-                .replace(/\r/g, "")
-                .replace(/\n+$/, "");
-              if (cleaned !== sync.screenPreview) {
-                sync.screenPreview = cleaned;
-                changed = true;
+        } else if (kind === "WAITING") {
+          changed = this.bindTerminalSession(ctx, sync, provider, sessionId);
+          // A session without a file must be re-read in full when the file appears.
+          if (sync.filePath) {
+            sync.filePath = "";
+            sync.byteOffset = 0;
+            sync.transcript = createTranscriptState(provider);
+            changed = true;
+          }
+        } else if (kind === "NONE" || kind === "UNAVAILABLE") {
+          if (kind === "NONE") changed = this.bindTerminalSession(ctx, sync, null, null);
+          // Screen/scrollback may still contain the old conversation after exit,
+          // or before a fresh Claude process writes its session metadata.
+          if (!sync.sawSession && providerHint !== "claude") {
+            try {
+              const readRes = await hc(["read", terminalId, "--lines", "120"]);
+              if (readRes.code === 0) {
+                const cleaned = stripAnsi(readRes.stdout ?? "")
+                  .replace(/\r/g, "")
+                  .replace(/\n+$/, "");
+                if (cleaned !== sync.screenPreview) {
+                  sync.screenPreview = cleaned;
+                  changed = true;
+                }
               }
-            }
-          } catch {}
+            } catch {}
+          } else if (sync.screenPreview) {
+            sync.screenPreview = "";
+            changed = true;
+          }
         }
 
         if (sync.pendingPrompt && Date.now() - sync.pendingPrompt.at > 25000 && termInfo?.status !== "working") {
@@ -1018,12 +1062,14 @@ export default class Chat extends View {
       const sync = this.ensureTermSync(terminalId);
       const runningProvider = sync.provider || detectTerminalProvider(termInfo);
 
-      sync.pendingPrompt = {
+      const pending = {
         id: makeId("u"),
         text,
         attachments: files,
         at: now,
+        sessionId: sync.sessionId,
       };
+      sync.pendingPrompt = pending;
       if (overridePrompt === null) this.clearComposer();
       this.pickerOpen = false;
       this.historyOpen = false;
@@ -1048,7 +1094,9 @@ export default class Chat extends View {
                 attachments: resolvedFiles,
                 isFish: isFishShell(termInfo),
               });
+          if (sync.pendingPrompt !== pending) return;
           const r = await hc(["send", "--force", terminalId, toSend]);
+          if (sync.pendingPrompt !== pending) return;
           if (r.code !== 0) {
             sync.pendingPrompt = null;
             thread.bannerError = (r.stderr || r.stdout || `Failed to send to terminal ${terminalId}`).trim();
@@ -1059,6 +1107,7 @@ export default class Chat extends View {
           // Poll quickly so the new user turn and streaming response appear immediately.
           this.pollActiveTerminal(cx, true);
         } catch (err) {
+          if (sync.pendingPrompt !== pending) return;
           sync.pendingPrompt = null;
           thread.bannerError = String(err?.message ?? err ?? `Failed to send to terminal ${terminalId}`);
           this.persist();
@@ -1699,7 +1748,23 @@ export default class Chat extends View {
         })));
   }
 
-  renderModelPicker(t, thread) {
+  composerModel(ctx, thread, termInfo) {
+    const sync = this.termSync.get(ctx.terminalId);
+    const provider = sync?.provider || detectTerminalProvider(termInfo);
+    if (provider === "claude" || provider === "codex") {
+      const model = sync?.transcript?.model;
+      const info = findModelInfo(this.catalog, provider, model, { matchBackendId: true });
+      return {
+        info,
+        label: sync?.transcript?.modelSelection || (model ? info?.model?.label || model : "Model not reported"),
+        live: true,
+      };
+    }
+    const info = findModelInfo(this.catalog, thread.provider, thread.model);
+    return { info, label: info?.model?.label || thread.model || "Select model", live: false };
+  }
+
+  renderModelPicker(t, thread, live) {
     if (!this.pickerOpen) return null;
     const activeProv = this.catalog.providers.find(p => p.id === this.pickerProvider) ?? this.catalog.providers[0];
     const query = this.pickerFilter.trim().toLowerCase();
@@ -1712,6 +1777,8 @@ export default class Chat extends View {
 
     return v_flex().id("chat-model-picker").w_full().max_w(780).mb(8).p(10).gap(10)
       .rounded(14).bg(t.popover).border(1).border_color(t.border).shadow_md()
+      .when(live, el => el.child(div().text_size(11.5).text_color(t.dim)
+        .child("For the next launch from Chat. To change the running model, use /model in Terminal.")))
       // Provider tabs + close
       .child(h_flex().gap(6).items_center()
         .children(this.catalog.providers.map(p => {
@@ -1803,17 +1870,16 @@ export default class Chat extends View {
         })));
   }
 
-  renderComposer(t, thread, modelInfo, running) {
+  renderComposer(t, thread, model, running) {
     const atts = this.attachments.map(normalizeAttachment).filter(Boolean);
     const canSend = Boolean(this.draft.trim() || atts.length);
-    const modelLabel = modelInfo?.model?.label || thread.model || "Select model";
-    const effortLabel = formatEffort(thread.effort);
+    const effortLabel = model.live ? "" : formatEffort(thread.effort);
     const modeInfo = PERMISSION_MODES.find(m => m.id === thread.permissionMode) ?? PERMISSION_MODES[0];
     const dangerMode = modeInfo.id === "bypassPermissions";
 
     return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
       .when(Boolean(this.trigger && this.currentMenuItems().length > 0), el => el.child(this.renderAutocompletePopup(t)))
-      .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread)))
+      .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread, model.live)))
       .when(this.modeOpen, el => el.child(this.renderModePicker(t, thread)))
       // Composer card matching t3code
       .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
@@ -1892,7 +1958,7 @@ export default class Chat extends View {
               .text_size(12.5)
               .when(this.pickerOpen, el => el.bg(t.selected))
               .hover(s => s.bg(t.hover))
-              .tooltip("Choose provider, model & reasoning effort")
+              .tooltip(model.live ? `Terminal model: ${model.label} · Configure next Chat launch` : "Choose provider, model & reasoning effort")
               .on_click((_e, cx) => {
                 this.pickerOpen = !this.pickerOpen;
                 this.historyOpen = false;
@@ -1905,8 +1971,8 @@ export default class Chat extends View {
                 }
                 cx.notify();
               })
-              .child(providerIcon(modelInfo?.provider, 15, t.muted))
-              .child(div().max_w(220).truncate().font_medium().text_color(t.foreground).child(modelLabel))
+              .child(providerIcon(model.info?.provider, 15, t.muted))
+              .child(div().max_w(220).truncate().font_medium().text_color(t.foreground).child(model.label))
               .when(Boolean(effortLabel), el => el.child(div().text_color(t.muted).child(effortLabel))))
             // Circular send / stop button (matches Image #1)
             .child(div().id("chat-send-btn").size(30).rounded_full().flex().items_center().justify_center()
@@ -1930,7 +1996,7 @@ export default class Chat extends View {
     if (!checking()) {
       this.loadCatalog(cx, ctx.machine, ctx.cwd);
       this.ensureWorkspaceIndex(cx, ctx);
-      const signal = `${ctx.terminalId ?? ""}:${termInfo?.status ?? ""}:${termInfo?.turn ?? ""}:${termInfo?.program?.key ?? ""}`;
+      const signal = `${ctx.terminalId ?? ""}:${termInfo?.status ?? ""}:${termInfo?.turn ?? ""}:${termInfo?.program?.key ?? ""}:${termInfo?.foreground?.pid ?? ""}`;
       if (ctx.terminalId && signal !== this.lastTermSignal) {
         this.lastTermSignal = signal;
         this.pollActiveTerminal(cx, true);
@@ -1942,7 +2008,7 @@ export default class Chat extends View {
     const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
     const messages = this.displayedMessages(ctx, thread, termInfo);
     const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
-    const modelInfo = findModelInfo(this.catalog, sync?.provider || thread.provider, sync?.transcript?.model || thread.model);
+    const model = this.composerModel(ctx, thread, termInfo);
 
     if (this.shouldScrollBottom && messages.length > 0) {
       this.shouldScrollBottom = false;
@@ -1950,7 +2016,7 @@ export default class Chat extends View {
     }
 
     const headerPopover = this.renderHeaderPopovers(t, ctx, thread, allScopeThreads);
-    const banner = this.renderBannerLane(t, thread, modelInfo?.provider);
+    const banner = this.renderBannerLane(t, thread, model.info?.provider);
 
     return v_flex().id("chat-root").size_full().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
@@ -1975,6 +2041,6 @@ export default class Chat extends View {
           )))
         .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8)))
       // Bottom composer
-      .child(this.renderComposer(t, thread, modelInfo, running));
+      .child(this.renderComposer(t, thread, model, running));
   }
 }

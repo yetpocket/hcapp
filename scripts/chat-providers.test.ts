@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   parseClaudeSettings,
   parseCodexToml,
   parseCodexCatalog,
   buildCatalog,
+  findModelInfo,
   buildTurnInvocation,
   createTurnState,
   applyStreamLine,
@@ -94,6 +97,20 @@ test("discovers Claude settings and Codex TOML + models.json catalog (including 
   expect(catalog.providers.map((p: any) => p.id)).toEqual(["claude", "codex"]);
   expect(catalog.providers[1].defaultModel).toBe("deepseek-flash");
   expect(catalog.providers[1].defaultEffort).toBe("high");
+});
+
+test("live Claude model lookup uses a unique gateway alias without guessing across providers", () => {
+  const option = { matchBackendId: true };
+  const model = { model: "traex/GPT-6.2-Sol", label: "traex/GPT 6.2 Sol" };
+  const catalog = (options: typeof model[]) => buildCatalog({
+    claudeSettingsRaw: JSON.stringify({ modelPicker: { options } }),
+  });
+  expect(findModelInfo(catalog([model]), "claude", "GPT-6.2-Sol", option)?.model.label).toBe(model.label);
+  expect(findModelInfo(catalog([model]), "claude", "GPT-6.2-Sol")?.model.label).toBe("GPT-6.2-Sol");
+  expect(findModelInfo(catalog([model]), "codex", "GPT-6.2-Sol", option)?.model.label).toBe("GPT-6.2-Sol");
+  const ambiguous = catalog([model, { model: "other/GPT-6.2-Sol", label: "Other" }]);
+  expect(findModelInfo(ambiguous, "claude", "GPT-6.2-Sol", option)?.model.label).toBe("GPT-6.2-Sol");
+  expect(findModelInfo(ambiguous, "claude", model.model, option)?.model.label).toBe(model.label);
 });
 
 test("builds Claude stream-json and Codex exec --json invocations for first and resumed turns", () => {
@@ -479,6 +496,126 @@ test("chat threads are isolated per terminal even within the same space", async 
   expect(chat.draft).toBe("draft for t1");
 });
 
+test.skipIf(process.platform === "win32")("terminal polling follows the live Claude session, not a stale file", async () => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-chat-poll-"));
+  try {
+    const bin = join(home, "bin");
+    const config = join(home, ".claude");
+    const project = join(config, "projects", "-repo");
+    await mkdir(bin);
+    await mkdir(join(config, "sessions"), { recursive: true });
+    await mkdir(project, { recursive: true });
+    await writeFile(join(bin, "ps"), '#!/bin/sh\n[ -z "$FAIL_PS" ] || exit 1\nprintf "%s\\n" "$TEST_PROCESSES"\n', { mode: 0o755 });
+    const old = join(project, "old.jsonl");
+    const fresh = join(project, "fresh.jsonl");
+    await writeFile(old, "old messages\n");
+    await writeFile(join(config, "sessions", "101.json"), JSON.stringify({ sessionId: "old", cwd: "/repo" }));
+    await writeFile(join(config, "sessions", "102.json"), JSON.stringify({ sessionId: "fresh", cwd: "/repo" }));
+
+    const poll = async (processes: string, hint = old, offset = "13", pid = "100", failPs = "") => {
+      const proc = Bun.spawn(["sh", "-c", SESSION_POLL_SCRIPT, "chat-sync", pid, "/repo", hint, offset, "claude"], {
+        env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: config, PATH: `${bin}:${process.env.PATH}`, TEST_PROCESSES: processes, FAIL_PS: failPs },
+        stdout: "pipe", stderr: "inherit",
+      });
+      const out = await new Response(proc.stdout).text();
+      expect(await proc.exited).toBe(0);
+      return out;
+    };
+    expect(await poll("100 1\n101 100")).toBe("UNCHANGED\n");
+    expect(await poll("100 1\n101 1")).toBe("NONE\n"); // Old session file and JSONL still exist.
+    expect(await poll("100 1\n102 100")).toBe("WAITING\tclaude\tfresh\n");
+    await writeFile(fresh, "new messages\n");
+    expect(await poll("100 1\n102 100")).toBe(`FULL\tclaude\tfresh\t13\t${fresh}\nnew messages\n`);
+    await writeFile(fresh, "new messages\nnext\n");
+    expect(await poll("100 1\n102 100", fresh)).toBe(`DELTA\tclaude\tfresh\t18\t${fresh}\nnext\n`);
+    expect(await poll("100 1\n101 100", fresh)).toBe(`FULL\tclaude\told\t13\t${old}\nold messages\n`);
+    expect(await poll("100 1", old, "13", "")).toBe("UNAVAILABLE\n");
+    expect(await poll("100 1", old, "13", "100", "1")).toBe("UNAVAILABLE\n");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("chat clears an exited Claude session and leaves a fresh session empty until its first turn", async () => {
+  const source = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export default /gm, "");
+  let reply = "";
+  const reads: string[][] = [];
+  const binding = {
+    View: class {}, checking: () => false,
+    detectTerminalProvider, SESSION_POLL_SCRIPT, stripAnsi,
+    createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines,
+    findModelInfo,
+    deriveThreadTitle: (text: string) => text,
+    exec: async () => ({ code: 0, stdout: reply }),
+    hc: async (args: string[]) => { reads.push(args); return { code: 0, stdout: "old scrollback" }; },
+  };
+  const Chat = new Function(...Object.keys(binding), `${source}\nreturn Chat;`)(...Object.values(binding));
+  const chat = new Chat();
+  const ctx = { scopeKey: "terminal:t1", terminalId: "t1", cwd: "/repo", machine: null };
+  const info = { pid: 100, report: { app: "claude" }, status: "idle" };
+  const thread = createThread({ ...ctx, prefs: { provider: "codex", model: "next-launch-model" } });
+  const saved = { role: "user", text: "stored history" };
+  thread.messages.push(saved);
+  chat.termSync = new Map();
+  chat.catalog = buildCatalog();
+  chat.currentContext = () => ctx;
+  chat.getTerminalInfo = () => info;
+  chat.activeThread = () => thread;
+  chat.lastScopeKey = ctx.scopeKey;
+  const tasks: Promise<void>[] = [];
+  let redraws = 0;
+  const cx = { spawn: (fn: (cx: any) => Promise<void>) => tasks.push(fn(cx)), notify() { redraws++; } };
+  const poll = async (line: string) => {
+    reply = line;
+    chat.pollActiveTerminal(cx, true);
+    await Promise.all(tasks.splice(0));
+    return chat.displayedMessages(ctx, thread, info).map((msg: any) => msg.text);
+  };
+  const event = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: text } });
+  expect(await poll(`FULL\tclaude\told\t10\t/old.jsonl\n${event("old turn")}\n`)).toEqual(["old turn"]);
+  expect(await poll("UNAVAILABLE\n")).toEqual(["old turn"]);
+  const sync = chat.ensureTermSync(ctx.terminalId);
+  sync.pendingPrompt = { sessionId: "old", text: "old pending", at: Date.now() };
+  expect(await poll("NONE\n")).toEqual([]);
+  expect(sync.pendingPrompt).toBeNull();
+  expect(sync.screenPreview).toBe("");
+  expect(thread.title).toBe("New chat");
+  expect(thread.sessionId).toBeNull();
+  expect(reads).toEqual([]);
+  expect(await poll("WAITING\tclaude\tfresh\n")).toEqual([]);
+  expect(chat.composerModel(ctx, thread, info).label).toBe("Model not reported");
+  expect(await poll("FULL\tclaude\tfresh\t0\t/fresh.jsonl\n")).toEqual([]);
+  const modelCommand = event("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>");
+  const freshDelta = (size: number, ...events: string[]) => `DELTA\tclaude\tfresh\t${size}\t/fresh.jsonl\n${events.join("\n")}\n`;
+  expect(await poll(freshDelta(150, modelCommand))).toEqual([]);
+  const previousRedraws = redraws;
+  expect(await poll(freshDelta(300, event("<local-command-stdout>Set model to `traex/GPT 6.2 Sol` and saved as your default for new sessions</local-command-stdout>")))).toEqual([]);
+  expect(redraws).toBe(previousRedraws + 1);
+  expect(chat.composerModel(ctx, thread, info).label).toBe("traex/GPT 6.2 Sol");
+
+  const assistant = JSON.stringify({ type: "assistant", message: { model: "GPT-6.2-Sol", content: "reply" } });
+  expect(await poll(freshDelta(450, event("new turn"), assistant))).toEqual(["new turn", "reply"]);
+  expect(chat.displayedMessages(ctx, thread, info)[1].model).toBe("GPT-6.2-Sol");
+  expect(chat.composerModel(ctx, thread, info).label).toBe("traex/GPT 6.2 Sol");
+  const confirmation = event("<local-command-stdout>Set model to `another/Selected Model`</local-command-stdout>");
+  await poll(freshDelta(600, confirmation)); // Ignore an unpaired local output record.
+  expect(chat.composerModel(ctx, thread, info).label).toBe("traex/GPT 6.2 Sol");
+  expect(await poll(freshDelta(750, modelCommand, confirmation))).toEqual(["new turn", "reply"]);
+  expect(chat.composerModel(ctx, thread, info).label).toBe("another/Selected Model");
+  expect(thread).toMatchObject({ provider: "codex", model: "next-launch-model" });
+  expect(await poll(`FULL\tclaude\told\t10\t/old.jsonl\n${event("old turn")}\n`)).toEqual(["old turn"]);
+  expect(chat.composerModel(ctx, thread, info).label).toBe("Model not reported");
+  expect(await poll("NONE\n")).toEqual([]);
+  expect(chat.composerModel(ctx, thread, { program: { key: "zsh" } }).label).toBe("next-launch-model");
+
+  // Exit and restart can happen between two polls, without observing NONE.
+  expect(await poll("WAITING\tclaude\tthird\n")).toEqual([]);
+  expect(thread.sessionId).toBe("third");
+  expect(thread.messages).toEqual([saved]);
+});
+
 test("terminal-sync builds interactive launch commands and parses Claude/Codex transcripts incrementally", () => {
   expect(shellQuote("it's a\\b", false)).toBe("'it'\\''s a\\b'");
   expect(shellQuote("it's a\\b", true)).toBe("'it\\'s a\\\\b'");
@@ -550,6 +687,9 @@ test("terminal-sync builds interactive launch commands and parses Claude/Codex t
   expect(cxState.messages).toHaveLength(2);
   expect(cxState.messages[0].text).toBe("Explain build.rs");
   expect(cxState.messages[1].text).toBe("It generates default assets.");
+  expect(cxState.messages[1].model).toBe("deepseek-flash");
+  expect(appendCodexTranscriptLines(cxState, JSON.stringify({ type: "turn_context", payload: { model: "next-model" } }))).toBe(true);
+  expect(cxState.model).toBe("next-model");
   expect(cxState.messages[1].model).toBe("deepseek-flash");
 });
 

@@ -201,7 +201,9 @@ export function createTranscriptState(provider = "claude") {
   return {
     provider,
     model: null,
+    modelSelection: null, // Claude Code's /model display name, not the backend model ID
     messages: [],
+    _claudeModelCommand: false,
     _assistant: null,
     _toolById: new Map(),
     _seenUuids: new Set(),
@@ -237,6 +239,17 @@ export function appendClaudeTranscriptLines(state, chunk) {
     const content = msg.content;
 
     if (type === "user") {
+      // Claude records /model and its local stdout in separate user entries.
+      // Read the confirmation before hiding these entries from the timeline.
+      const modelCommand = typeof content === "string" && content.trimStart().startsWith("<command-name>/model</command-name>");
+      if (state._claudeModelCommand && typeof content === "string") {
+        const match = content.trim().match(/^<local-command-stdout>Set model to `([^`\r\n]+)`(?: and saved as your default for new sessions)?<\/local-command-stdout>$/);
+        if (match && state.modelSelection !== match[1]) {
+          state.modelSelection = match[1];
+          changed = true;
+        }
+      }
+      state._claudeModelCommand = modelCommand;
       if (typeof content === "string") {
         const cleaned = cleanUserText(content);
         if (!cleaned) continue;
@@ -292,10 +305,14 @@ export function appendClaudeTranscriptLines(state, chunk) {
     }
 
     // type === "assistant"
+    state._claudeModelCommand = false;
     const model = typeof msg.model === "string" && msg.model && msg.model !== "<synthetic>"
       ? msg.model
       : null;
-    if (model) state.model = model;
+    if (model && state.model !== model) {
+      state.model = model;
+      changed = true;
+    }
 
     const blocks = Array.isArray(content)
       ? content
@@ -407,7 +424,10 @@ export function appendCodexTranscriptLines(state, chunk) {
     const p = obj.payload;
 
     if (obj.type === "turn_context" && p && typeof p.model === "string" && p.model) {
-      state.model = p.model;
+      if (state.model !== p.model) {
+        state.model = p.model;
+        changed = true;
+      }
       continue;
     }
 
@@ -530,22 +550,30 @@ file=""
 provider=""
 session_id=""
 
-# 1. Walk descendant PIDs of the terminal's PTY process to find a live Claude Code session.
-if [ -n "$pid" ] && [ -d "$HOME/.claude/sessions" ]; then
-  pids=$(ps -eo pid=,ppid= 2>/dev/null | awk -v root="$pid" '
-    { children[$2] = children[$2] " " $1 }
-    END {
-      q[1] = root; h = 1; t = 1
-      while (h <= t) {
-        cur = q[h++]
-        print cur
-        n = split(children[cur], arr, " ")
-        for (i = 1; i <= n; i++) if (arr[i] != "") q[++t] = arr[i]
-      }
+# A missing PID or failed process listing is not evidence that the agent exited.
+if [ -z "$pid" ] || ! processes=$(ps -eo pid=,ppid= 2>/dev/null); then
+  printf 'UNAVAILABLE\\n'
+  exit 0
+fi
+pids=$(printf '%s\\n' "$processes" | awk -v root="$pid" '
+  { live[$1] = 1; children[$2] = children[$2] " " $1 }
+  END {
+    if (!(root in live)) exit
+    q[1] = root; h = 1; t = 1
+    while (h <= t) {
+      cur = q[h++]
+      print cur
+      n = split(children[cur], arr, " ")
+      for (i = 1; i <= n; i++) if (arr[i] != "") q[++t] = arr[i]
     }
-  ')
+  }
+')
+
+# 1. Walk the terminal's live process tree, not the files left by past sessions.
+claude_dir="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ -d "$claude_dir/sessions" ]; then
   for p in $pids; do
-    sf="$HOME/.claude/sessions/$p.json"
+    sf="$claude_dir/sessions/$p.json"
     if [ -f "$sf" ]; then
       sid=$(sed -n 's/.*"sessionId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$sf" | head -n 1)
       scwd=$(sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$sf" | head -n 1)
@@ -554,13 +582,18 @@ if [ -n "$pid" ] && [ -d "$HOME/.claude/sessions" ]; then
         provider="claude"
         if [ -n "$scwd" ]; then
           enc=$(printf '%s' "$scwd" | sed 's/[^a-zA-Z0-9-]/-/g')
-          cand="$HOME/.claude/projects/$enc/$sid.jsonl"
+          cand="$claude_dir/projects/$enc/$sid.jsonl"
           if [ -f "$cand" ]; then file="$cand"; fi
         fi
         if [ -z "$file" ]; then
-          for cand in "$HOME/.claude/projects"/*/"$sid.jsonl"; do
+          for cand in "$claude_dir/projects"/*/"$sid.jsonl"; do
             if [ -f "$cand" ]; then file="$cand"; break; fi
           done
+        fi
+        # A fresh Claude session may not create its transcript until the first turn.
+        if [ -z "$file" ]; then
+          printf 'WAITING\\t%s\\t%s\\n' "$provider" "$session_id"
+          exit 0
         fi
         break
       fi
@@ -569,19 +602,7 @@ if [ -n "$pid" ] && [ -d "$HOME/.claude/sessions" ]; then
 fi
 
 # 2. For Codex terminals, check open rollout JSONL files via lsof or /proc.
-if [ -z "$file" ] && [ "$prov_hint" = "codex" ] && [ -n "$pid" ]; then
-  pids=$(ps -eo pid=,ppid= 2>/dev/null | awk -v root="$pid" '
-    { children[$2] = children[$2] " " $1 }
-    END {
-      q[1] = root; h = 1; t = 1
-      while (h <= t) {
-        cur = q[h++]
-        print cur
-        n = split(children[cur], arr, " ")
-        for (i = 1; i <= n; i++) if (arr[i] != "") q[++t] = arr[i]
-      }
-    }
-  ')
+if [ -z "$file" ] && [ "$prov_hint" = "codex" ]; then
   for p in $pids; do
     if [ -d "/proc/$p/fd" ]; then
       cand=$(readlink "/proc/$p/fd"/* 2>/dev/null | grep '/\\.codex/sessions/.*\\.jsonl$' | tail -n 1)
@@ -599,13 +620,7 @@ if [ -z "$file" ] && [ "$prov_hint" = "codex" ] && [ -n "$pid" ]; then
   done
 fi
 
-# 3. If the previously bound file still exists (e.g. agent exited to shell), keep reading it.
-if [ -z "$file" ] && [ -n "$hint" ] && [ -f "$hint" ]; then
-  file="$hint"
-  provider="\${prov_hint:-claude}"
-  session_id=$(basename "$hint" .jsonl)
-fi
-
+# A file hint is only a read cursor; it does not prove the session is still running.
 if [ -z "$file" ] || [ ! -f "$file" ]; then
   printf 'NONE\\n'
   exit 0
