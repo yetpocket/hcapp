@@ -264,10 +264,15 @@ export function buildCatalog({
   };
 }
 
-export function findModelInfo(catalog, providerId, modelId) {
+export function findModelInfo(catalog, providerId, modelId, { matchBackendId = false } = {}) {
   const provider = (catalog?.providers ?? []).find(p => p.id === providerId) ?? catalog?.providers?.[0];
   if (!provider) return null;
-  const model = provider.models.find(m => m.id === modelId) ?? {
+  const exact = provider.models.find(m => m.id === modelId);
+  // A Claude gateway may report only the last segment of a configured model ID.
+  const aliases = !exact && matchBackendId && provider.id === "claude" && modelId && !modelId.includes("/")
+    ? provider.models.filter(m => m.id.endsWith(`/${modelId}`))
+    : [];
+  const model = exact ?? (aliases.length === 1 ? aliases[0] : null) ?? {
     id: modelId || provider.defaultModel,
     label: modelId || provider.defaultModel,
     description: "",

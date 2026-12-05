@@ -122,6 +122,13 @@ terminal's screen and scrollback; Enter and Shift-Enter move between matches,
 Escape closes the bar while its find field has focus, and each terminal keeps its own query (reopening selects it, so typing replaces it).
 Clicking the terminal while the bar is open puts typing, including Escape, back in the program; the bar and its matches stay.
 
+The default layout's Chat view follows the linked terminal's current agent
+session. Starting a fresh Claude Code session does not reuse the previous
+conversation; resuming a session shows its saved messages. This does not clear
+terminal scrollback or delete transcript files. Chat's model badge reflects
+Claude Code's `/model` confirmation before the next reply. The Chat picker
+sets the model for the next launch from Chat, not the running agent.
+
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or
 `status` to confirm. Commands invoked by an agent never open a missing-argument
