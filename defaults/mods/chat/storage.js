@@ -40,12 +40,14 @@ export function loadThreads() {
   try {
     const raw = JSON.parse(localStorage.getItem(THREADS_KEY) ?? "[]");
     if (Array.isArray(raw)) {
-      return raw.map(t => ({
+      const record = value => value && typeof value === "object" && !Array.isArray(value);
+      return raw.filter(t => record(t) && typeof t.id === "string" && t.id).map(t => ({
         ...t,
         terminalId: t.terminalId ?? null,
         scopeKey: threadScopeKey(t),
         messages: Array.isArray(t.messages)
-          ? t.messages.map(m => ({ ...m, streaming: false }))
+          ? t.messages.filter(m => record(m) && typeof m.id === "string" && typeof m.text === "string")
+            .map(m => ({ ...m, streaming: false }))
           : [],
       }));
     }

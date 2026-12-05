@@ -334,7 +334,13 @@ export class NewSpaceDialog {
         try {
           const r = await exec("sh", ["-c", 'printf "%s" "$HOME"'], { on });
           const resolvedHome = r.code === 0 ? r.stdout.trim() : "";
-          if (resolvedHome) this.homes[on] = resolvedHome;
+          if (!resolvedHome) {
+            this.creating = false;
+            this.error = (r.stderr || r.stdout || "").trim() || "Folder not found";
+            cx.notify();
+            return;
+          }
+          this.homes[on] = resolvedHome;
           const folder = expandHome(raw, resolvedHome);
           this.creating = false;
           finish(folder === "~" ? "" : folder);

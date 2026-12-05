@@ -200,7 +200,13 @@ with each tab's path (other tabs stay in the top tab bar); the space's chevron
 or a click on its row folds them. In Priority mode, Agents sections appear in
 order: Needs you, Done, Working, Idle; each agent row follows its tab
 name, shows its machine name on the same line, and shows its folder path below.
-Its space menu also offers the last closed spaces, which reopen at their folder. `sheet-tabs` shows tabs,
+Its space menu also offers the last closed spaces, which reopen at their folder.
+New-space and new-agent dialogs keep their input and show an error if a remote
+`~` folder cannot resolve its home; they do not launch with an unexpanded path.
+Agent launch recents record the model, permission mode and effort actually used
+at submission, even if the controls change during remote lookups. A failed
+worktree lookup leaves the dialog and its draft open without saving a launch.
+`sheet-tabs` shows tabs,
 opens the new-tab menu, toggles the right workspace between Chat (default) and Terminal (`work-mode` stack with the `chat` mod and `main` tab block), and remembers the Files or Changes panel per space. The
 welcome sets which panels are available in shared `"workspace.panels"`.
 Chat follows the linked terminal's live Claude Code or Codex session. Exiting a
@@ -210,6 +216,16 @@ session brings its messages back. Terminal scrollback is unchanged. Chat's
 model badge follows the running session, including Claude Code's `/model`
 confirmation before the next reply. Chat's picker sets the next launch from
 Chat; use `/model` in Terminal to change the running session.
+Enter leaves the next draft and its attachments intact while the terminal is
+working or a send/upload is pending. Stop targets the active thread's linked
+terminal, not a newly focused pane; deleting an inactive history entry does not
+interrupt the current agent. A stopped fallback response keeps its partial text
+(or “Stopped” when empty). If the active chat changes while the file picker is
+open, its result is not attached to the new chat; choose the files again there.
+Chat storage skips malformed thread/message entries without discarding the other
+valid conversations; loading alone does not rewrite the saved data. Terminal
+transcript polling retains incomplete JSONL records until their remaining bytes
+arrive, so a write split across polls does not lose a message.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. An agent's task note

@@ -294,3 +294,82 @@ test("starting an agent saves its permission mode and falls back safely for inco
   expect(customOnly.sharedStore.get("new-agent.mode")).toBe("bypassPermissions");
 });
 
+test("a failed worktree launch keeps the dialog open and preserves the draft and recents", async () => {
+  const h = harness({
+    spaces: [{ id: "s1", name: "app", folder: "/Users/dev/codes/app", machine: null, active: true, tabs: [] }],
+    execImpl: async (cmd) => {
+      if (cmd === "git") return { code: 1, stdout: "", stderr: "not a git repo" };
+      return { code: 0, stdout: "/Users/dev\0exact\0/Users/dev/codes\0app\0", stderr: "" };
+    },
+  });
+  await h.settled();
+  h.dialog.folderText = "/Users/dev/codes/app";
+  h.dialog.inWorktree = true;
+  h.dialog.prompt = "Fix login";
+  h.dialog.start(h.cx);
+  await h.settled();
+
+  expect(h.calls).toEqual([]);
+  expect(h.closed).toEqual([]);
+  expect(h.dialog.error).toContain("不是 Git");
+  expect(h.dialog.prompt).toBe("Fix login");
+  expect(h.storage.get("new-agent.recents") ?? null).toBeNull();
+});
+
+test("starting with a ~ folder on a remote whose HOME resolve fails errors instead of launching a literal ~ path", async () => {
+  let printfCalls = 0;
+  const h = harness({
+    options: { machine: "devbox" },
+    machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
+    execImpl: async (_cmd, args) => {
+      if (args[2] === "dirs") return { code: 0, stdout: "/home/tiger\0exact\0/home/tiger\0codes\0", stderr: "" };
+      printfCalls++;
+      if (printfCalls === 1) return { code: 0, stdout: "/home/tiger", stderr: "" };
+      return { code: 1, stdout: "", stderr: "no route to host" };
+    },
+  });
+  await h.settled();
+  // Force start() to resolve the remote HOME again, and make that resolve fail.
+  delete h.dialog.homes["devbox"];
+  h.dialog.folderText = "~/codes";
+  h.dialog.start(h.cx);
+  await h.settled();
+
+  expect(h.calls).toEqual([]);
+  expect(h.closed).toEqual([]);
+  expect(h.dialog.error).toContain("no route to host");
+});
+
+test("changing mode while a remote launch is pending records the mode that was launched", async () => {
+  let printfCalls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  const h = harness({
+    options: { machine: "devbox" },
+    machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
+    execImpl: async (_cmd, args, _opts) => {
+      if (args[2] === "dirs") return { code: 0, stdout: "/home/tiger\0exact\0/home/tiger\0codes\0", stderr: "" };
+      printfCalls++;
+      if (printfCalls === 1) return { code: 0, stdout: "/home/tiger", stderr: "" };
+      await gate;
+      return { code: 0, stdout: "/home/tiger", stderr: "" };
+    },
+  });
+  await h.settled();
+  // Force start() to resolve the remote HOME again, then switch mode mid-flight.
+  delete h.dialog.homes["devbox"];
+  h.dialog.folderText = "~/codes";
+  h.dialog.mode = "plan";
+  h.dialog.start(h.cx);
+  h.dialog.mode = "bypassPermissions";
+  release();
+  await h.settled();
+
+  expect(h.calls).toEqual([[
+    "space.new",
+    { machine: "devbox", folder: "/home/tiger/codes", argv: ["claude", "--permission-mode", "plan"] },
+  ]]);
+  const saved = JSON.parse(h.storage.get("new-agent.recents") ?? "[]");
+  expect(saved[0].mode).toBe("plan");
+});
+
