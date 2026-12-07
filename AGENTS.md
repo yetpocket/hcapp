@@ -102,14 +102,13 @@ down` when done.
 
 ## Contributing
 
-Work on a branch, then land it: every request that creates a branch must be
-merged into `origin/master` (`yetpocket/hcapp`) before reporting the work
-complete. Open a GitHub pull request for the branch, get CI green, resolve any
-conflicts with the latest `master`, and merge it (squash). Do not leave a
-request sitting in an open PR: keep `master` current so each change reaches
-the trunk promptly. If a PR for the branch is already open, update and merge
-it instead of opening another. Include the PR link in your handoff. Never
-push or open PRs upstream. Commit messages: lowercase conventional commits,
+Land every change directly on `master` in `origin` (`yetpocket/hcapp`); do
+not open pull requests and do not wait for GitHub CI. Run the local CI first
+(`just test` on Linux; on macOS `bun run test:scripts` plus
+`cargo test --locked -p herdr-app -p herdr-shell`), and push to `master` only
+when it passes. Rebase or merge `origin/master` before pushing when someone
+else moved it; never force-push `master`. Report the pushed commit in your
+handoff. Never push upstream. Commit messages: lowercase conventional commits,
 single line, no AI co-author lines. Only Can releases (a `v*` tag, after
 `just api-bless` and `just pre-release`).
 

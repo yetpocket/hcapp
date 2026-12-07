@@ -136,10 +136,6 @@ export default class Agents extends View {
     return this.changed[a.address]?.at ?? 0;
   }
 
-  rank(a) {
-    return RANK[a.status] ?? 0;
-  }
-
   sortMenu(t) {
     const on = sortOf().id;
     return v_flex()
@@ -225,6 +221,10 @@ export default class Agents extends View {
     const collapsed = narrow();
     const sort = sortOf();
     let list = agents();
+    // Chat reports a sent turn before the agent reports `working` (shared
+    // `chat.working`, keyed by terminal address).
+    const hints = shared("chat.working");
+    const chatWorking = (a) => Boolean(hints && typeof hints === "object" && hints[a.address]);
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     this.migratePins(all);
@@ -240,7 +240,8 @@ export default class Agents extends View {
     const byPriority = sort.id === "priority";
     // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
     const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
+    const shownStatus = (a) => (a.status !== "working" && chatWorking(a) ? "working" : a.status);
+    const urgency = new Map(list.map((a) => [a.address, Math.max(RANK[shownStatus(a)] ?? 0, ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     const pinned = list.filter((a) => a.pinned);
@@ -319,9 +320,10 @@ export default class Agents extends View {
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
-          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, { status: shownStatus(a) }, true)));
       }
       const when = this.since(a);
+      const state = shownStatus(a);
       const isPinned = a.pinned;
       const pin = div()
         .id(`pin-${a.address}`)
@@ -374,7 +376,7 @@ export default class Agents extends View {
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))
         .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
-        .child(this.status(t, a, byPriority && !isPinned));
+        .child(this.status(t, { status: state }, byPriority && !isPinned));
     };
 
     // Groups in list order: spaces (grouped) or priority sections. Agents of a

@@ -131,6 +131,10 @@ terminal scrollback or delete transcript files. Chat's model badge reflects
 Claude Code's `/model` confirmation before the next reply. The permission
 badge uses the agent's reported mode or explicit launch flags, not Chat's
 saved default. The pickers set the next Chat launch, not the running agent.
+A sent turn shows as Working in the Agents list before the agent reports it.
+The conversation stays at its newest message as it grows; scrolling up pauses
+that until you scroll back to the end, and switching to Terminal and back keeps
+both places.
 While a terminal response or send/upload is pending, Enter leaves the next draft
 and attachments untouched. Stop targets the thread's linked terminal; deleting
 inactive Chat history does not interrupt the current agent. If the active chat

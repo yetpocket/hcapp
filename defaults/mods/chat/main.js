@@ -6,6 +6,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   spaces, panes, terminals, agents, focused, home, checking, theme, settings, window, run, exec, hc,
+  shared, setShared,
   readTextFile, knownAgents, pickFiles, pasteClipboard, stageImage, streamStart, streamNext, streamStop,
   nextCommand, notify,
 } from "herdr";
@@ -20,6 +21,7 @@ import {
   appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
 } from "./terminal-sync.js";
 import { BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems } from "./commands.js";
+import { timelineScrollStep } from "./scroll.js";
 import {
   makeId, loadPrefs, savePrefs, loadThreads, saveThreads,
   loadActiveMap, saveActiveMap, createThread, deriveThreadTitle, threadScopeKey,
@@ -150,7 +152,10 @@ export default class Chat extends View {
     this.skillsCache = new Map(); // cwd -> {id, label, description}[]
     this.commandsCache = new Map(); // cwd -> {id, label, description}[]
     this.loadingWorkspaceFor = null;
+    // A request to show the newest message; `timeline` below keeps following it.
     this.shouldScrollBottom = false;
+    // Where the reader is in the timeline, and the offset last seen (see scroll.js).
+    this.timeline = { following: true, lastOffset: null };
 
     this.input = TextareaState.new({
       placeholder: "Ask anything. @ files, $ skills, / commands",
@@ -295,7 +300,10 @@ export default class Chat extends View {
       this.pickerOpen = false;
       this.historyOpen = false;
       this.modeOpen = false;
+      // A switched-to thread starts at its newest message; a reader who
+      // scrolled up in the previous one keeps that choice for it.
       this.shouldScrollBottom = true;
+      this.timeline = { following: true, lastOffset: null };
       try { this.input.set_value(this.draft); } catch {}
     }
     this.lastScopeKey = ctx.scopeKey;
@@ -327,6 +335,18 @@ export default class Chat extends View {
   getTerminalInfo(terminalId) {
     if (!terminalId || typeof terminals !== "function") return null;
     return terminals().find(t => t.address === terminalId) ?? null;
+  }
+
+  // Chat knows a turn started before the agent reports `working`, so the
+  // sidebar's row can spin from the send instead of from the first report.
+  // Keyed by terminal address; cleared when the pending prompt resolves.
+  setWorkingHint(terminalId, on) {
+    if (!terminalId) return;
+    const hints = { ...(shared("chat.working") ?? {}) };
+    if (on) hints[terminalId] = Date.now();
+    else if (!(terminalId in hints)) return;
+    else delete hints[terminalId];
+    setShared("chat.working", hints);
   }
 
   ensureTermSync(terminalId) {
@@ -375,6 +395,7 @@ export default class Chat extends View {
     if (sync.pendingPrompt) {
       if (sync.pendingPrompt.sessionId) {
         sync.pendingPrompt = null;
+        this.setWorkingHint(ctx.terminalId, false);
       } else if (sessionId) {
         sync.pendingPrompt.sessionId = sessionId;
       }
@@ -568,6 +589,7 @@ export default class Chat extends View {
             );
             if (matched) {
               sync.pendingPrompt = null;
+              this.setWorkingHint(ctx.terminalId, false);
               changed = true;
             }
           }
@@ -606,6 +628,7 @@ export default class Chat extends View {
         loaded = ["FULL", "DELTA", "UNCHANGED", "WAITING", "NONE"].includes(kind);
         if (sync.pendingPrompt && Date.now() - sync.pendingPrompt.at > 25000 && termInfo?.status !== "working") {
           sync.pendingPrompt = null;
+          this.setWorkingHint(ctx.terminalId, false);
           changed = true;
         }
 
@@ -1040,7 +1063,10 @@ export default class Chat extends View {
       const sync = this.termSync.get(terminalId);
       const termInfo = this.getTerminalInfo(terminalId);
       if (sync?.pendingPrompt || termInfo?.status === "working") {
-        if (sync) sync.pendingPrompt = null;
+        if (sync) {
+          sync.pendingPrompt = null;
+          this.setWorkingHint(terminalId, false);
+        }
         if (cx) {
           cx.spawn(async cx => {
             try { await hc(["interrupt", terminalId]); } catch {}
@@ -1132,6 +1158,7 @@ export default class Chat extends View {
         sessionId: sync.sessionId,
       };
       sync.pendingPrompt = pending;
+      this.setWorkingHint(terminalId, true);
       if (overridePrompt === null) this.clearComposer();
       this.pickerOpen = false;
       this.historyOpen = false;
@@ -1161,6 +1188,7 @@ export default class Chat extends View {
           if (sync.pendingPrompt !== pending) return;
           if (r.code !== 0) {
             sync.pendingPrompt = null;
+            this.setWorkingHint(terminalId, false);
             thread.bannerError = (r.stderr || r.stdout || `Failed to send to terminal ${terminalId}`).trim();
             this.persist();
             cx.notify();
@@ -1171,6 +1199,7 @@ export default class Chat extends View {
         } catch (err) {
           if (sync.pendingPrompt !== pending) return;
           sync.pendingPrompt = null;
+          this.setWorkingHint(terminalId, false);
           thread.bannerError = String(err?.message ?? err ?? `Failed to send to terminal ${terminalId}`);
           this.persist();
           cx.notify();
@@ -1510,7 +1539,7 @@ export default class Chat extends View {
     this.selectedText = s?.text || "";
   }
 
-  renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, loading, cx) {
+  renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, loading, status, cx) {
     const iconBtn = (id, icon, tip, active, onClick) =>
       div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .when(active, el => el.bg(t.selected).text_color(t.foreground))
@@ -1531,8 +1560,9 @@ export default class Chat extends View {
           div().flex_none().ml(4).px(6).h(19).flex().items_center().rounded(5)
             .bg(t.raised).text_size(11).text_color(t.dim).child(ctx.branch)
         )))
-      // Right controls: thread history, new chat, clear
+      // Right controls: live agent status, thread history, new chat, clear
       .child(h_flex().gap(4).flex_none().items_center()
+        .when(status !== null, el => el.child(this.renderStatusPill(t, status)))
         .when(allSpaceThreads.length > 1, el => el.child(
           iconBtn("chat-history-btn", "mods/chat/history.svg", `Threads (${allSpaceThreads.length})`, this.historyOpen, (_e, cx) => {
             this.historyOpen = !this.historyOpen;
@@ -1747,6 +1777,31 @@ export default class Chat extends View {
               .child("Retry")
           ))
       ));
+  }
+
+  // What the linked agent is doing right now, shown in Chat because the
+  // sidebar can't always tell: a remote shell can sit in front of the agent.
+  liveStatus(ctx, termInfo) {
+    if (!ctx.terminalId) return null;
+    const sync = this.termSync.get(ctx.terminalId);
+    const word = termInfo?.status;
+    if (word === "blocked" || word === "error") return { kind: "blocked", label: "Needs you" };
+    if (sync?.pendingPrompt || word === "working") return { kind: "working", label: "Working" };
+    if (sync?.loadFailed) return { kind: "waiting", label: "Connecting" };
+    return null;
+  }
+
+  renderStatusPill(t, status) {
+    const color = status.kind === "blocked" ? t.blocked : status.kind === "waiting" ? t.dim : t.working;
+    return h_flex().id("chat-status").h(19).px(7).gap(5).flex_none().items_center().rounded(5)
+      .bg(alpha(color, "20")).text_size(11).text_color(color)
+      .tooltip(status.kind === "blocked" ? "The agent is waiting for you in Terminal"
+        : status.kind === "waiting" ? "Chat could not read the conversation yet; retrying"
+        : "The agent is running a turn")
+      .when(status.kind === "working", el => el.child(
+        svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(color).spin(900)))
+      .when(status.kind !== "working", el => el.child(div().size(5).flex_none().rounded_full().bg(color)))
+      .child(div().font_medium().child(status.label));
   }
 
   terminalLoadingState(ctx, termInfo) {
@@ -2117,12 +2172,25 @@ export default class Chat extends View {
     const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
     const messages = this.displayedMessages(ctx, thread, termInfo);
     const loading = messages.length === 0 && this.terminalLoadingState(ctx, termInfo);
+    const status = this.liveStatus(ctx, termInfo);
     const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
     const model = this.composerModel(ctx, thread, termInfo);
     const permission = this.composerPermission(ctx, thread, termInfo);
 
-    if (this.shouldScrollBottom && messages.length > 0) {
-      this.shouldScrollBottom = false;
+    // Follow the newest message while the reader is at the end; keep their
+    // place when they scrolled up, including across Terminal and back.
+    const content = this.timelineScroll.content_size();
+    const viewport = this.timelineScroll.viewport_size();
+    const step = timelineScrollStep(this.timeline, {
+      force: this.shouldScrollBottom,
+      measurable: content.height > 0 && viewport.height > 0,
+      offset: this.timelineScroll.offset().y,
+      contentHeight: content.height,
+      viewportHeight: viewport.height,
+    });
+    this.timeline = { following: step.following, lastOffset: step.lastOffset };
+    this.shouldScrollBottom = false;
+    if (step.follow && messages.length > 0) {
       this.timelineScroll.scroll_to_item(messages.length - 1);
     }
 
@@ -2136,7 +2204,7 @@ export default class Chat extends View {
         const paths = Array.isArray(e?.paths) ? e.paths : [];
         if (paths.length) this.addAttachmentPaths(paths, cx);
       })
-      .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, loading, cx))
+      .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, loading, status, cx))
       .when(headerPopover !== null, el => el.child(headerPopover))
       .when(banner !== null, el => el.child(banner))
       // Scrollable timeline

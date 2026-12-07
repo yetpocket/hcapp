@@ -461,6 +461,7 @@ test("chat threads are isolated per terminal even within the same space", async 
     isFishShell, detectTerminalProvider, formatPromptForTerminal,
     buildInteractiveLaunchCommand, createTranscriptState,
     appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+    shared: () => null, setShared: () => {},
   };
 
   const Chat = new Function(...Object.keys(values), `${mainSrc}\nreturn Chat;`)(...Object.values(values));
@@ -547,6 +548,7 @@ test("chat clears an exited Claude session and leaves a fresh session empty unti
   const binding = {
     View: class {}, checking: () => false,
     detectTerminalProvider, terminalLaunchPermissionMode, PERMISSION_MODES, SESSION_POLL_SCRIPT, stripAnsi,
+    shared: () => null, setShared: () => {},
     createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines,
     findModelInfo,
     deriveThreadTitle: (text: string) => text,
@@ -976,6 +978,7 @@ test("chat supports image paste, staged previews, remote hc put upload, and tran
     isFishShell, detectTerminalProvider, formatPromptForTerminal,
     buildInteractiveLaunchCommand, createTranscriptState,
     appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+    shared: () => null, setShared: () => {},
   };
 
   const Chat = new Function(...Object.keys(values), `${mainSrc}\nreturn Chat;`)(...Object.values(values));

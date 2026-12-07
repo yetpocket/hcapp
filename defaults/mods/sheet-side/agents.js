@@ -70,6 +70,13 @@ function age(ms) {
   return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
+// Chat reports a sent turn before the agent reports `working` (shared
+// `chat.working`, keyed by terminal address). The row spins from the send.
+function chatWorking(address) {
+  const hints = shared("chat.working");
+  return Boolean(hints && typeof hints === "object" && hints[address]);
+}
+
 function appIcon(program, size, t) {
   if (!program?.icon) return null;
   return program.tint
@@ -220,7 +227,7 @@ export class AgentList {
     cx.notify();
   }
 
-  row(t, a, { label, cwd }, members, now, byPriority, folded, forced, removableSection = null) {
+  row(t, a, { label, cwd }, members, now, byPriority, folded, forced, removableSection = null, status = a.status) {
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -235,7 +242,7 @@ export class AgentList {
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     // The hover label is the compact preview: what the agent is, how long it has
     // been there, its note, and where it lives.
-    const word = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" }[a.status] ?? a.status;
+    const word = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" }[status] ?? status;
     const tip = [
       [word, duration, machineLabel].filter(Boolean).join(" · "),
       a.labels?.["hctui.goal"] && `Goal: ${a.labels["hctui.goal"]}`,
@@ -285,7 +292,7 @@ export class AgentList {
             })
             .child(svg(`mods/workspace-chrome/${a.pinned ? "pin-off" : "pin"}.svg`).size(13))))
         .when(this.hovered !== a.address, el => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration)))
-        .child(mark(t, a.status, byPriority && !a.pinned))
+        .child(mark(t, status, byPriority && !a.pinned))
         .when(Boolean(removableSection), el => el.child(div().id(`agent-${removableSection}-x-${a.address}`)
           .flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
           .tooltip("Delete agent").on_click((_e, cx) => { cx.stop_propagation(); this.remove(a, cx); })
@@ -356,8 +363,13 @@ export class AgentList {
     };
     const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
-    const status = a => [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
-      .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
+    const status = a => {
+      if (a.status !== "working" && chatWorking(a.address)) return "working";
+      return [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
+        .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
+    };
+    // The row's own mark follows the same hint (a helper's work is not this row's).
+    const shownStatus = a => (a.status !== "working" && chatWorking(a.address) ? "working" : a.status);
     const now = Date.now();
     this.track(list, now);
     const at = a => Math.max(this.changed[a.address]?.at ?? 0, a.since ?? 0);
@@ -379,7 +391,7 @@ export class AgentList {
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
       .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
-      .child(mark(t, a.status, true))));
+      .child(mark(t, shownStatus(a), true))));
 
     const titles = labelsFor(ordered.map(({ agent }) => agent), panes(), spaces());
     const shown = focused()?.agent;
@@ -424,7 +436,7 @@ export class AgentList {
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
         const removableSection = state === "idle" || state === "done" ? state : null;
-        const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection);
+        const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection, shownStatus(a));
         return [row,
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [])];

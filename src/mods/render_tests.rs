@@ -591,7 +591,14 @@ fn describe_with_values(
     if entry == "frame/settings" {
         values.insert("unavailableLayoutOptions".into(), json!({}));
     }
+    // `sharedState` seeds the shared store a mod reads (`shared(key)`).
+    let seeded = values.remove("sharedState");
     let calls = Rc::new(RefCell::new(Calls::default()));
+    if let Some(shared) = seeded {
+        for (key, value) in shared.as_object().cloned().unwrap_or_default() {
+            calls.borrow_mut().shared.insert(key, value);
+        }
+    }
     static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
     let policy = Policy::new()
         .with_storage_path(staged.0.join(format!("store-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
@@ -663,6 +670,29 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
         let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
         assert!(tree.contains(expected), "{tree}");
     }
+}
+
+#[gpui::test]
+fn chat_shows_a_sent_turn_as_working_in_the_agents_list_before_the_agent_reports(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let idle = |values: &mut BTreeMap<String, Value>| {
+        values.insert("checking".into(), json!(true));
+        for key in ["agents", "terminals"] {
+            for entry in values.get_mut(key).unwrap().as_array_mut().unwrap() { entry["status"] = json!("idle"); }
+        }
+    };
+    // An idle agent draws no spinner...
+    let mut plain = fixture(true, json!({"part":"agents"}), updates("current", "current"));
+    idle(&mut plain);
+    let tree = describe_with_values(cx, &staged, "mods/sheet-side", plain, None).unwrap();
+    assert!(!tree.contains("spin"), "idle rows stay still: {tree}");
+    // ...until Chat reports a turn it just sent (`chat.working`, keyed by address).
+    let mut hinted = fixture(true, json!({"part":"agents"}), updates("current", "current"));
+    idle(&mut hinted);
+    hinted.insert("sharedState".into(), json!({"chat.working": {"t1": 1}}));
+    let tree = describe_with_values(cx, &staged, "mods/sheet-side", hinted, None).unwrap();
+    assert!(tree.contains("spin"), "the hint spins the row: {tree}");
 }
 
 #[gpui::test]

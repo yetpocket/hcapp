@@ -220,6 +220,10 @@ confirmation before the next reply. Chat's permission badge uses the agent's
 reported mode or explicit launch flags, not Chat's saved default. Chat's pickers
 set the next launch from Chat; change the running model or permissions in
 Terminal.
+Chat shows a turn it just sent as Working in the Agents list before the agent
+reports it, and keeps the conversation at the newest message while it grows;
+scrolling up pauses that until you scroll back to the end. Switching to
+Terminal and back keeps both.
 Enter leaves the next draft and its attachments intact while the terminal is
 working or a send/upload is pending. Stop targets the active thread's linked
 terminal, not a newly focused pane; deleting an inactive history entry does not

@@ -31,6 +31,7 @@ function harness(overrides: Record<string, any> = {}) {
     hc: async (args: string[]) => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; },
     run: () => {}, pickFiles: async () => null, notify: () => {},
     stageImage: () => null, streamStop: () => {},
+    shared: () => null, setShared: () => {},
     ...overrides,
   };
   const Chat = new Function(...Object.keys(bindings), `${source}\nreturn Chat;`)(...Object.values(bindings));
@@ -255,4 +256,26 @@ test.skipIf(process.platform === "win32")("Chat submit and Stop reach only the o
       ["interrupt", "t1"],
     ]);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Chat keeps its place at the end through growth, and a reader's place after scrolling up", async () => {
+  const { timelineScrollStep } = await import("../defaults/mods/chat/scroll.js");
+  const at = (offset: number, contentHeight = 2000, viewportHeight = 600) =>
+    ({ force: false, measurable: true, offset, contentHeight, viewportHeight });
+  const hidden = { force: false, measurable: false, offset: 0, contentHeight: 0, viewportHeight: 0 };
+  const steps = (cases: any[]) => cases.reduce((state, c) => timelineScrollStep(state, c), { following: true, lastOffset: null });
+
+  // Reading at the end, with nothing new: no scroll needed.
+  expect(steps([at(1400)])).toMatchObject({ follow: false, following: true });
+  // An agent answers while Terminal is shown: the offset stays, the content grows,
+  // and Chat comes back at the newest message instead of mid-history.
+  expect(steps([at(1400), hidden, at(1400, 2600)])).toMatchObject({ follow: true, following: true });
+  // Scrolling up to read pauses following; growth doesn't pull the view back.
+  expect(steps([at(1400), at(900)])).toMatchObject({ follow: false, following: false });
+  expect(steps([at(1400), at(900), hidden, at(900, 2600)])).toMatchObject({ follow: false, lastOffset: 900 });
+  // Back at the end resumes following.
+  expect(steps([at(1400), at(900), at(2000, 2600)])).toMatchObject({ follow: false, following: true });
+  // Sending a message always shows it.
+  expect(timelineScrollStep({ following: false, lastOffset: 900 },
+    { force: true, measurable: true, offset: 900, contentHeight: 2600, viewportHeight: 600 })).toMatchObject({ follow: true });
 });
