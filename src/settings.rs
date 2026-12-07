@@ -435,27 +435,6 @@ pub struct Person {
     pub colors: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub layouts: serde_json::Value,
-    /// Per-machine connection method (`ssh` or `mosh`) and optional target.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub machines: BTreeMap<String, MachineConfig>,
-}
-
-/// How Herdr connects to a remote machine (`ssh` via herdr-core, or `mosh` over UDP).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MachineConnection {
-    #[default]
-    Ssh,
-    Mosh,
-}
-
-/// Saved per-machine connection settings in `settings.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MachineConfig {
-    pub connection: MachineConnection,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -521,7 +500,6 @@ impl Default for Person {
             theme: None,
             colors: BTreeMap::new(),
             layouts: serde_json::Value::Null,
-            machines: BTreeMap::new(),
         }
     }
 }
@@ -571,8 +549,6 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
     pub sounds: Sounds,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub machines: BTreeMap<String, MachineConfig>,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -623,7 +599,6 @@ impl Default for Settings {
             option_as_alt: OptionAsAlt::Auto,
             wsl: crate::wsl::active().map(str::to_owned),
             sounds: Sounds::default(),
-            machines: BTreeMap::new(),
         }
     }
 }
@@ -670,7 +645,6 @@ impl Settings {
             minimum_contrast: person.minimum_contrast,
             option_as_alt: person.option_as_alt,
             wsl: d.wsl,
-            machines: person.machines.clone(),
         }
     }
 }
@@ -1312,24 +1286,12 @@ mod tests {
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), machines: [("vps".into(), super::MachineConfig { connection: super::MachineConnection::Mosh, target: Some("user@vps".into()) })].into(), ..Person::default() };
+        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();
         let missing: Vec<&String> = keys.iter().filter(|k| !section.contains(&format!("`{k}`"))).collect();
         assert!(missing.is_empty(), "defaults/AGENTS.md (## The person) doesn't explain: {missing:?}");
-    }
-
-    #[test]
-    fn machine_connection_settings_roundtrip_and_compose() {
-        let raw = r#"{"machines":{"vps":{"connection":"mosh","target":"me@vps:2222"},"box":{"connection":"ssh"}}}"#;
-        let person = super::parse_person(raw).unwrap();
-        assert_eq!(person.machines["vps"].connection, super::MachineConnection::Mosh);
-        assert_eq!(person.machines["vps"].target.as_deref(), Some("me@vps:2222"));
-        assert_eq!(person.machines["box"].connection, super::MachineConnection::Ssh);
-        assert_eq!(person.machines["box"].target, None);
-        let composed = Settings::compose(&person, &crate::layout::Look::default(), true);
-        assert_eq!(composed.machines, person.machines);
     }
 
     #[test]

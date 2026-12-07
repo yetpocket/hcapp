@@ -727,141 +727,7 @@ export default class Settings extends View {
     }
   }
 
-  allMachines() {
-    const saved = this.person.machines && typeof this.person.machines === "object" ? this.person.machines : {};
-    const list = (this.machineList ?? []).map((m) => ({
-      ...m,
-      hc: true,
-      connection: saved[m.name]?.connection === "mosh" ? "mosh" : "ssh",
-    }));
-    const seen = new Set(list.map((m) => m.name));
-    for (const [name, cfg] of Object.entries(saved)) {
-      if (seen.has(name) || cfg?.connection !== "mosh") continue;
-      list.push({ name, target: cfg.target || name, state: "mosh", version: null, hc: false, connection: "mosh" });
-    }
-    return list;
-  }
-
-  selectMachineConnection(m, mode, cx) {
-    this.picking = null;
-    this.handle.focus();
-    const current = m.connection === "mosh" ? "mosh" : "ssh";
-    if (current === mode || this.machineBusy[m.name]) {
-      cx.notify();
-      return;
-    }
-    const target = m.target || m.name;
-    if (mode === "mosh") {
-      this.machineBusy[m.name] = "connection";
-      delete this.machineResults[m.name];
-      cx.notify();
-      cx.spawn(async (cx) => {
-        const failed = await this.save((p) => {
-          p.machines = { ...(p.machines ?? {}), [m.name]: { connection: "mosh", target } };
-        });
-        delete this.machineBusy[m.name];
-        if (failed) this.machineResults[m.name] = { message: failed.body || failed.title, ok: false };
-        else this.machineResults[m.name] = { message: `Switched ${m.name} to Mosh.`, ok: true };
-        cx.notify();
-      });
-      return;
-    }
-    // Switching Mosh -> SSH
-    this.machineBusy[m.name] = "connection";
-    delete this.machineResults[m.name];
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        if (!m.hc) {
-          const args = ["machine", "add", target];
-          if (target !== m.name) args.push("--name", m.name);
-          args.push("--json");
-          const r = await hc(args).catch((e) => ({ code: 1, stderr: String(e), stdout: "" }));
-          let why = null;
-          try {
-            why = r.code === 0 ? null : (JSON.parse(r.stdout || r.stderr).error ?? { message: (r.stderr || r.stdout).trim() });
-          } catch {
-            why = { message: (r.stderr || r.stdout || "It didn't work.").trim() };
-          }
-          if (why) {
-            const shellArg = (s) => (/^[a-z0-9_@%+=:,./-]+$/i.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'");
-            const needsTerminal = ["hc_missing", "incompatible", "login_needed", "auth_failed", "host_key"].includes(why.kind)
-              || /password|passphrase|host key|permission denied|login/i.test(why.message ?? "");
-            const command = needsTerminal
-              ? `hc machine add ${shellArg(target)}${target !== m.name ? ` --name ${shellArg(m.name)}` : ""}`
-              : null;
-            this.machineResults[m.name] = {
-              message: needsTerminal
-                ? `Couldn't switch ${m.name} to SSH here (needs a password, host key, or herdr-core installed). Run:`
-                : (why.message || "Couldn't switch to SSH."),
-              command,
-              ok: false,
-            };
-            return;
-          }
-        }
-        const failed = await this.save((p) => {
-          if (p.machines) {
-            delete p.machines[m.name];
-            if (!Object.keys(p.machines).length) delete p.machines;
-          }
-        });
-        if (failed) {
-          this.machineResults[m.name] = { message: failed.body || failed.title, ok: false };
-          return;
-        }
-        this.machineResults[m.name] = { message: `Switched ${m.name} to SSH.`, ok: true };
-        await this.loadMachines();
-      } finally {
-        delete this.machineBusy[m.name];
-      }
-      cx.notify();
-    });
-  }
-
-  machineConnectionPills(t, m) {
-    const current = m.connection === "mosh" ? "mosh" : "ssh";
-    return v_flex()
-      .id(`st-m-conn-${m.name}`)
-      .pl(17)
-      .gap(6)
-      .child(div().text_size(11.5).text_color(t.muted).child("连接方式"))
-      .child(
-        h_flex()
-          .gap(8)
-          .flex_wrap()
-          .children(
-            [
-              ["ssh", "SSH", "herdr-core over SSH"],
-              ["mosh", "Mosh", "UDP terminal, survives sleep"],
-            ].map(([value, text, detail]) => {
-              const active = current === value;
-              return h_flex()
-                .id(`st-m-conn-${m.name}-${value}`)
-                .h(30)
-                .px(12)
-                .gap(7)
-                .items_center()
-                .rounded(8)
-                .tooltip(detail)
-                .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground).font_semibold())
-                .when(!active, (el) =>
-                  el.bg(t.surface).border_1().border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)),
-                )
-                .cursor_pointer()
-                .on_click((_e, cx) => this.selectMachineConnection(m, value, cx))
-                .text_size(12.5)
-                .child(div().size(7).rounded_full().bg(t.ansi2))
-                .child(text);
-            }),
-          ),
-      );
-  }
-
-  machineAction(m, action, cx, name) {
-    const entry = typeof m === "string" ? (this.allMachines().find((x) => x.name === m) ?? { name: m, hc: true }) : m;
-    const machine = entry.name;
-    const isHc = entry.hc !== false;
+  machineAction(machine, action, cx, name) {
     if (this.machineBusy[machine]) return;
     if (action === "rename" && (!name?.trim() || name.trim() === machine)) return;
     this.machineBusy[machine] = action;
@@ -871,42 +737,17 @@ export default class Settings extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (!isHc) {
-          const trimmed = name?.trim();
-          const failed = await this.save((p) => {
-            if (!p.machines || !p.machines[machine]) return;
-            if (action === "rename") {
-              p.machines[trimmed] = p.machines[machine];
-              delete p.machines[machine];
-            } else if (action === "rm") {
-              delete p.machines[machine];
-            }
-            if (!Object.keys(p.machines).length) delete p.machines;
-          });
-          if (failed) throw new Error(failed.body || failed.title);
-          this.machineNotice = action === "rename" ? `Renamed ${machine} to ${trimmed}.` : `Removed ${machine}.`;
-        } else {
-          const args = ["machine", action, machine];
-          if (action === "rename") args.push(name.trim());
-          const r = await hc(args);
-          let payload = null;
-          try { payload = JSON.parse(r.stdout || r.stderr); } catch {}
-          if (r.code !== 0) throw new Error(payload?.error?.message || (r.stderr || r.stdout || "It didn't work.").trim());
-          if ((action === "rename" || action === "rm") && this.person.machines?.[machine]) {
-            const trimmed = name?.trim();
-            await this.save((p) => {
-              if (!p.machines || !p.machines[machine]) return;
-              if (action === "rename") p.machines[trimmed] = p.machines[machine];
-              delete p.machines[machine];
-              if (!Object.keys(p.machines).length) delete p.machines;
-            });
-          }
-          const message = action === "update"
-            ? `Updated ${machine}${payload?.version ? ` to hc ${payload.version}` : ""}; its terminals kept running.`
-            : action === "rename" ? `Renamed ${machine} to ${name.trim()}.` : `Removed ${machine}; its terminals keep running there.`;
-          if (action === "update") this.machineResults[machine] = { message, ok: true };
-          else this.machineNotice = message;
-        }
+        const args = ["machine", action, machine];
+        if (action === "rename") args.push(name.trim());
+        const r = await hc(args);
+        let payload = null;
+        try { payload = JSON.parse(r.stdout || r.stderr); } catch {}
+        if (r.code !== 0) throw new Error(payload?.error?.message || (r.stderr || r.stdout || "It didn't work.").trim());
+        const message = action === "update"
+          ? `Updated ${machine}${payload?.version ? ` to hc ${payload.version}` : ""}; its terminals kept running.`
+          : action === "rename" ? `Renamed ${machine} to ${name.trim()}.` : `Removed ${machine}; its terminals keep running there.`;
+        if (action === "update") this.machineResults[machine] = { message, ok: true };
+        else this.machineNotice = message;
       } catch (e) {
         this.machineResults[machine] = { message: String(e), ok: false };
       } finally {
@@ -938,24 +779,13 @@ export default class Settings extends View {
   machineRow(t, m, localVersion) {
     const busy = this.machineBusy[m.name];
     const edit = this.machineEdit?.machine === m.name ? this.machineEdit : null;
-    const isHc = m.hc !== false;
-    const modeLabel = m.connection === "mosh" ? "Mosh" : "SSH";
     const state = String(m.state ?? "unknown").replace(/[_-]/g, " ");
-    const color = !isHc
-      ? t.accent
-      : ["connected", "online"].includes(m.state)
-        ? t.ansi2
-        : ["connecting", "reconnecting"].includes(m.state)
-          ? t.working
-          : t.blocked;
+    const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
     const controls = h_flex().max_w_full().flex_wrap().gap(6).items_center();
-    if (busy) {
-      const busyText = busy === "update" ? "Updating…" : busy === "rename" ? "Renaming…" : busy === "connection" ? "Switching…" : "Removing…";
-      controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(busyText));
-    } else {
-      if (!isHc) controls.child(this.button(t, `st-m-connect-${m.name}`, "Connect", () => run("machine.mosh", { target: m.target || m.name, name: m.name })));
-      if (isHc && this.olderCore(m.version, localVersion)) controls.child(this.button(t, `st-m-update-${m.name}`, "Update", (_e, cx) => this.machineAction(m, "update", cx)));
+    if (busy) controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(busy === "update" ? "Updating…" : busy === "rename" ? "Renaming…" : "Removing…"));
+    else {
+      if (this.olderCore(m.version, localVersion)) controls.child(this.button(t, `st-m-update-${m.name}`, "Update", (_e, cx) => this.machineAction(m.name, "update", cx)));
       for (const [action, label] of [["rename", "Rename"], ["rm", "Remove"]]) {
         controls.child(this.button(t, `st-m-${action}-${m.name}`, label, (_e, cx) => {
           this.machineEdit = { machine: m.name, action, name: m.name };
@@ -969,20 +799,16 @@ export default class Settings extends View {
         }));
       }
     }
-    const about = isHc
-      ? `${m.target ?? ""} · ${modeLabel} · ${state} · ${m.version ? `hc ${m.version}` : "hc version unknown"}`
-      : `${m.target ?? ""} · Mosh`;
-    const row = v_flex().w_full().min_h(52).px(16).py(12).gap(10)
+    const row = v_flex().w_full().min_h(52).px(16).py(12).gap(8)
       .child(h_flex().gap(10).items_center().flex_wrap()
         .child(div().w(7).h(7).flex_none().rounded(4).bg(color))
         .child(v_flex().flex_grow(1).flex_basis(130).min_w(0).gap(3)
           .child(div().text_size(13.5).text_color(t.foreground).child(m.name))
-          .child(div().text_size(12).line_height("17px").text_color(t.muted).child(about)))
+          .child(div().text_size(12).line_height("17px").text_color(t.muted).child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : "hc version unknown"}`)))
         .when(m.keeps_running_after_logout === false, el => el.child(div().id(`st-m-logout-${m.name}`)
           .text_color(t.blocked).cursor_pointer().tooltip("Agents stop when you disconnect. Click for the fix.")
           .on_click(() => run("mod.open", { name: "machine-add" })).child("⚠")))
-        .child(controls.flex_none()))
-      .when(!busy, (el) => el.child(this.machineConnectionPills(t, m)));
+        .child(controls.flex_none()));
     if (m.state === "needs_login") {
       const command = `hc machine login ${m.name}`;
       row.child(v_flex().gap(5)
@@ -999,26 +825,15 @@ export default class Settings extends View {
     if (edit && !busy) {
       const cancel = this.button(t, `st-m-cancel-${m.name}`, "Cancel", (_e, cx) => { this.machineEdit = null; this.handle.focus(); cx.notify(); });
       if (edit.action === "rm") row.child(v_flex().gap(8)
-        .child(div().text_size(12.5).text_color(t.muted).child(isHc ? `Remove ${m.name}? Its terminals keep running there.` : `Remove ${m.name}?`))
-        .child(h_flex().gap(6).child(cancel).child(this.button(t, `st-m-confirm-${m.name}`, "Remove machine", (_e, cx) => this.machineAction(m, "rm", cx)))));
+        .child(div().text_size(12.5).text_color(t.muted).child(`Remove ${m.name}? Its terminals keep running there.`))
+        .child(h_flex().gap(6).child(cancel).child(this.button(t, `st-m-confirm-${m.name}`, "Remove machine", (_e, cx) => this.machineAction(m.name, "rm", cx)))));
       else row.child(v_flex().gap(6)
-        .child(div().text_size(12).text_color(t.dim).child(isHc ? "New name (addresses using the old name stop working)" : "New name"))
+        .child(div().text_size(12).text_color(t.dim).child("New name (addresses using the old name stop working)"))
         .child(h_flex().gap(6).items_center()
           .child(Input.new(this.renameInput).flex_1().min_w(0).h(32).px(10).rounded(7).border_1().border_color(this.renameFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
-          .child(cancel).child(this.button(t, `st-m-save-${m.name}`, "Save", (_e, cx) => this.machineAction(m, "rename", cx, edit.name)))));
+          .child(cancel).child(this.button(t, `st-m-save-${m.name}`, "Save", (_e, cx) => this.machineAction(m.name, "rename", cx, edit.name)))));
     }
-    if (result) {
-      row.child(div().text_size(12.5).text_color(result.ok ? t.ansi2 : t.blocked).child(result.message));
-      if (result.command) {
-        row.child(h_flex().gap(8).items_center()
-          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(result.command))
-          .child(this.button(t, `st-m-cmd-copy-${m.name}`, this.copiedLogin === result.command ? "Copied" : "Copy", (_e, cx) => {
-            cx.write_to_clipboard(result.command);
-            this.copiedLogin = result.command;
-            cx.notify();
-          })));
-      }
-    }
+    if (result) row.child(div().text_size(12.5).text_color(result.ok ? t.ansi2 : t.blocked).child(result.message));
     return row;
   }
 
@@ -1130,19 +945,18 @@ export default class Settings extends View {
           .when(pendingRestart, (el) => el.child(restartBtn))
           .when(connected, (el) => el.child(statusDot))
       : statusDot;
-    const all = this.allMachines();
     const rows = [
       this.row(t, "This computer", localAbout, localControl).id("st-local-machine"),
       ...(hasWsl && this.wslListError ? [this.row(t, "WSL", this.wslListError, div())] : []),
-      ...all.map((m) => this.machineRow(t, m, version)),
+      ...(this.machineList ?? []).map((m) => this.machineRow(t, m, version)),
     ];
     const footer = v_flex().w_full().min_h(52).px(16).py(12).gap(8).justify_center()
       .when(this.machineList === null && !this.machineError, (el) => el.child(h_flex().gap(8).items_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child("Reading machines…"))))
-      .when(this.machineList !== null && all.length === 0, (el) => el.child(div().text_size(12).text_color(t.muted).child("No other machines yet.")))
+      .when(this.machineList?.length === 0, (el) => el.child(div().text_size(12).text_color(t.muted).child("No other machines yet.")))
       .when(Boolean(this.machineError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.machineError)))
       .when(Boolean(this.machineNotice), (el) => el.child(div().text_size(12).text_color(t.ansi2).child(this.machineNotice)))
       .child(h_flex().child(this.button(t, "st-m-add", "Add a machine", () => run("mod.open", { name: "machine-add" }))));
-    return this.group(t, "Machines", [...rows, footer], "Your computers, reached over ssh or mosh. Their terminals keep running when you disconnect.");
+    return this.group(t, "Machines", [...rows, footer], "Your computers, reached over ssh. Their terminals keep running when you disconnect.");
   }
 
   // Alerts ---------------------------------------------------------------

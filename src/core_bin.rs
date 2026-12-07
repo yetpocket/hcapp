@@ -34,14 +34,28 @@ pub fn path() -> PathBuf {
     BIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| PathBuf::from("hc"))
 }
 
+/// Default max reconnect backoff (ms) passed to `herdr-core` so dropped SSH
+/// connections retry within 2 s instead of backing off to 30 s.
+const DEFAULT_RECONNECT_MAX_MS: &str = "2000";
+
+/// Applies fast-reconnect defaults when launching `herdr-core` unless the
+/// environment already specifies an override.
+pub fn apply_fast_reconnect_env(cmd: &mut Command) {
+    if std::env::var_os("HC_RECONNECT_MS").is_none() {
+        cmd.env("HC_RECONNECT_MS", DEFAULT_RECONNECT_MAX_MS);
+    }
+}
+
 /// A command that runs the active `herdr-core` (on the host or inside WSL).
 pub fn command() -> Command {
     let bin = path();
-    if crate::wsl::active().is_some() {
+    let mut cmd = if crate::wsl::active().is_some() {
         crate::wsl::command(bin, None)
     } else {
         crate::spawn::command(bin)
-    }
+    };
+    apply_fast_reconnect_env(&mut cmd);
+    cmd
 }
 
 /// Uses this core from now on, and puts its folder on PATH ahead of any
@@ -455,6 +469,19 @@ mod tests {
             "/Users/test/.local/share/herdr-core/current/Contents/MacOS/herdr-core",
         ] {
             assert!(!bundle_completion_path(Path::new(bin), home), "{bin}");
+        }
+    }
+
+    #[test]
+    fn fast_reconnect_env_sets_default_backoff_cap() {
+        let mut cmd = Command::new("hc");
+        apply_fast_reconnect_env(&mut cmd);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        if std::env::var_os("HC_RECONNECT_MS").is_none() {
+            assert!(
+                envs.iter().any(|(k, v)| *k == "HC_RECONNECT_MS" && *v == Some(std::ffi::OsStr::new("2000"))),
+                "expected HC_RECONNECT_MS=2000 in {envs:?}"
+            );
         }
     }
 

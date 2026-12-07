@@ -147,76 +147,6 @@ struct ProgramPadding {
     background: Option<Rgb>,
 }
 
-/// Active I/O transport for an attached `TerminalView`: either a `herdr-core`
-/// stream channel or a private local `mosh` PTY running `hc attach` on the remote host.
-enum AttachedTransport {
-    Core(u32),
-    Mosh(Arc<crate::mosh::PtyHandle>),
-}
-
-impl AttachedTransport {
-    fn input(&self, core: &Core, bytes: &[u8]) {
-        match self {
-            Self::Core(ch) => core.input(*ch, bytes),
-            Self::Mosh(pty) => pty.write(bytes),
-        }
-    }
-
-    fn automatic_input(&self, core: &Core, bytes: &[u8]) {
-        match self {
-            Self::Core(ch) => core.automatic_input(*ch, bytes),
-            Self::Mosh(pty) => pty.write(bytes),
-        }
-    }
-
-    fn resize(&self, core: &Core, cols: u16, rows: u16, cell: (u32, u32)) {
-        match self {
-            Self::Core(ch) => core.resize(*ch, cols, rows),
-            Self::Mosh(pty) => {
-                let pw = (u32::from(cols) * cell.0).min(u32::from(u16::MAX)) as u16;
-                let ph = (u32::from(rows) * cell.1).min(u32::from(u16::MAX)) as u16;
-                pty.resize(cols, rows, pw, ph);
-            }
-        }
-    }
-
-    fn credit(&self, core: &Core, n: usize) {
-        if let Self::Core(ch) = self {
-            core.credit(*ch, n);
-        }
-    }
-
-    fn focus(&self, core: &Core, focused: bool) {
-        if let Self::Core(ch) = self {
-            core.focus(*ch, focused);
-        }
-    }
-
-    fn facts(&self, core: &Core, facts: &serde_json::Value) {
-        if let Self::Core(ch) = self {
-            core.facts(*ch, facts);
-        }
-    }
-
-    fn detach(&self, core: &Core) {
-        match self {
-            Self::Core(ch) => core.detach(*ch),
-            Self::Mosh(pty) => pty.close(),
-        }
-    }
-
-    fn is_mosh(&self) -> bool {
-        matches!(self, Self::Mosh(_))
-    }
-
-    fn mosh_startup_error(&self) -> Option<String> {
-        match self {
-            Self::Core(_) => None,
-            Self::Mosh(pty) => pty.startup_error(),
-        }
-    }
-}
-
 /// What the canvas closures need, shared outside the entity so prepaint can resize.
 struct Grid {
     padding: Option<ProgramPadding>,
@@ -225,7 +155,7 @@ struct Grid {
     size_control: bool,
     leads: Option<bool>,
     core: Arc<Core>,
-    transport: Option<AttachedTransport>,
+    channel: Option<u32>,
     attach_ready: bool,
     fit_ready: Option<async_channel::Sender<()>>,
     cell: Size<Pixels>,
@@ -311,10 +241,6 @@ pub struct TerminalView {
     pending_search_nav: Option<bool>,
     search_task: Option<Task<()>>,
     attach_deadline: Instant,
-    /// When `Some`, remote `machine/id` attaches via local `mosh` PTY (`hc attach id`).
-    mosh_target: Option<String>,
-    /// Set if mosh fails to start on this view so it falls back cleanly to core/SSH.
-    mosh_fallback: bool,
     /// Last observed distance; output only publishes transitions to/from the end.
     published_from_bottom: Option<u64>,
     _render_hold: Option<(Instant, Task<()>)>,
@@ -375,13 +301,13 @@ impl Grid {
 
     fn refresh_theme(&mut self, theme: &vt::Theme, cell: (u32, u32), preference: Option<(u16, u16)>) {
         self.vt.set_theme(theme.clone());
-        if let Some(transport) = &self.transport {
+        if let Some(chan) = self.channel {
             let mut facts = display_update(&mut self.told_display, theme, cell);
             if let Some((cols, rows)) = preference {
                 facts.get_or_insert_with(|| json!({}))["size"] = json!({"cols": cols, "rows": rows});
             }
             if let Some(facts) = facts {
-                transport.facts(&self.core, &facts);
+                self.core.facts(chan, &facts);
             }
         }
     }
@@ -412,9 +338,8 @@ impl Grid {
         self.ready_to_attach();
         if !self.size_control && self.resize_vt(cols, rows) {
             self.request_fit();
-            let replies = self.vt.take_replies();
-            if let Some(transport) = &self.transport {
-                transport.automatic_input(&self.core, &replies);
+            if let Some(ch) = self.channel {
+                self.core.automatic_input(ch, &self.vt.take_replies());
             }
         }
     }
@@ -434,9 +359,9 @@ impl Grid {
     }
 
     fn request_fit(&self) {
-        if let Some(transport) = &self.transport {
+        if let Some(ch) = self.channel {
             let (cols, rows) = self.fitted;
-            transport.resize(&self.core, cols, rows, device_cell(self.cell, self.scale));
+            self.core.resize(ch, cols, rows);
         }
     }
 }
@@ -465,20 +390,7 @@ fn track_mouse_button(buttons: &mut Vec<MouseButton>, action: GhosttyMouseAction
 
 impl TerminalView {
     /// Waits for pane layout before replay, bounded so an unpainted view still attaches.
-    #[cfg(test)]
     pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
-        Self::attach_with_mosh(core, address, None, size_hint, cx)
-    }
-
-    /// Like [`attach`], optionally attaching a remote `machine/id` terminal via a
-    /// local `mosh` PTY (`hc attach id`) for seamless UDP sleep/network roaming.
-    pub fn attach_with_mosh(
-        core: Arc<Core>,
-        address: String,
-        mosh_target: Option<String>,
-        size_hint: (u16, u16),
-        cx: &mut Context<Self>,
-    ) -> Self {
         let attach_deadline = cx.background_executor().now() + Duration::from_millis(100);
         let mut view = TerminalView {
             address: address.clone(),
@@ -507,7 +419,7 @@ impl TerminalView {
                 size_control: core.supports_size_control(),
                 leads: None,
                 core: core.clone(),
-                transport: None,
+                channel: None,
                 attach_ready: false,
                 fit_ready: None,
                 cell: size(px(9.0), px(18.0)),
@@ -540,8 +452,6 @@ impl TerminalView {
             pending_search_nav: None,
             search_task: None,
             attach_deadline,
-            mosh_target,
-            mosh_fallback: false,
             published_from_bottom: None,
             _render_hold: None,
             _reader: None,
@@ -550,35 +460,11 @@ impl TerminalView {
         view
     }
 
-    /// Switches between core (SSH) and mosh PTY transport when settings change.
-    pub fn set_mosh_target(&mut self, target: Option<String>, core: Arc<Core>, cx: &mut Context<Self>) {
-        if self.mosh_target == target {
-            return;
-        }
-        self.mosh_target = target;
-        self.mosh_fallback = false;
-        if matches!(self.ended.as_deref(), Some("exited" | "killed" | "finished")) {
-            return;
-        }
-        self.detach();
-        self.ended = None;
-        self.lost = false;
-        self.connect(core, cx);
-        cx.notify();
-    }
-
     /// Attaches to the same terminal on a (new) core connection.
     pub fn reattach(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         if matches!(self.ended.as_deref(), Some("exited" | "killed" | "finished")) {
             return;
         }
-        // A healthy mosh PTY survives sleep and network roaming on its own;
-        // keep it running uninterrupted when herdr-core reconnects in the background.
-        if !self.lost && self.ended.is_none() && self.grid.borrow().transport.as_ref().is_some_and(AttachedTransport::is_mosh) {
-            self.grid.borrow_mut().core = core;
-            return;
-        }
-        self.detach();
         self.ended = None;
         self.lost = false;
         self.connect(core, cx);
@@ -596,9 +482,6 @@ impl TerminalView {
         self._render_hold = None;
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
-            if let Some(old) = g.transport.take() {
-                old.detach(&g.core);
-            }
             g.leads = None;
             g.size_control = core.supports_size_control();
             let (cols, rows) = g.fitted;
@@ -612,6 +495,7 @@ impl TerminalView {
             g.vt_cell = cell;
             g.told_display = None;
             g.core = core.clone();
+            g.channel = None;
             if g.attach_ready {
                 None
             } else {
@@ -622,7 +506,6 @@ impl TerminalView {
         };
         self.selection_changed(cx);
         let address = self.address.clone();
-        let mosh_target = (!self.mosh_fallback).then(|| self.mosh_target.clone()).flatten();
         let deadline = cx.background_executor().timer(self.attach_deadline.saturating_duration_since(cx.background_executor().now()));
         // Replacing the task drops an attach still in flight for an older connection.
         self._reader = Some(cx.spawn(async move |this, cx| {
@@ -637,48 +520,16 @@ impl TerminalView {
                     }
                 }).await;
             }
-            let Ok((cols, rows, cell, facts)) = this.update(cx, |this, _| {
+            let Ok((cols, rows, facts)) = this.update(cx, |this, _| {
                 let mut g = this.grid.borrow_mut();
                 g.ready_to_attach();
                 let cell = device_cell(g.cell, g.scale);
                 let facts = display_update(&mut g.told_display, &vt::theme(), cell).unwrap();
-                (g.fitted.0, g.fitted.1, cell, facts)
+                (g.fitted.0, g.fitted.1, facts)
             }) else { return };
-            let rx = if let Some(target) = mosh_target
-                && let Some((_, remote_id)) = address.split_once('/')
-            {
-                let remote_id = remote_id.to_owned();
-                let pw = (u32::from(cols) * cell.0).min(u32::from(u16::MAX)) as u16;
-                let ph = (u32::from(rows) * cell.1).min(u32::from(u16::MAX)) as u16;
-                let mosh_core = core.clone();
-                let mosh_addr = address.clone();
-                let mosh_target = target.clone();
-                let mosh_res = cx.background_executor().spawn(async move {
-                    crate::mosh::spawn_attach(&mosh_target, &remote_id, cols, rows, pw, ph, mosh_core, mosh_addr)
-                }).await;
-                match mosh_res {
-                    Ok(attached) => {
-                        let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached_mosh(attached, (cols, rows), cx)) else {
-                            return;
-                        };
-                        rx
-                    }
-                    Err(err) => {
-                        tracing::warn!("mosh attach to {address} ({target}) failed, falling back to SSH: {err}");
-                        let _ = this.update(cx, |this, _| this.mosh_fallback = true);
-                        let attached = cx.background_executor().spawn(async move { core.attach(&address, cols, rows, facts, true) }).await;
-                        let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached(attached, (cols, rows), cx)) else {
-                            return;
-                        };
-                        rx
-                    }
-                }
-            } else {
-                let attached = cx.background_executor().spawn(async move { core.attach(&address, cols, rows, facts, true) }).await;
-                let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached(attached, (cols, rows), cx)) else {
-                    return;
-                };
-                rx
+            let attached = cx.background_executor().spawn(async move { core.attach(&address, cols, rows, facts, true) }).await;
+            let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached(attached, (cols, rows), cx)) else {
+                return;
             };
             // Keep the first history paint together; live output gets the shorter budget.
             let mut budget = Duration::from_millis(250);
@@ -704,32 +555,6 @@ impl TerminalView {
         }));
     }
 
-    fn attached_mosh(
-        &mut self,
-        attached: crate::mosh::MoshAttached,
-        attached_size: (u16, u16),
-        cx: &mut Context<Self>,
-    ) -> Option<async_channel::Receiver<Stream>> {
-        cx.notify();
-        self.lost = false;
-        {
-            let mut g = self.grid.borrow_mut();
-            g.transport = Some(AttachedTransport::Mosh(attached.handle));
-            g.size_control = false;
-            g.vt.set_core_size_reports(false);
-            let (cols, rows) = g.fitted;
-            g.resize_vt(cols, rows);
-            if (cols, rows) != attached_size {
-                g.request_fit();
-            }
-            let cell = device_cell(g.cell, g.scale);
-            g.refresh_theme(&vt::theme(), cell, None);
-            self.pending_focus = false;
-        }
-        cx.emit(TerminalEvent::SelectionChanged);
-        Some(attached.stream)
-    }
-
     fn attached(
         &mut self,
         attached: anyhow::Result<crate::hc::Attached>,
@@ -749,7 +574,7 @@ impl TerminalView {
                     self.connect(core, cx);
                     return None;
                 }
-                g.transport = Some(AttachedTransport::Core(attached.channel));
+                g.channel = Some(attached.channel);
                 g.size_control = attached.size_control;
                 g.vt.set_core_size_reports(attached.size_control);
                 if !attached.size_control {
@@ -758,10 +583,8 @@ impl TerminalView {
                 let cell = device_cell(g.cell, g.scale);
                 let preference = (attached.size_control && g.fitted != attached_size).then_some(g.fitted);
                 g.refresh_theme(&vt::theme(), cell, preference);
-                if std::mem::take(&mut self.pending_focus)
-                    && let Some(transport) = &g.transport
-                {
-                    transport.focus(&g.core, true);
+                if std::mem::take(&mut self.pending_focus) {
+                    g.core.focus(attached.channel, true);
                 }
                 drop(g);
                 if let Some(t) = attached.terminal.get("title").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
@@ -837,9 +660,9 @@ impl TerminalView {
     }
 
     pub fn detach(&self) {
-        let mut g = self.grid.borrow_mut();
-        if let Some(transport) = g.transport.take() {
-            transport.detach(&g.core);
+        let g = self.grid.borrow();
+        if let Some(ch) = g.channel {
+            g.core.detach(ch);
         }
     }
 
@@ -869,11 +692,11 @@ impl TerminalView {
                         }
                         #[cfg(not(target_os = "linux"))]
                         let _ = primary;
-                        let replies = g.vt.take_replies();
-                        if let Some(transport) = &g.transport {
-                            transport.credit(&g.core, bytes.len());
+                        if let Some(ch) = g.channel {
+                            g.core.credit(ch, bytes.len());
                             // What the core leaves to viewers (e.g. kitty graphics replies).
-                            transport.automatic_input(&g.core, &replies);
+                            let replies = g.vt.take_replies();
+                            g.core.automatic_input(ch, &replies);
                         }
                     }
                     Stream::SizeControl { cols, rows, leads } if g.size_control && cols > 0 && rows > 0 => {
@@ -883,28 +706,18 @@ impl TerminalView {
                     }
                     Stream::SizeControl { .. } => {}
                     Stream::Closed(why) if why["reason"] == "size_control_lost" => {
-                        g.transport = None;
+                        g.channel = None;
                         self.lost = true;
                         cx.notify();
                         return false;
                     }
                     Stream::Closed(why) => {
                         open = false;
-                        g.transport = None;
+                        g.channel = None;
                         self.ended = Some(why.get("reason").and_then(|r| r.as_str()).unwrap_or("ended").to_owned());
                     }
                     Stream::Lost => {
-                        let dropped = g.transport.take();
-                        let core = g.core.clone();
-                        drop(g);
-                        if let Some(err) = dropped.as_ref().and_then(AttachedTransport::mosh_startup_error) {
-                            tracing::warn!("mosh attach to {} exited during startup, falling back to SSH: {err}", self.address);
-                            self.mosh_fallback = true;
-                            self.lost = false;
-                            cx.emit(TerminalEvent::Notice { title: "Mosh unavailable — using SSH".into(), body: err });
-                            self.connect(core, cx);
-                            return false;
-                        }
+                        g.channel = None;
                         self.lost = true;
                         cx.notify();
                         return false;
@@ -1005,8 +818,8 @@ impl TerminalView {
         if self.was_focused {
             self.was_focused = false;
             let g = self.grid.borrow();
-            if let Some(transport) = &g.transport {
-                transport.focus(&g.core, false);
+            if let Some(ch) = g.channel {
+                g.core.focus(ch, false);
             }
         }
     }
@@ -1024,11 +837,11 @@ impl TerminalView {
     fn send(&self, bytes: &[u8]) {
         self.typed_at.set(Some(Instant::now()));
         let mut g = self.grid.borrow_mut();
-        if g.transport.is_some() && !bytes.is_empty() {
+        if let Some(ch) = g.channel
+            && !bytes.is_empty()
+        {
             g.vt.scroll_to_bottom();
-            if let Some(transport) = &g.transport {
-                transport.input(&g.core, bytes);
-            }
+            g.core.input(ch, bytes);
         }
     }
 
@@ -1385,7 +1198,7 @@ impl TerminalView {
 
     pub fn send_key(&mut self, keys: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let event = synthetic_key(keys)?;
-        if self.grid.borrow().transport.is_none() {
+        if self.grid.borrow().channel.is_none() {
             return Err(format!("terminal {:?} has no attached input channel", self.address));
         }
         self.send_key_event(&event, true, cx);
@@ -1434,8 +1247,8 @@ impl TerminalView {
         if g.vt.mouse_tracking() {
             let ((x, y), size) = mouse_at(&g, ev.position);
             let out = scroll_mouse_bytes(&mut g.vt, steps, ev.modifiers, x, y, size);
-            if let Some(transport) = &g.transport {
-                transport.input(&g.core, &out);
+            if let Some(ch) = g.channel {
+                g.core.input(ch, &out);
             }
         } else if n == 0 {
             return;
@@ -1445,8 +1258,8 @@ impl TerminalView {
             for _ in 0..n {
                 out.extend(g.vt.encode_key(key, 0, 0, None, None));
             }
-            if let Some(transport) = &g.transport {
-                transport.input(&g.core, &out);
+            if let Some(ch) = g.channel {
+                g.core.input(ch, &out);
             }
         } else {
             g.vt.scroll_viewport(if up { -(n as isize) } else { n as isize });
@@ -1525,8 +1338,8 @@ impl TerminalView {
         }
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
-        if let Some(transport) = &g.transport {
-            transport.input(&g.core, &bytes);
+        if let Some(ch) = g.channel {
+            g.core.input(ch, &bytes);
         }
         true
     }
@@ -3453,8 +3266,8 @@ impl Render for TerminalView {
             let g = self.grid.borrow();
             // Restoring the window's focus handle is passive.
             if focus_seen || !g.size_control {
-                if let Some(transport) = &g.transport {
-                    transport.focus(&g.core, focused);
+                if let Some(ch) = g.channel {
+                    g.core.focus(ch, focused);
                 } else {
                     self.pending_focus = focused;
                 }
@@ -4090,7 +3903,7 @@ mod tests {
             terminal.fit(114, 30, size(px(8.), px(18.)), 1.);
             let attached = crate::hc::Attached { channel: 7, stream: rx, terminal: json!({"title": "outdated replay"}), size_control: false };
             assert!(terminal.attached(Ok(attached), (120, 40), cx).is_none());
-            assert!(terminal.grid.borrow().transport.is_none());
+            assert!(terminal.grid.borrow().channel.is_none());
             assert_ne!(terminal.title, "outdated replay");
             assert!(tx.is_closed(), "the wrong-sized replay must not be consumed");
         });
@@ -6548,57 +6361,6 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(33));
         cx.run_until_parked();
         assert_eq!(notifies.get(), 1, "subsequent 33ms tick must not emit a duplicate notification");
-    }
-
-    #[cfg(unix)]
-    #[gpui::test]
-    fn healthy_mosh_transport_survives_core_reattach_and_falls_back_on_startup_failure(cx: &mut gpui::TestAppContext) {
-        use gpui::*;
-        use std::sync::Arc;
-
-        let terminal = cx.new(|cx| super::TerminalView::attach_with_mosh(crate::hc::offline(), "devbox/t1".into(), Some("devbox".into()), (80, 24), cx));
-        let argv: Vec<String> = ["/bin/sh", "-c", "sleep 30"].into_iter().map(String::from).collect();
-        let attached = crate::mosh::spawn_pty_for_test(&argv, 80, 24).unwrap();
-        let handle = attached.handle.clone();
-
-        terminal.update(cx, |terminal, cx| {
-            let rx = terminal.attached_mosh(attached, (80, 24), cx);
-            assert!(rx.is_some());
-            assert!(terminal.grid.borrow().transport.as_ref().is_some_and(super::AttachedTransport::is_mosh));
-            assert!(!terminal.grid.borrow().size_control);
-
-            // Reattaching when herdr-core reconnects must leave a healthy mosh PTY untouched.
-            let new_core = crate::hc::offline();
-            terminal.reattach(new_core.clone(), cx);
-            assert!(!terminal.lost);
-            assert!(Arc::ptr_eq(&terminal.grid.borrow().core, &new_core));
-            assert!(terminal.grid.borrow().transport.as_ref().is_some_and(super::AttachedTransport::is_mosh));
-
-            // Setting the same mosh target is a no-op.
-            terminal.set_mosh_target(Some("devbox".into()), new_core, cx);
-            assert!(terminal.grid.borrow().transport.as_ref().is_some_and(super::AttachedTransport::is_mosh));
-
-            terminal.detach();
-            assert!(terminal.grid.borrow().transport.is_none());
-        });
-        drop(handle);
-
-        // A fast non-zero exit (e.g. mosh-server missing) triggers automatic SSH fallback.
-        let fail_argv: Vec<String> = ["/bin/sh", "-c", "echo 'mosh-server not found' >&2; exit 127"].into_iter().map(String::from).collect();
-        let failed = crate::mosh::spawn_pty_for_test(&fail_argv, 80, 24).unwrap();
-        let failed_rx = failed.stream.clone();
-        while let Ok(item) = failed_rx.recv_blocking() {
-            if matches!(item, crate::hc::Stream::Lost | crate::hc::Stream::Closed(_)) {
-                break;
-            }
-        }
-        terminal.update(cx, |terminal, cx| {
-            let _ = terminal.attached_mosh(failed, (80, 24), cx);
-            assert!(!terminal.mosh_fallback);
-            assert!(!terminal.ingest([crate::hc::Stream::Lost], cx));
-            assert!(terminal.mosh_fallback, "mosh startup failure must fall back to SSH");
-            assert!(!terminal.lost);
-        });
     }
 
     fn bidi_cell(text: &str) -> crate::vt::Cell {

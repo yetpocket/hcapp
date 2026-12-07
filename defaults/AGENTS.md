@@ -897,9 +897,6 @@ The main ones:
   children with a pane or `herdr.space` label.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
-  `machine.mosh {target, name?, folder?}` (a local tab running `mosh user@host[:port]`,
-  which stays connected across sleep and network changes; `name` defaults to
-  the host, and `folder` starts the remote shell there),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a
   pane or `herdr.space` label; core still applies parent-lifetime rules),
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
@@ -959,7 +956,7 @@ The main ones:
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
-  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames, removes and switches connection mode (`ssh` / `mosh`) on remote machines; settings edit the same files you do).
+  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes remote machines; settings edit the same files you do).
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
@@ -1014,15 +1011,6 @@ What's about the user, never a look:
   equals the declared default. Unknown keys and outdated values stay in
   the file. Missing or invalid choices use the layout’s declared defaults.
   Updating, resetting or re-syncing the layout keeps these settings.
-- `machines`: per-machine connection preferences keyed by machine name, e.g.
-  `{ "vps": { "connection": "mosh", "target": "user@vps:2222" } }`.
-  `connection` is `"ssh"` (default, via herdr-core) or `"mosh"`. Managed by the
-  SSH / Mosh selector in Add machine and Settings → Machines. For registered
-  `herdr-core` machines set to `"mosh"`, spaces, tabs, agents, chat and file
-  operations stay on that machine's `herdr-core` while interactive terminal
-  panes attach over `mosh` (`hc attach`) for seamless UDP sleep/network roaming
-  (falling back to SSH if `mosh` is unavailable). For mosh-only hosts without
-  `herdr-core`, spaces open a local `mosh` terminal.
 - `zoom` scales the whole app: terminals, mods, the layout's px sizes
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
@@ -1590,9 +1578,7 @@ including a small herdr-core skill you can install with the user's permission.
   `hc label t3 k=v`, `hc send t3 "text"`, `hc wait t3`. `hc --help` for all.
 - Other machines: `hc machine ls`; `hc run --on <machine> ...` starts a
   terminal there (`vps/t7`), `hc exec --on <machine> git status` runs one
-  command there and prints exactly its output. `machine.mosh` opens a local
-  terminal running `mosh` to a host instead (Add machine's rows and the
-  sidebar's machines menu offer it); it is not a core machine.
+  command there and prints exactly its output.
 
 ## Keep in mind
 

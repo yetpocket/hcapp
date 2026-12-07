@@ -1457,6 +1457,7 @@ fn stream_start(
             hc_args.push(prog);
             hc_args.extend(prog_args);
             let mut c = crate::spawn::detached_command(crate::core_bin::path());
+            crate::core_bin::apply_fast_reconnect_env(&mut c);
             c.args(&hc_args);
             c
         } else if use_shell && (cfg!(unix) || crate::wsl::active().is_some()) {
@@ -1477,7 +1478,7 @@ fn stream_start(
             }
         } else {
             let program = if command == "hc" { crate::core_bin::path() } else { PathBuf::from(&command) };
-            if crate::wsl::active().is_some() {
+            let mut c = if crate::wsl::active().is_some() {
                 let mut c = crate::wsl::command(program, cwd.as_deref());
                 c.args(&args);
                 c
@@ -1485,7 +1486,11 @@ fn stream_start(
                 let mut c = crate::spawn::detached_command(program);
                 c.args(&args).current_dir(local_cwd(cwd));
                 c
+            };
+            if command == "hc" {
+                crate::core_bin::apply_fast_reconnect_env(&mut c);
             }
+            c
         };
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

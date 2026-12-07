@@ -574,6 +574,13 @@ pub struct AppWindow {
     pane_history: Vec<String>,
     agent_history: AgentHistory,
     window_active: bool,
+    /// Wall/monotonic timestamps from the previous poll tick to detect wake from sleep.
+    last_wall_clock: std::time::SystemTime,
+    last_mono_clock: Instant,
+    /// Last time we proactively asked herdr-core to reconnect disconnected remote machines.
+    last_reconnect_nudge: Option<Instant>,
+    /// Follow-up reconnect nudges scheduled shortly after waking from sleep.
+    _wake_reconnect: Option<Task<()>>,
     /// The system's appearance; a layout with a light and a dark theme follows it.
     system_dark: bool,
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
@@ -694,6 +701,10 @@ impl AppWindow {
             pane_history: Vec::new(),
             agent_history: AgentHistory::default(),
             window_active: true,
+            last_wall_clock: std::time::SystemTime::now(),
+            last_mono_clock: Instant::now(),
+            last_reconnect_nudge: None,
+            _wake_reconnect: None,
             system_dark: is_dark(window.appearance()),
             file_events,
             polls: 0,
@@ -1170,7 +1181,6 @@ impl AppWindow {
         if settings_changed {
             let changed = self.refresh_option_projection();
             self.apply_look(window, cx);
-            self.sync_mosh_transports(cx);
             if changed {
                 self.reset_divider_interaction();
                 self.sync(window, cx);
@@ -1889,9 +1899,8 @@ impl AppWindow {
             let rec = self.live.get(&address);
             let dim = |k: &str, d: u64| rec.and_then(|r| r.get(k)).and_then(Value::as_u64).unwrap_or(d) as u16;
             let size_hint = (dim("cols", 120), dim("rows", 40));
-            let mosh_target = self.mosh_target_for_address(&address);
             let view = cx.new(|cx| {
-                let mut view = TerminalView::attach_with_mosh(self.core.clone(), address.clone(), mosh_target, size_hint, cx);
+                let mut view = TerminalView::attach(self.core.clone(), address.clone(), size_hint, cx);
                 if !displayed.contains(&id) {
                     view.blur();
                 }
@@ -2576,6 +2585,7 @@ impl AppWindow {
             // Temporary machines are agents' short-lived sandboxes: the app leaves them out.
             let kept = || machines["machines"].as_array().into_iter().flatten().filter(|m| m["temporary"] != true);
             let states = kept().filter_map(|m| Some((m["name"].as_str()?, m["state"].as_str()?))).collect::<HashMap<_, _>>();
+            let mut reconnected_machines = Vec::new();
             for machine in kept() {
                 let Some(name) = machine["name"].as_str() else { continue };
                 let state = machine["state"].as_str().unwrap_or("unavailable");
@@ -2585,11 +2595,22 @@ impl AppWindow {
                     _ => format!("{name} is {state}"),
                 }));
                 let slot = self.documents.entry(name.to_owned()).or_default();
+                let was_connected = slot.connected;
                 slot.connection(state == "connected", machine["since_ms"].as_u64(), reason);
                 slot.legacy_child_lifetime = crate::hc::legacy_child_lifetime(&machine["version"]);
-                slot.target = machine["target"].as_str().map(str::to_owned);
+                if !was_connected && state == "connected" {
+                    reconnected_machines.push(name.to_owned());
+                }
             }
-            self.sync_mosh_transports(cx);
+            if !reconnected_machines.is_empty() {
+                for t in self.terms.values() {
+                    if let Some((machine, _)) = t.address.split_once('/')
+                        && reconnected_machines.iter().any(|m| m == machine)
+                    {
+                        t.view.update(cx, |v, cx| v.reattach_if_needed(self.core.clone(), cx));
+                    }
+                }
+            }
             if self.model.spaces.iter().any(|s| s.machine.as_deref().is_some_and(|m| !states.contains_key(m))) {
                 let mut view = crate::mirror::View::capture(&self.model);
                 if let Some(saved) = &self.initial_view {
@@ -3086,64 +3107,72 @@ impl AppWindow {
         })
     }
 
-    /// If `machine` is configured to connect over mosh in settings.json, return its mosh target.
-    fn mosh_target(&self, machine: &str) -> Option<String> {
-        let cfg = self.person.machines.get(machine)?;
-        if cfg.connection != crate::settings::MachineConnection::Mosh {
-            return None;
+    /// Remote machines whose SSH line is down and can be nudged to reconnect
+    /// immediately (skipping ones waiting on an interactive login or update).
+    fn disconnected_remote_machines(&self) -> Vec<String> {
+        self.documents
+            .iter()
+            .filter(|(name, slot)| {
+                !name.is_empty()
+                    && !slot.connected
+                    && !slot.error.as_deref().is_some_and(|e| e.contains("needs login") || e.contains("needs a core update"))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Asks `herdr-core` to dial any disconnected remote machine now (canceling
+    /// its retry backoff) and reattaches any lost terminal panes on connected machines.
+    fn nudge_remote_reconnect(&mut self, force: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if !force
+            && self
+                .last_reconnect_nudge
+                .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(2))
+        {
+            return;
         }
-        Some(
-            cfg.target
-                .clone()
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| self.documents.get(machine).and_then(|s| s.target.clone()))
-                .unwrap_or_else(|| machine.to_owned()),
-        )
-    }
-
-    /// Mosh target for a remote `herdr-core` terminal address (`"machine/t1"`), or `None` for local/SSH terminals.
-    fn mosh_target_for_address(&self, address: &str) -> Option<String> {
-        let (machine, _) = address.split_once('/')?;
-        self.mosh_target(machine)
-    }
-
-    /// True when `machine` is configured as Mosh without a registered `herdr-core` on that host.
-    /// Registered `herdr-core` machines keep spaces, agents, chat and files on the remote core
-    /// while their panes attach via `mosh` PTY (`hc attach`).
-    fn is_mosh_only_machine(&self, machine: &str) -> bool {
-        self.mosh_target(machine).is_some() && !self.documents.contains_key(machine)
-    }
-
-    /// Reconciles live terminal panes with per-machine SSH/Mosh preferences.
-    fn sync_mosh_transports(&mut self, cx: &mut Context<Self>) {
-        let updates: Vec<_> = self
-            .terms
-            .values()
-            .map(|t| (t.view.clone(), self.mosh_target_for_address(&t.address)))
-            .collect();
+        let disconnected = self.disconnected_remote_machines();
         let core = self.core.clone();
-        for (view, target) in updates {
-            view.update(cx, |v, cx| v.set_mosh_target(target, core.clone(), cx));
+        for t in self.terms.values() {
+            let machine_up = t
+                .address
+                .split_once('/')
+                .is_none_or(|(m, _)| self.documents.get(m).is_some_and(|s| s.connected));
+            if machine_up {
+                t.view.update(cx, |v, cx| v.reattach_if_needed(core.clone(), cx));
+            }
         }
+        if disconnected.is_empty() {
+            return;
+        }
+        self.last_reconnect_nudge = Some(now);
+        cx.background_executor()
+            .spawn(async move {
+                for machine in disconnected {
+                    let _ = core.call("machine.connect", json!({ "machine": machine }));
+                }
+            })
+            .detach();
+    }
+
+    /// On wake from sleep, nudge reconnect immediately and again as Wi-Fi finishes associating.
+    fn schedule_wake_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nudge_remote_reconnect(true, cx);
+        self._wake_reconnect = Some(cx.spawn_in(window, async move |this, cx| {
+            for delay in [Duration::from_millis(1500), Duration::from_secs(3)] {
+                cx.background_executor().timer(delay).await;
+                if this.update(cx, |this, cx| this.nudge_remote_reconnect(true, cx)).is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// A space with its first tab and terminal, shown at once unless focus is false.
     /// `machine`: another machine (`hc machine ls`). Without `folder`, it starts in the
     /// focused pane's folder when that pane is on the same machine, else in that machine's home.
     fn new_space(&mut self, name: &str, folder: Option<String>, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, focus: bool, window: &Window) -> Result<Value, String> {
-        if let Some(m) = machine.as_deref()
-            && self.is_mosh_only_machine(m)
-            && let Some(target) = self.mosh_target(m)
-        {
-            let mut cmd = argv.filter(|a| !a.is_empty());
-            if let (Some(c), Some(t)) = (cmd.as_mut(), task.map(str::trim).filter(|t| !t.is_empty())) {
-                c.push(t.to_owned());
-            }
-            let mosh_argv = crate::mosh::argv_with(&target, folder.as_deref(), cmd.as_deref())?;
-            let space_name = if name.trim().is_empty() { m } else { name.trim() };
-            let tab_name = ctx_name.filter(|s| !s.trim().is_empty()).unwrap_or(m);
-            return self.new_space(space_name, None, Some(tab_name), Some(mosh_argv), None, None, focus, window);
-        }
         let follow = folder.is_none();
         let on = machine.as_deref();
         // The focused pane's folder only means something on its own machine.
@@ -3563,9 +3592,7 @@ impl AppWindow {
         if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
-            let machine = if name == "space.new" {
-                Self::arg(&args, "machine").filter(|m| !m.is_empty() && !self.is_mosh_only_machine(m))
-            }
+            let machine = if name == "space.new" { Self::arg(&args, "machine") }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
                 else { target.and_then(|s| s.machine.as_deref()) };
             if let Err(error) = self.require_document(machine) { return json!({"error":error}); }
@@ -3852,28 +3879,6 @@ impl AppWindow {
                     }
                 };
                 self.answer(r);
-            }
-            "machine.mosh" => {
-                let target = Self::arg(a, "target").unwrap_or_default();
-                let folder = Self::arg(a, "folder");
-                match crate::mosh::argv_with(target, folder, None) {
-                    Ok(argv) => {
-                        let name = Self::owned(a, "name").unwrap_or_else(|| crate::mosh::default_name(target));
-                        // Always run `mosh` locally (never inside a remote machine's space).
-                        let local_space = self
-                            .model
-                            .active_space()
-                            .filter(|s| s.machine.is_none())
-                            .or_else(|| self.model.spaces.iter().find(|s| s.machine.is_none()))
-                            .map(|s| s.id.clone());
-                        let r = match local_space {
-                            Some(space) => self.new_tab(Some(space), &name, None, Some(argv), None, true, window),
-                            None => self.new_space(&name, None, Some(&name), Some(argv), None, None, true, window),
-                        };
-                        self.answer(r);
-                    }
-                    Err(e) => self.fail(e),
-                }
             }
             "terminal.keep" => {
                 let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
@@ -4816,6 +4821,13 @@ impl AppWindow {
             self.sync_folders(window, cx);
         }
         let now = Instant::now();
+        let wall = std::time::SystemTime::now();
+        let woke = detect_system_wake(self.last_wall_clock, wall, self.last_mono_clock, now);
+        self.last_wall_clock = wall;
+        self.last_mono_clock = now;
+        if woke {
+            self.schedule_wake_reconnect(window, cx);
+        }
         let expired: Vec<String> = self.overlays.iter().filter(|o| o.expires.is_some_and(|e| e <= now)).map(|o| o.id.clone()).collect();
         for id in expired {
             self.close_overlay(&id, window, cx);
@@ -4825,6 +4837,7 @@ impl AppWindow {
             self.window_active = active;
             if active {
                 self.sync(window, cx);
+                self.nudge_remote_reconnect(false, cx);
             } else {
                 self.looked.clear();
             }
@@ -6189,6 +6202,15 @@ fn reconnect_wait(distro: Option<&str>, failures: u32) -> (Duration, Option<Stri
         ),
         None => (Duration::from_secs(1), None),
     }
+}
+
+/// True when the gap between wall-clock time and monotonic poll ticks indicates
+/// the machine just woke from sleep.
+fn detect_system_wake(prev_wall: std::time::SystemTime, wall: std::time::SystemTime, prev_mono: Instant, mono: Instant) -> bool {
+    let Ok(wall_dt) = wall.duration_since(prev_wall) else { return false };
+    let mono_dt = mono.saturating_duration_since(prev_mono);
+    (wall_dt >= Duration::from_secs(5) && wall_dt.saturating_sub(mono_dt) >= Duration::from_secs(3))
+        || wall_dt >= Duration::from_secs(10)
 }
 
 /// A failed implicit folder gets one retry in the machine's home, without local probes.
@@ -10599,43 +10621,45 @@ export default class Probe extends View { render() { return div().child("probe")
     }
 
     #[test]
-    fn registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport() {
-        in_own_process("registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport_inner");
+    fn detect_system_wake_catches_sleep_clock_jumps_and_ignores_normal_ticks() {
+        use super::detect_system_wake;
+        use std::time::{Duration, Instant};
+        let wall0 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mono0 = Instant::now();
+        // Normal 200 ms poll tick: not a wake.
+        assert!(!detect_system_wake(wall0, wall0 + Duration::from_millis(200), mono0, mono0 + Duration::from_millis(200)));
+        // Brief UI stall of 2 s: not a wake.
+        assert!(!detect_system_wake(wall0, wall0 + Duration::from_secs(2), mono0, mono0 + Duration::from_secs(2)));
+        // macOS/Linux deep sleep: wall clock jumps 8 s while monotonic clock barely moves.
+        assert!(detect_system_wake(wall0, wall0 + Duration::from_secs(8), mono0, mono0 + Duration::from_millis(250)));
+        // Sleep where monotonic clock also advances past 10 s while polls were suspended.
+        assert!(detect_system_wake(wall0, wall0 + Duration::from_secs(15), mono0, mono0 + Duration::from_secs(15)));
+        // Backwards NTP adjustment: not a wake.
+        assert!(!detect_system_wake(wall0 + Duration::from_secs(10), wall0, mono0, mono0 + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn disconnected_remote_machines_skips_connected_and_interactive_errors() {
+        in_own_process("disconnected_remote_machines_skips_connected_and_interactive_errors_inner");
     }
 
     #[gpui::test]
-    fn registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport_inner(cx: &mut gpui::TestAppContext) {
+    fn disconnected_remote_machines_skips_connected_and_interactive_errors_inner(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
-        if !running_alone("registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport_inner") {
+        if !running_alone("disconnected_remote_machines_skips_connected_and_interactive_errors_inner") {
             return;
         }
-        let (view, cx) = open_window(cx, "mosh", "", json!({
+        let (view, cx) = open_window(cx, "ssh-wake", "", json!({
             "id": "main",
             "type": "block",
             "content": { "tab": "active" }
         }));
         cx.update(|_, cx| view.update(cx, |this, _| {
-            this.person.machines.insert(
-                "devbox".into(),
-                crate::settings::MachineConfig {
-                    connection: crate::settings::MachineConnection::Mosh,
-                    target: Some("devbox".into()),
-                },
-            );
-            this.person.machines.insert(
-                "vps".into(),
-                crate::settings::MachineConfig {
-                    connection: crate::settings::MachineConnection::Mosh,
-                    target: Some("me@vps:2222".into()),
-                },
-            );
-            // devbox is a registered herdr-core machine; vps is mosh-only.
-            this.documents.entry("devbox".into()).or_default().target = Some("devbox".into());
-
-            assert!(!this.is_mosh_only_machine("devbox"), "registered hc machine must keep spaces/agents on remote core");
-            assert!(this.is_mosh_only_machine("vps"), "unregistered mosh host stays mosh-only");
-            assert_eq!(this.mosh_target_for_address("devbox/t64").as_deref(), Some("devbox"));
-            assert_eq!(this.mosh_target_for_address("t23"), None);
+            this.documents.entry("devbox".into()).or_default().connection(false, None, Some("devbox is unreachable".into()));
+            this.documents.entry("up".into()).or_default().connection(true, Some(1), None);
+            this.documents.entry("auth".into()).or_default().connection(false, None, Some("auth needs login; run hc machine login auth".into()));
+            this.documents.entry("old".into()).or_default().connection(false, None, Some("old needs a core update; run hc machine update old".into()));
+            assert_eq!(this.disconnected_remote_machines(), vec!["devbox".to_owned()]);
         }));
     }
 }
