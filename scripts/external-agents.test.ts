@@ -23,7 +23,7 @@ function loadModule() {
     .replace(/export class /g, "class ");
   const exports = new Function(
     ...Object.keys(stub),
-    `${body}\nreturn { DISCOVER_SCRIPT, TAKEOVER_STOP_SCRIPT, parseDiscoveredAgents, filterExternalAgents, buildResumeArgv, openTakenOverInHc, discoverAllExternalAgents, stopExternalAgent };`,
+    `${body}\nreturn { DISCOVER_SCRIPT, TAKEOVER_STOP_SCRIPT, parseDiscoveredAgents, filterExternalAgents, buildResumeArgv, openTakenOverInHc, discoverMachineExternalAgents, discoverAllExternalAgents, stopExternalAgent };`,
   )(...Object.values(stub));
   return { ...exports, ran };
 }
@@ -177,4 +177,17 @@ test("TAKEOVER_STOP_SCRIPT refuses mismatched process identity without killing i
     dummy.kill();
     await dummy.exited;
   }
+});
+
+test("discoverMachineExternalAgents and stopExternalAgent pass millisecond timeouts to exec()", async () => {
+  const m = loadModule();
+  const seenOpts: any[] = [];
+  const fakeExec = async (_cmd: string, _args: string[], opts: any) => {
+    seenOpts.push(opts);
+    return { code: 0, stdout: "[]", stderr: "" };
+  };
+  await m.discoverMachineExternalAgents("devbox", fakeExec);
+  await m.stopExternalAgent({ provider: "claude", machine: "devbox", pid: 1234, procStart: "1", sessionId: "s1", transcriptPath: "", configDir: "" }, fakeExec);
+  expect(seenOpts[0]).toEqual({ on: "devbox", timeout: 8000 });
+  expect(seenOpts[1]).toEqual({ on: "devbox", timeout: 25000 });
 });

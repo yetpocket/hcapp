@@ -115,7 +115,7 @@ def find_claude_transcript(config_dir, cwd, sid):
 
 def read_claude_title(path):
     if not path or not os.path.isfile(path):
-        return ""
+        return "", ""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
@@ -124,8 +124,9 @@ def read_claude_title(path):
                 f.readline()
             data = f.read().decode("utf-8", "ignore")
         title = ""
+        last_prompt = ""
         for line in data.splitlines():
-            if not line or ('"custom-title"' not in line and '"ai-title"' not in line and '"agent-name"' not in line):
+            if not line or ('"custom-title"' not in line and '"ai-title"' not in line and '"agent-name"' not in line and '"last-prompt"' not in line):
                 continue
             try:
                 obj = json.loads(line)
@@ -138,9 +139,15 @@ def read_claude_title(path):
                 title = str(obj["aiTitle"]).strip()
             elif t == "agent-name" and obj.get("agentName"):
                 title = str(obj["agentName"]).strip()
-        return title
+            elif t == "last-prompt" and obj.get("lastPrompt"):
+                raw = str(obj["lastPrompt"]).strip()
+                if raw and not raw.startswith("<"):
+                    first_line = raw.splitlines()[0].strip()
+                    if first_line:
+                        last_prompt = first_line[:60]
+        return title, last_prompt
     except Exception:
-        return ""
+        return "", ""
 
 def parse_lstart_ms(s):
     try:
@@ -296,7 +303,10 @@ def discover_claude():
         if env.get("PERSONA_ASSISTANT") == "1" or env.get("JARVIS_ASSISTANT") == "1":
             continue
         tp = find_claude_transcript(config_dir, cwd, sid)
-        title = read_claude_title(tp) or str(c.get("name") or "").strip() or os.path.basename(cwd.rstrip("/")) or cwd
+        t_title, last_prompt = read_claude_title(tp)
+        reg_name = str(c.get("name") or "").strip()
+        explicit_name = reg_name if str(c.get("nameSource") or "") != "derived" else ""
+        title = t_title or explicit_name or last_prompt or reg_name or os.path.basename(cwd.rstrip("/")) or cwd
         raw_status = str(c.get("status") or "").lower()
         out.append({
             "provider": "claude",
@@ -676,7 +686,7 @@ export function openTakenOverInHc(agent, allSpaces = [], runCmd = run) {
 
 export async function discoverMachineExternalAgents(machine, execFn = exec) {
   try {
-    const opts = machine ? { on: machine, timeout: 8 } : { timeout: 8 };
+    const opts = machine ? { on: machine, timeout: 8000 } : { timeout: 8000 };
     const r = await execFn("python3", ["-c", DISCOVER_SCRIPT, "external-agents-discover"], opts);
     if (!r || r.code !== 0) return [];
     return parseDiscoveredAgents(r.stdout, machine);
@@ -700,7 +710,7 @@ export async function discoverAllExternalAgents({ machineNames = [], allTerminal
 }
 
 export async function stopExternalAgent(agent, execFn = exec) {
-  const opts = agent.machine ? { on: agent.machine, timeout: 22 } : { timeout: 22 };
+  const opts = agent.machine ? { on: agent.machine, timeout: 25000 } : { timeout: 25000 };
   const args = [
     "-c",
     TAKEOVER_STOP_SCRIPT,

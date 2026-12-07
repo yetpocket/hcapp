@@ -124,6 +124,7 @@ export class AgentList {
     this.externalSig = "";
     this.externalOpen = localStorage.getItem("external.open") !== "false";
     this.externalScanning = false;
+    this.externalMachinesKey = "";
     this.lastRefreshToken = refreshTokenOf();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
@@ -138,15 +139,20 @@ export class AgentList {
     }
   }
 
-  scanExternal(cx) {
-    if (!this.persist || this.externalScanning) return;
-    this.externalScanning = true;
-    const machineNames = [
+  connectedMachineNames() {
+    return [
       ...new Set([
         ...(typeof machines === "function" ? machines() : []).filter(m => m?.name && m.layout === "ready").map(m => m.name),
         ...spaces().map(s => s?.machine).filter(Boolean),
       ]),
-    ];
+    ].sort();
+  }
+
+  scanExternal(cx) {
+    if (!this.persist || this.externalScanning) return;
+    this.externalScanning = true;
+    const machineNames = this.connectedMachineNames();
+    this.externalMachinesKey = machineNames.join(",");
     cx.spawn(async cx => {
       try {
         const found = await discoverExternal({
@@ -408,7 +414,8 @@ export class AgentList {
 
   rows(t, rail, cx = null) {
     const refreshToken = refreshTokenOf();
-    if (cx && refreshToken !== this.lastRefreshToken) {
+    const machinesKey = this.connectedMachineNames().join(",");
+    if (cx && (refreshToken !== this.lastRefreshToken || (machinesKey && machinesKey !== this.externalMachinesKey))) {
       this.lastRefreshToken = refreshToken;
       this.scanExternal(cx);
     }
