@@ -139,6 +139,7 @@ export default class Chat extends View {
 
     this.draft = "";
     this.attachments = [];
+    this.queuedByScope = new Map(); // scopeKey -> [{ id, text, attachments, at }]
     this.previewCache = new Map(); // local or remote path -> staged relative preview | null
     this.lastScopeKey = null;
     this.draftsByScope = new Map(); // scopeKey -> { draft, attachments }
@@ -229,6 +230,7 @@ export default class Chat extends View {
       }
       const sync = this.termSync.get(ctx.terminalId);
       this.pollActiveTerminal(cx);
+      this.flushQueued(cx, ctx, this.getTerminalInfo(ctx.terminalId));
       if (!ctx.terminalId || sync?.hasLoaded || sync?.loadFailed) {
         this.preloadAgentTranscript(cx, ctx.terminalId);
       }
@@ -1106,14 +1108,65 @@ export default class Chat extends View {
     cx?.notify();
   }
 
-  sendCurrent(cx, overridePrompt = null) {
+  scopeQueue(scopeKey) {
+    return this.queuedByScope?.get(scopeKey) ?? [];
+  }
+
+  enqueueMessage(ctx, text, files, cx, clearInput = true) {
+    if (!this.queuedByScope) this.queuedByScope = new Map();
+    const list = this.queuedByScope.get(ctx.scopeKey) ?? [];
+    list.push({ id: makeId("q"), text, attachments: files, at: Date.now() });
+    this.queuedByScope.set(ctx.scopeKey, list);
+    if (clearInput) this.clearComposer();
+    this.pickerOpen = false;
+    this.historyOpen = false;
+    this.modeOpen = false;
+    cx?.notify();
+  }
+
+  removeQueued(scopeKey, id, cx) {
+    const list = this.queuedByScope?.get(scopeKey);
+    if (!list) return;
+    const next = list.filter(item => item.id !== id);
+    if (next.length) this.queuedByScope.set(scopeKey, next);
+    else this.queuedByScope.delete(scopeKey);
+    cx?.notify();
+  }
+
+  sendQueuedNow(scopeKey, id, cx) {
+    const list = this.queuedByScope?.get(scopeKey);
+    if (!list) return;
+    const item = list.find(entry => entry.id === id);
+    if (!item) return;
+    this.removeQueued(scopeKey, id, cx);
+    this.sendCurrent(cx, item.text, { immediate: true, attachments: item.attachments });
+  }
+
+  flushQueued(cx, ctx = null, termInfo = null) {
+    const current = ctx ?? this.currentContext();
+    const list = this.queuedByScope?.get(current.scopeKey);
+    if (!list || !list.length) return false;
+    const thread = this.activeThread(current);
+    if (this.activeStreams.has(thread.id)) return false;
+    if (current.terminalId && this.isTerminalBusy(current.terminalId, termInfo ?? this.getTerminalInfo(current.terminalId))) {
+      return false;
+    }
+    const next = list.shift();
+    if (!list.length) this.queuedByScope.delete(current.scopeKey);
+    this.sendCurrent(cx, next.text, { attachments: next.attachments });
+    return true;
+  }
+
+  sendCurrent(cx, overridePrompt = null, opts = {}) {
     const ctx = this.currentContext();
     const thread = this.activeThread(ctx);
-    if (this.activeStreams.has(thread.id)) return;
+    const immediate = Boolean(opts?.immediate);
 
     const rawPrompt = overridePrompt !== null ? overridePrompt : this.draft;
     const text = String(rawPrompt ?? "").trim();
-    const files = overridePrompt !== null ? [] : this.attachments.map(normalizeAttachment).filter(Boolean);
+    const files = Array.isArray(opts?.attachments)
+      ? opts.attachments.map(normalizeAttachment).filter(Boolean)
+      : (overridePrompt !== null ? [] : this.attachments.map(normalizeAttachment).filter(Boolean));
     if (!text && !files.length) return;
 
     // Handle bare built-in slash command typed directly.
@@ -1126,9 +1179,17 @@ export default class Chat extends View {
       }
     }
 
-    // Enter and stale send-button callbacks use this path too. Keep a queued
-    // draft intact while a response or attachment upload is still in progress.
-    if (ctx.terminalId && this.isTerminalBusy(ctx.terminalId, this.getTerminalInfo(ctx.terminalId))) return;
+    const streamBusy = this.activeStreams.has(thread.id);
+    const termBusy = Boolean(ctx.terminalId && this.isTerminalBusy(ctx.terminalId, this.getTerminalInfo(ctx.terminalId)));
+    if (streamBusy || termBusy) {
+      if (!immediate) {
+        this.enqueueMessage(ctx, text, files, cx, overridePrompt === null);
+        return;
+      }
+      if (streamBusy && !ctx.terminalId) {
+        this.stopThread(thread.id, cx);
+      }
+    }
 
     const prefs = this.effectivePrefs();
     const provider = thread.provider || prefs.provider;
@@ -1165,7 +1226,8 @@ export default class Chat extends View {
         at: now,
         sessionId: sync.sessionId,
       };
-      sync.pendingPrompt = pending;
+      const ownsPending = !sync.pendingPrompt;
+      if (ownsPending) sync.pendingPrompt = pending;
       this.setWorkingHint(terminalId, true);
       if (overridePrompt === null) this.clearComposer();
       this.pickerOpen = false;
@@ -1191,11 +1253,11 @@ export default class Chat extends View {
                 attachments: resolvedFiles,
                 isFish: isFishShell(termInfo),
               });
-          if (sync.pendingPrompt !== pending) return;
+          if (ownsPending && sync.pendingPrompt !== pending) return;
           const r = await hc(["send", "--force", terminalId, toSend]);
-          if (sync.pendingPrompt !== pending) return;
+          if (ownsPending && sync.pendingPrompt !== pending) return;
           if (r.code !== 0) {
-            sync.pendingPrompt = null;
+            if (ownsPending) sync.pendingPrompt = null;
             this.setWorkingHint(terminalId, false);
             thread.bannerError = (r.stderr || r.stdout || `Failed to send to terminal ${terminalId}`).trim();
             this.persist();
@@ -1205,8 +1267,8 @@ export default class Chat extends View {
           // Poll quickly so the new user turn and streaming response appear immediately.
           this.pollActiveTerminal(cx, true);
         } catch (err) {
-          if (sync.pendingPrompt !== pending) return;
-          sync.pendingPrompt = null;
+          if (ownsPending && sync.pendingPrompt !== pending) return;
+          if (ownsPending) sync.pendingPrompt = null;
           this.setWorkingHint(terminalId, false);
           thread.bannerError = String(err?.message ?? err ?? `Failed to send to terminal ${terminalId}`);
           this.persist();
@@ -1336,6 +1398,7 @@ export default class Chat extends View {
         this.shouldScrollBottom = true;
         this.persist();
         cx.notify();
+        this.flushQueued(cx, ctx);
       }
     });
   }
@@ -2040,16 +2103,43 @@ export default class Chat extends View {
         })));
   }
 
-  renderComposer(t, thread, model, permission, running) {
+  renderQueueStrip(t, ctx) {
+    const queue = this.scopeQueue(ctx.scopeKey);
+    if (!queue.length) return null;
+    return v_flex().id("chat-queue-strip").w_full().max_w(780).mb(6).gap(4)
+      .children(queue.map(item => {
+        const preview = item.text || `${item.attachments.length} attachment(s)`;
+        return h_flex().id(`chat-queue-item-${item.id}`).w_full().px(10).py(6).gap(8).items_center()
+          .rounded(10).bg(t.surface).border(1).border_color(t.border)
+          .child(div().flex_none().px(6).py(1).rounded(4).bg(alpha(t.working, "22"))
+            .text_size(10.5).font_medium().text_color(t.working).child("Queued"))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(preview))
+          .child(h_flex().id(`chat-queue-now-${item.id}`).h(22).px(8).flex_none().items_center().rounded(6)
+            .bg(t.raised).border(1).border_color(t.input).text_size(11).font_medium().text_color(t.foreground)
+            .cursor_pointer().hover(s => s.bg(t.selected))
+            .tooltip("跳过排队，立即发送给当前 Agent")
+            .on_click((_e, cx) => this.sendQueuedNow(ctx.scopeKey, item.id, cx))
+            .child("立即发送"))
+          .child(div().id(`chat-queue-del-${item.id}`).p(3).rounded(5).flex_none().text_color(t.dim)
+            .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("移除排队消息")
+            .on_click((_e, cx) => this.removeQueued(ctx.scopeKey, item.id, cx))
+            .child(svg("mods/workspace-chrome/x.svg").size(11)));
+      }));
+  }
+
+  renderComposer(t, ctx, thread, model, permission, running) {
     const atts = this.attachments.map(normalizeAttachment).filter(Boolean);
     const canSend = Boolean(this.draft.trim() || atts.length);
     const effortLabel = model.live ? "" : formatEffort(thread.effort);
     const dangerMode = permission.danger;
+    const queueStrip = this.renderQueueStrip(t, ctx);
 
     return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
       .when(Boolean(this.trigger && this.currentMenuItems().length > 0), el => el.child(this.renderAutocompletePopup(t)))
       .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread, model.live)))
       .when(this.modeOpen, el => el.child(this.renderModePicker(t, thread, permission.live)))
+      .when(queueStrip !== null, el => el.child(queueStrip))
       // Composer card matching t3code
       .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
         .rounded(16).bg(t.surface).border(1)
@@ -2143,9 +2233,27 @@ export default class Chat extends View {
               .child(providerIcon(model.info?.provider, 15, t.muted))
               .child(div().max_w(220).truncate().font_medium().text_color(t.foreground).child(model.label))
               .when(Boolean(effortLabel), el => el.child(div().text_color(t.muted).child(effortLabel))))
+            // While running with input: offer 立即发送 + Queued alongside Stop (Persona parity).
+            .when(running && canSend, el => el
+              .child(h_flex().id("chat-send-now-btn").h(28).px(10).flex_none().items_center().justify_center().rounded(8)
+                .bg(t.raised).border(1).border_color(t.input)
+                .text_size(12).font_medium().text_color(t.foreground)
+                .cursor_pointer().hover(s => s.bg(t.selected))
+                .tooltip("立即发送到当前运行中的 Agent")
+                .on_click((_e, cx) => this.sendCurrent(cx, null, { immediate: true }))
+                .child("立即发送"))
+              .child(h_flex().id("chat-queue-btn").h(28).px(10).flex_none().items_center().justify_center().rounded(8)
+                .bg(t.solid).text_size(12).font_medium().text_color(t.solid_foreground)
+                .cursor_pointer().hover(s => s.opacity(0.9))
+                .tooltip("加入队列，本轮结束后自动发送 (Enter)")
+                .on_click((_e, cx) => this.sendCurrent(cx))
+                .child("Queued")))
             // Circular send / stop button (matches Image #1)
             .child(div().id("chat-send-btn").size(30).rounded_full().flex().items_center().justify_center()
-              .when(running, el => el.bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
+              .when(running, el => el.bg(canSend ? t.raised : t.solid)
+                .when(canSend, b => b.border(1).border_color(t.input).text_color(t.foreground))
+                .when(!canSend, b => b.text_color(t.solid_foreground))
+                .cursor_pointer()
                 .tooltip("Stop response (Esc)")
                 .on_click((_e, cx) => this.stopThread(thread.id, cx))
                 .child(svg("mods/chat/stop.svg").size(12)))
@@ -2453,6 +2561,9 @@ export default class Chat extends View {
     const loading = messages.length === 0 && this.terminalLoadingState(ctx, termInfo);
     const status = this.liveStatus(ctx, termInfo);
     const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
+    if (!checking() && !running && this.scopeQueue(ctx.scopeKey).length > 0) {
+      this.flushQueued(cx, ctx, termInfo);
+    }
     const model = this.composerModel(ctx, thread, termInfo);
     const permission = this.composerPermission(ctx, thread, termInfo);
 
@@ -2500,6 +2611,6 @@ export default class Chat extends View {
           )))
         .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8)))
       // Bottom composer
-      .child(this.renderComposer(t, thread, model, permission, running));
+      .child(this.renderComposer(t, ctx, thread, model, permission, running));
   }
 }

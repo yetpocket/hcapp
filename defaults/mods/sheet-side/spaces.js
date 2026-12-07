@@ -645,7 +645,7 @@ export class SpaceList {
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .cursor_pointer()
       .tooltip(pathText ? `${name}\n${cwd || pathText}` : name)
-      .on_click(() => run("tab.select", { id }))
+      .on_click(() => { if (shared("chat.externalAgent")) setShared("chat.externalAgent", null); run("tab.select", { id }); })
       .child(
         h_flex()
           .gap(6)
@@ -712,6 +712,7 @@ export class SpaceList {
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id) {
+          if (shared("chat.externalAgent")) setShared("chat.externalAgent", null);
           run("space.select", { id: w.id });
           // A click on a space with busy tabs folds or unfolds them, as the app does.
           if (busyCount > 0) this.toggleTabs(w.id);
@@ -779,7 +780,7 @@ export class SpaceList {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: w.id }))
+      .on_click(() => { if (shared("chat.externalAgent")) setShared("chat.externalAgent", null); run("space.select", { id: w.id }); })
       .on_mouse_down("right", () => this.menu(w))
       .tooltip(w.name)
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.

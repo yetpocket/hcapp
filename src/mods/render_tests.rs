@@ -1525,6 +1525,7 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(tree.contains("终端 Agent"), "{tree}");
     assert!(tree.contains("hc-android Moshi 移植"), "{tree}");
     assert!(tree.contains("external-agent-devbox:claude:0313f54a:785364"), "{tree}");
+    assert!(tree.contains("external-stop-devbox:claude:0313f54a:785364"), "{tree}");
 
     // Selecting an external terminal agent renders its transcript and bottom Takeover bar in Chat.
     let mut chat_values = fixture(true, props(), updates("current", "current"));
@@ -1568,6 +1569,25 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(chat_tree.contains("在外部终端中的 Claude Code"), "{chat_tree}");
     assert!(chat_tree.contains("接管"), "{chat_tree}");
 
+    // Tab bar shows the external preview tab as active and keeps Terminal gated behind takeover.
+    let mut tabs_values = fixture(true, props(), updates("current", "current"));
+    tabs_values.insert("sharedState".into(), json!({
+        "chat.externalAgent": {
+            "key": "devbox:claude:0313f54a:785364",
+            "provider": "claude",
+            "machine": "devbox",
+            "pid": 785364,
+            "sessionId": "0313f54a-85b3-4aef-b41f-5a6943bc799c",
+            "cwd": "/data00/codes/hc-android",
+            "title": "hc-android Moshi 移植",
+            "status": "idle"
+        }
+    }));
+    let tabs_tree = describe_with_values(cx, &staged, "mods/sheet-tabs", tabs_values, None).unwrap();
+    assert!(tabs_tree.contains("tab-external-preview"), "{tabs_tree}");
+    assert!(tabs_tree.contains("hc-android Moshi 移植"), "{tabs_tree}");
+    assert!(tabs_tree.contains("close-external-preview"), "{tabs_tree}");
+
     let dialog_props = json!({
         "dialog": "takeover",
         "overlay": "ov1",
@@ -1589,6 +1609,21 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(dialog_tree.contains("takeover-confirm"), "{dialog_tree}");
     assert!(dialog_tree.contains("接管 Claude Code 会话"), "{dialog_tree}");
     assert!(dialog_tree.contains("hc-android Moshi 移植"), "{dialog_tree}");
+
+    // Chat while working with a draft shows both 立即发送 and Queued, plus queued items above composer.
+    let working_values = fixture(true, props(), updates("current", "current"));
+    let working_setup = r#"
+        this.draft = "follow up now";
+        const ctx = this.currentContext();
+        this.queuedByScope.set(ctx.scopeKey, [{ id: "q1", text: "after this turn", attachments: [], at: 1700000000000 }]);
+    "#;
+    let working_tree = describe_with_values(cx, &staged, "mods/chat", working_values, Some(working_setup)).unwrap();
+    assert!(working_tree.contains("chat-send-now-btn"), "{working_tree}");
+    assert!(working_tree.contains("立即发送"), "{working_tree}");
+    assert!(working_tree.contains("chat-queue-btn"), "{working_tree}");
+    assert!(working_tree.contains("Queued"), "{working_tree}");
+    assert!(working_tree.contains("chat-queue-strip"), "{working_tree}");
+    assert!(working_tree.contains("after this turn"), "{working_tree}");
 }
 
 #[gpui::test]

@@ -1,7 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
-import { EXTERNAL_AGENT_KEY, discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents } from "./external-agents.js";
+import { EXTERNAL_AGENT_KEY, discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents, stopExternalAgent } from "./external-agents.js";
 
 function formatAgentPath(cwd, machine) {
   if (!cwd) return "";
@@ -110,6 +110,7 @@ const refreshTokenOf = () => (typeof externalAgentsRefreshToken === "function" ?
 const clearExternalSelection = () => { if (typeof setShared === "function" && shared(EXTERNAL_KEY)) setShared(EXTERNAL_KEY, null); };
 const filterExternal = (list, all, raw) => (typeof filterExternalAgents === "function" ? filterExternalAgents(list, all, raw) : []);
 const discoverExternal = opts => (typeof discoverAllExternalAgents === "function" ? discoverAllExternalAgents(opts) : Promise.resolve([]));
+const stopExternalProc = agent => (typeof stopExternalAgent === "function" ? stopExternalAgent(agent) : Promise.resolve({ ok: false }));
 const extIcon = (provider, size) => (typeof externalAgentIcon === "function" ? externalAgentIcon(provider, size) : null);
 
 export class AgentList {
@@ -126,6 +127,7 @@ export class AgentList {
     this.externalSig = "";
     this.externalOpen = localStorage.getItem("external.open") !== "false";
     this.externalScanning = false;
+    this.stoppingExternal = new Set();
     this.externalMachinesKey = "";
     this.lastRefreshToken = refreshTokenOf();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
@@ -183,9 +185,33 @@ export class AgentList {
     run("layout.select", { stack: "work-mode", child: "chat" });
   }
 
+  stopExternal(agent, cx) {
+    if (!agent?.key || this.stoppingExternal.has(agent.key)) return;
+    this.stoppingExternal.add(agent.key);
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const res = await stopExternalProc(agent);
+        if (res?.ok) {
+          if (shared(EXTERNAL_KEY)?.key === agent.key && typeof setShared === "function") {
+            setShared(EXTERNAL_KEY, null);
+          }
+          this.externalAgents = this.externalAgents.filter(item => item.key !== agent.key);
+          this.externalSig = JSON.stringify(this.externalAgents.map(a => [a.key, a.title, a.status, a.cwd]));
+          cx.notify();
+        }
+      } finally {
+        this.stoppingExternal.delete(agent.key);
+        this.scanExternal(cx);
+        cx.notify();
+      }
+    });
+  }
+
   externalRow(t, a, selected = false) {
     const machineLabel = a.machine ?? "This computer";
     const pathText = formatAgentPath(a.cwd, a.machine);
+    const stopping = this.stoppingExternal.has(a.key);
     const word = { blocked: "等待确认", working: "运行中", idle: "空闲" }[a.status] ?? a.status;
     const tip = [
       `终端 Agent · ${word} · ${machineLabel}`,
@@ -204,7 +230,14 @@ export class AgentList {
           .when(selected, el => el.font_medium())
           .text_color(t.foreground).child(a.title))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(machineLabel))
-        .child(mark(t, a.status, true)))
+        .child(mark(t, a.status, true))
+        .child(div().id(`external-stop-${a.key}`)
+          .flex_none().p(2).rounded(4).text_color(t.dim)
+          .when(!stopping, el => el.cursor_pointer().hover(s => s.text_color(t.foreground))
+            .tooltip("停止该终端 Agent")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.stopExternal(a, cx); })
+            .child(svg("mods/workspace-chrome/x.svg").size(11)))
+          .when(stopping, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)))))
       .when(Boolean(pathText), el => el.child(
         div().id(`external-path-${a.key}`).pl(22).min_w(0).truncate().text_size(11).text_color(t.dim).child(pathText),
       ));
