@@ -273,6 +273,10 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("chat-sync")) => {
                     Some(json!({"code":0,"stdout":"NONE\n","stderr":""}))
                 }
+                // The sidebar polls external terminal agents with python3.
+                "exec" if first == "python3" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("external-agents-discover")) => {
+                    Some(json!({"code":0,"stdout":"[]","stderr":""}))
+                }
                 "exec" if first == "wsl.exe" && a.get(1).map(from_host) == Some(json!(["--list", "--quiet"])) => {
                     Some(json!({"code":0,"stdout":"Ubuntu\nDebian\ndocker-desktop\n","stderr":""}))
                 }
@@ -1489,6 +1493,61 @@ fn machine_add_needing_input_keeps_the_picker_and_shows_instructions(cx: &mut Te
     let calls = calls.borrow();
     assert!(calls.unexpected.is_empty(), "{:?}", calls.unexpected);
     assert!(!calls.effects.iter().any(|(name, _)| name == "openOverlay" || name == "closeOverlay"), "the picker stays open without a setup dialog");
+}
+
+#[gpui::test]
+fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["part"] = json!("agents");
+    let setup = r#"
+        this.agents.externalAgents = [{
+            key: "devbox:claude:0313f54a:785364",
+            provider: "claude",
+            machine: "devbox",
+            pid: 785364,
+            procStart: "18621612",
+            sessionId: "0313f54a-85b3-4aef-b41f-5a6943bc799c",
+            cwd: "/data00/codes/hc-android",
+            title: "hc-android Moshi 移植",
+            status: "idle",
+            startedAt: 1796621218730,
+            transcriptPath: "",
+            configDir: "/root/.claude",
+            flags: ["--dangerously-skip-permissions"],
+            hcTerminalId: "",
+            hasHerdrPane: false
+        }];
+    "#;
+    let tree = describe(cx, &staged, "mods/sheet-side", false, p, updates("current", "current"), Some(setup)).unwrap();
+    assert!(tree.contains("agent-section-external"), "{tree}");
+    assert!(tree.contains("终端 Agent"), "{tree}");
+    assert!(tree.contains("hc-android Moshi 移植"), "{tree}");
+    assert!(tree.contains("external-takeover-devbox:claude:0313f54a:785364"), "{tree}");
+    assert!(tree.contains("接管"), "{tree}");
+
+    let dialog_props = json!({
+        "dialog": "takeover",
+        "overlay": "ov1",
+        "agent": {
+            "key": "devbox:claude:0313f54a:785364",
+            "provider": "claude",
+            "machine": "devbox",
+            "pid": 785364,
+            "procStart": "18621612",
+            "sessionId": "0313f54a-85b3-4aef-b41f-5a6943bc799c",
+            "cwd": "/data00/codes/hc-android",
+            "title": "hc-android Moshi 移植",
+            "status": "working",
+            "flags": ["--dangerously-skip-permissions"]
+        }
+    });
+    let dialog_tree = describe(cx, &staged, "mods/sheet-side", false, dialog_props, updates("current", "current"), None).unwrap();
+    assert!(dialog_tree.contains("takeover-dialog"), "{dialog_tree}");
+    assert!(dialog_tree.contains("takeover-confirm"), "{dialog_tree}");
+    assert!(dialog_tree.contains("接管 Claude Code 会话"), "{dialog_tree}");
+    assert!(dialog_tree.contains("hc-android Moshi 移植"), "{dialog_tree}");
 }
 
 #[gpui::test]

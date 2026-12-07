@@ -1,6 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, home, hc, run, shared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
+import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
+import { discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents } from "./external-agents.js";
 
 function formatAgentPath(cwd, machine) {
   if (!cwd) return "";
@@ -104,6 +105,11 @@ function helperChoices() {
 }
 const saveHelperChoices = choices => localStorage.setItem("helpers.folded", JSON.stringify(choices));
 
+const refreshTokenOf = () => (typeof externalAgentsRefreshToken === "function" ? externalAgentsRefreshToken() : 0);
+const filterExternal = (list, all, raw) => (typeof filterExternalAgents === "function" ? filterExternalAgents(list, all, raw) : []);
+const discoverExternal = opts => (typeof discoverAllExternalAgents === "function" ? discoverAllExternalAgents(opts) : Promise.resolve([]));
+const extIcon = (provider, size) => (typeof externalAgentIcon === "function" ? externalAgentIcon(provider, size) : null);
+
 export class AgentList {
   constructor(cx, persist) {
     this.persist = persist;
@@ -114,11 +120,95 @@ export class AgentList {
     this.restoringPins = new Set();
     this.seenStatuses = new Map();
     this.heldDone = new Set();
+    this.externalAgents = [];
+    this.externalSig = "";
+    this.externalOpen = localStorage.getItem("external.open") !== "false";
+    this.externalScanning = false;
+    this.lastRefreshToken = refreshTokenOf();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
 
-    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });
+    if (persist) {
+      cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });
+      if (typeof discoverAllExternalAgents === "function") {
+        this.scanExternal(cx);
+        cx.timer.every(8000, cx => { if (window()?.visible) this.scanExternal(cx); });
+      }
+    }
+  }
+
+  scanExternal(cx) {
+    if (!this.persist || this.externalScanning) return;
+    this.externalScanning = true;
+    const machineNames = [
+      ...new Set([
+        ...(typeof machines === "function" ? machines() : []).filter(m => m?.name && m.layout === "ready").map(m => m.name),
+        ...spaces().map(s => s?.machine).filter(Boolean),
+      ]),
+    ];
+    cx.spawn(async cx => {
+      try {
+        const found = await discoverExternal({
+          machineNames,
+          allTerminals: terminals(),
+          allAgents: agents(),
+        });
+        const sig = JSON.stringify(found.map(a => [a.key, a.title, a.status, a.cwd]));
+        if (sig !== this.externalSig) {
+          this.externalSig = sig;
+          this.externalAgents = found;
+          cx.notify();
+        }
+      } finally {
+        this.externalScanning = false;
+      }
+    });
+  }
+
+  externalCount() {
+    return filterExternal(this.externalAgents, terminals(), agents()).length;
+  }
+
+  openTakeover(agent) {
+    openOverlay({
+      mod: "sheet-side",
+      kind: "dialog",
+      width: 460,
+      height: 290,
+      props: { dialog: "takeover", agent },
+    });
+  }
+
+  externalRow(t, a) {
+    const machineLabel = a.machine ?? "This computer";
+    const pathText = formatAgentPath(a.cwd, a.machine);
+    const word = { blocked: "等待确认", working: "运行中", idle: "空闲" }[a.status] ?? a.status;
+    const tip = [
+      `终端 Agent · ${word} · ${machineLabel}`,
+      `PID ${a.pid} · Session ${a.sessionId.slice(0, 8)}`,
+      a.cwd || pathText,
+      "点击接管并在 Herdr 中重新打开",
+    ].filter(Boolean).join("\n");
+    return v_flex().id(`external-agent-${a.key}`).h(pathText ? 42 : 30).px(8).gap(1).rounded(7).flex_none().justify_center()
+      .hover(s => s.bg(t.hover)).cursor_pointer()
+      .tooltip(tip)
+      .on_click(() => this.openTakeover(a))
+      .child(h_flex().gap(7).items_center()
+        .when(Boolean(extIcon(a.provider, 15)), el => el.child(extIcon(a.provider, 15)))
+        .child(div().id(`external-name-${a.key}`).flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(machineLabel))
+        .child(mark(t, a.status, true))
+        .child(h_flex().id(`external-takeover-${a.key}`).h(20).px(7).flex_none().items_center().justify_center()
+          .rounded(5).border_1().border_color(t.input).bg(t.raised)
+          .text_size(11).font_medium().text_color(t.foreground)
+          .hover(s => s.bg(t.selected)).cursor_pointer()
+          .tooltip("安全停止原终端进程并在 Herdr 中重新打开")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.openTakeover(a); })
+          .child("接管")))
+      .when(Boolean(pathText), el => el.child(
+        div().id(`external-path-${a.key}`).pl(22).min_w(0).truncate().text_size(11).text_color(t.dim).child(pathText),
+      ));
   }
 
   restorePins(all) {
@@ -316,7 +406,12 @@ export class AgentList {
       .child(mark(t, status, byPriority));
   }
 
-  rows(t, rail) {
+  rows(t, rail, cx = null) {
+    const refreshToken = refreshTokenOf();
+    if (cx && refreshToken !== this.lastRefreshToken) {
+      this.lastRefreshToken = refreshToken;
+      this.scanExternal(cx);
+    }
     const all = terminals();
     if (this.persist) this.restorePins(all);
     const rawList = agents().map(agent => {
@@ -384,14 +479,24 @@ export class AgentList {
     const pinned = top.filter(item => item.agent.pinned);
     const rest = top.filter(item => !item.agent.pinned);
 
+    const external = filterExternal(this.externalAgents, all, rawList);
+
     const ordered = [...pinned, ...rest];
     setAgentOrder(ordered.map(({ agent }) => agent.address));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
-    if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
-      .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-      .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
-      .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
-      .child(mark(t, shownStatus(a), true))));
+    if (rail) return [
+      ...ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
+        .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
+        .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
+        .child(mark(t, shownStatus(a), true)))),
+      ...external.map(a => h_flex().flex_none().justify_center().child(h_flex().id(`external-agent-${a.key}`).w(36).h(26).px(1).gap(3)
+        .rounded(6).flex_none().items_center().hover(s => s.bg(t.hover)).cursor_pointer()
+        .tooltip(`${a.title} · ${a.machine ?? "This computer"} · 点击接管`)
+        .on_click(() => this.openTakeover(a))
+        .child(h_flex().flex_1().min_w(0).justify_end().child(extIcon(a.provider, 15)))
+        .child(mark(t, a.status, true)))),
+    ];
 
     const titles = labelsFor(ordered.map(({ agent }) => agent), panes(), spaces());
     const shown = focused()?.agent;
@@ -409,7 +514,7 @@ export class AgentList {
         groups.push(group);
       }
     }
-    return groups.flatMap(({ id, label, members, state }) => {
+    const managedRows = groups.flatMap(({ id, label, members, state }) => {
       const isIdle = state === "idle";
       const open = isIdle ? this.idleOpen : !this.folded.has(id);
       const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
@@ -441,5 +546,19 @@ export class AgentList {
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [])];
     });
+    if (!external.length) return managedRows;
+    const extHeader = h_flex().id("agent-section-external").mt(6).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
+      .text_color(t.foreground)
+      .child(div().font_semibold().truncate().child("终端 Agent"))
+      .child(div().text_color(t.dim).child(String(external.length)))
+      .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
+      .on_click((_e, cx) => {
+        this.externalOpen = !this.externalOpen;
+        if (this.persist) localStorage.setItem("external.open", String(this.externalOpen));
+        cx.notify();
+      })
+      .child(div().flex_1())
+      .child(svg(`mods/workspace-chrome/chevron-${this.externalOpen ? "down" : "right"}.svg`).size(13).text_color(t.dim));
+    return [...managedRows, extHeader, ...(this.externalOpen ? external.map(a => this.externalRow(t, a)) : [])];
   }
 }

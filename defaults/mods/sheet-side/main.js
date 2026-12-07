@@ -2,6 +2,7 @@ import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
+import { TakeoverDialog } from "./external-agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { NewAgentDialog } from "./new-agent.js";
 import { NewSpaceDialog } from "./new-space.js";
@@ -14,6 +15,7 @@ export default class SheetSide extends View {
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     if (options?.dialog === "new-space") { this.dialog = new NewSpaceDialog(options, cx); return; }
     if (options?.dialog === "new-agent") { this.dialog = new NewAgentDialog(options, cx); return; }
+    if (options?.dialog === "takeover") { this.dialog = new TakeoverDialog(options, cx); return; }
     this.part = options?.part ?? "spaces";
     const persist = !checking();
     if (this.part === "spaces") {
@@ -83,9 +85,10 @@ export default class SheetSide extends View {
   // (or when collapsed), no "Needs you" group says how many need you, so the heading does.
   agentsTitle(t, collapsed = false) {
     const list = agents();
+    const total = list.length + (this.agents ? this.agents.externalCount() : 0);
     const needs = (collapsed || groupedBySpace()) ? list.filter(a => a.status === "blocked").length : 0;
     return h_flex().gap(6).items_center().child("Agents")
-      .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))
+      .when(total > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(total))))
       .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
   }
 
@@ -177,7 +180,7 @@ export default class SheetSide extends View {
         .children(spaceRows)));
   }
 
-  agentList(t, narrow, mac, width) {
+  agentList(t, narrow, mac, width, cx) {
     const agentsOnly = layoutOptions().hide_spaces === true;
     const collapsedPx = 34;
     const folded = !agentsOnly && !narrow && sectionCollapsed("agents");
@@ -187,9 +190,10 @@ export default class SheetSide extends View {
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
-    const rows = folded ? [] : this.agents.rows(t, narrow);
+    const rows = folded ? [] : this.agents.rows(t, narrow, cx);
+    const hasAny = agents().length > 0 || this.agents.externalCount() > 0;
     // Fit content: the rows it shows, plus the heading (or the empty note).
-    if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + (agents().length === 0 ? 3 : 1));
+    if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + (!hasAny ? 3 : 1));
     return v_flex().size_full().min_h(0).text_size(13)
       // On macOS these controls normally live at the top of Spaces, below the traffic lights.
       .when(agentsOnly && mac && !narrow && !window()?.fullscreen, el => el.child(this.searchRow(t, mac, width)))
@@ -200,7 +204,7 @@ export default class SheetSide extends View {
           () => toggleSection("agents", collapsedPx),
         )).mx(8).mt(folded ? 2 : 6).child(sort));
       })
-      .when(!narrow && !folded && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+      .when(!narrow && !folded && !hasAny, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
       .when(!folded, el => el.child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
@@ -210,7 +214,7 @@ export default class SheetSide extends View {
           .on_click(toggleSidebar).child("»"))));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     if (this.dialog) return this.dialog.render(t);
@@ -222,7 +226,7 @@ export default class SheetSide extends View {
     switch (this.part) {
       case "top": return this.top(t, narrow, window()?.platform === "macos", width);
       case "foot": return this.footer(t, narrow);
-      case "agents": return this.agents ? this.agentList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+      case "agents": return this.agents ? this.agentList(t, narrow, window()?.platform === "macos", width, cx) : div().size_full();
       default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
     }
   }
