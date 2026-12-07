@@ -190,7 +190,7 @@ export default class SheetSide extends View {
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
-    const rows = folded ? [] : this.agents.rows(t, narrow, cx);
+    const rows = folded ? [] : this.agents.rows(t, narrow, cx, width);
     const hasAny = agents().length > 0 || this.agents.externalCount() > 0;
     // Fit content: the rows it shows, plus the heading (or the empty note).
     if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + (!hasAny ? 3 : 1));

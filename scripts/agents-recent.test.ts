@@ -383,5 +383,43 @@ test("Idle agent row text stays bright with foreground color matching Done rows"
   expect(colorOf("agent-name-t-idle")).toBe("#fg");
 });
 
+test("long agent paths truncate the middle instead of the trailing folder name", () => {
+  const { agents } = harness({
+    list: [
+      { ...agent("devbox/t1", "working"), tab: "tb1" },
+      { ...agent("devbox/t2", "working"), tab: "tb2" },
+    ],
+    tabs: [
+      { id: "tb1", name: "RMQ", named: true },
+      { id: "tb2", name: "Sign", named: true },
+    ],
+    paneCwds: {
+      "p-devbox/t1": "/data00/codes/safe/persona/home/workspace/task-todo_c157225ce44614a2",
+      "p-devbox/t2": "/data00/codes/safe/persona/home/workspace/task-todo_203e69e5caa4ab94-openapi_sign_handler",
+    },
+  });
+  const textOf = (tree: unknown, id: string) => {
+    let found = "";
+    walk(tree, (el) => { if (STATES.get(el)!.id === id) found = String(STATES.get(el)!.nodes[0] ?? ""); });
+    return found;
+  };
+  // At 360px sidebar width, head + … + full trailing workspace name stay intact.
+  const wide = agents.rows({}, false, null, 360);
+  const p1Wide = textOf(wide, "agent-path-devbox/t1");
+  expect(p1Wide).toContain("…");
+  expect(p1Wide.startsWith("/data00/")).toBe(true);
+  expect(p1Wide.endsWith("/task-todo_c157225ce44614a2")).toBe(true);
+  expect(p1Wide.endsWith("…")).toBe(false);
+
+  // At default 268px width, even a very long final segment truncates its middle and preserves its ending.
+  const narrow = agents.rows({}, false, null, 268);
+  const p1Narrow = textOf(narrow, "agent-path-devbox/t1");
+  expect(p1Narrow).toBe("/…/task-todo_c157225ce44614a2");
+  const p2Narrow = textOf(narrow, "agent-path-devbox/t2");
+  expect(p2Narrow).toContain("…");
+  expect(p2Narrow.endsWith("openapi_sign_handler".slice(-10))).toBe(true);
+  expect(p2Narrow.endsWith("…")).toBe(false);
+});
+
 
 

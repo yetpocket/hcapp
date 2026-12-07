@@ -3,16 +3,122 @@ import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
 import { EXTERNAL_AGENT_KEY, discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents, stopExternalAgent } from "./external-agents.js";
 
-function formatAgentPath(cwd, machine) {
+function charWidth(ch) {
+  const code = ch.codePointAt(0) ?? 0;
+  return (code >= 0x1100 && (
+    code <= 0x115f || code === 0x2329 || code === 0x232a
+    || (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f)
+    || (code >= 0xac00 && code <= 0xd7a3)
+    || (code >= 0xf900 && code <= 0xfaff)
+    || (code >= 0xfe10 && code <= 0xfe19)
+    || (code >= 0xfe30 && code <= 0xfe6f)
+    || (code >= 0xff00 && code <= 0xff60)
+    || (code >= 0xffe0 && code <= 0xffe6)
+    || (code >= 0x20000 && code <= 0x3fffd)
+  )) ? 2 : 1;
+}
+
+function displayWidth(str) {
+  let w = 0;
+  for (const ch of str) w += charWidth(ch);
+  return w;
+}
+
+function middleEllipsisText(str, maxChars) {
+  if (displayWidth(str) <= maxChars) return str;
+  if (maxChars <= 3) return "…";
+  const chars = [...str];
+  const leftBudget = Math.max(1, Math.floor((maxChars - 1) * 0.42));
+  const rightBudget = Math.max(1, maxChars - 1 - leftBudget);
+  let left = "";
+  let lw = 0;
+  for (const ch of chars) {
+    const cw = charWidth(ch);
+    if (lw + cw > leftBudget) break;
+    left += ch;
+    lw += cw;
+  }
+  let right = "";
+  let rw = 0;
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const ch = chars[i];
+    const cw = charWidth(ch);
+    if (rw + cw > rightBudget) break;
+    right = ch + right;
+    rw += cw;
+  }
+  return `${left}…${right}`;
+}
+
+function truncatePathMiddle(path, maxChars) {
+  if (!path || !maxChars || displayWidth(path) <= maxChars) return path;
+  let prefix = "";
+  let rest = path;
+  if (rest.startsWith("~/")) {
+    prefix = "~/";
+    rest = rest.slice(2);
+  } else if (rest.startsWith("/")) {
+    prefix = "/";
+    rest = rest.slice(1);
+  } else if (/^[A-Za-z]:\//.test(rest)) {
+    prefix = rest.slice(0, 3);
+    rest = rest.slice(3);
+  }
+  const parts = rest.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    const join = (h, t) => `${prefix}${h.join("/")}${h.length ? "/" : ""}…/${t.join("/")}`;
+    const last = [parts[parts.length - 1]];
+    if (displayWidth(join([parts[0]], last)) <= maxChars) {
+      let hi = 1;
+      let ti = parts.length - 1;
+      let best = join(parts.slice(0, hi), parts.slice(ti));
+      while (hi < ti) {
+        let grew = false;
+        if (ti - 1 > hi) {
+          const nextTail = join(parts.slice(0, hi), parts.slice(ti - 1));
+          if (displayWidth(nextTail) <= maxChars) {
+            ti -= 1;
+            best = nextTail;
+            grew = true;
+          }
+        }
+        if (hi + 1 < ti) {
+          const nextHead = join(parts.slice(0, hi + 1), parts.slice(ti));
+          if (displayWidth(nextHead) <= maxChars) {
+            hi += 1;
+            best = nextHead;
+            grew = true;
+          }
+        }
+        if (!grew) break;
+      }
+      return best;
+    }
+    const tailOnly = join([], last);
+    if (displayWidth(tailOnly) <= maxChars) return tailOnly;
+    const lead = `${prefix}…/`;
+    const remain = maxChars - displayWidth(lead);
+    if (remain >= 6) return `${lead}${middleEllipsisText(parts[parts.length - 1], remain)}`;
+  }
+  return middleEllipsisText(path, maxChars);
+}
+
+function formatAgentPath(cwd, machine, maxChars = 0) {
   if (!cwd) return "";
   const norm = cwd.replace(/\\/g, "/");
   const baseHome = machine
     ? shared("machines.homes")?.[machine]
     : (typeof home === "function" ? home() : "");
   const h = (baseHome ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
-  if (h && norm === h) return "~";
-  if (h && norm.startsWith(h + "/")) return "~" + norm.slice(h.length);
-  return norm;
+  let formatted = norm;
+  if (h && norm === h) formatted = "~";
+  else if (h && norm.startsWith(h + "/")) formatted = "~" + norm.slice(h.length);
+  return maxChars > 0 ? truncatePathMiddle(formatted, maxChars) : formatted;
+}
+
+function pathCharBudget(sidebarWidth) {
+  if (typeof sidebarWidth !== "number" || !Number.isFinite(sidebarWidth) || sidebarWidth <= 0) return 32;
+  return Math.max(16, Math.floor((sidebarWidth - 54) / 6.6));
 }
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -208,15 +314,16 @@ export class AgentList {
     });
   }
 
-  externalRow(t, a, selected = false) {
+  externalRow(t, a, selected = false, maxPathChars = 32) {
     const machineLabel = a.machine ?? "This computer";
-    const pathText = formatAgentPath(a.cwd, a.machine);
+    const fullPath = formatAgentPath(a.cwd, a.machine);
+    const pathText = formatAgentPath(a.cwd, a.machine, maxPathChars);
     const stopping = this.stoppingExternal.has(a.key);
     const word = { blocked: "等待确认", working: "运行中", idle: "空闲" }[a.status] ?? a.status;
     const tip = [
       `终端 Agent · ${word} · ${machineLabel}`,
       `PID ${a.pid} · Session ${a.sessionId.slice(0, 8)}`,
-      a.cwd || pathText,
+      a.cwd || fullPath,
       "点击查看会话内容并可接管到 Herdr",
     ].filter(Boolean).join("\n");
     return v_flex().id(`external-agent-${a.key}`).h(pathText ? 42 : 30).px(8).gap(1).rounded(7).flex_none().justify_center()
@@ -349,7 +456,7 @@ export class AgentList {
     cx.notify();
   }
 
-  row(t, a, { label, cwd }, members, now, byPriority, folded, forced, removableSection = null, status = a.status) {
+  row(t, a, { label, cwd }, members, now, byPriority, folded, forced, removableSection = null, status = a.status, maxPathChars = 32) {
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -360,7 +467,8 @@ export class AgentList {
     const machineLabel = machine ?? "This computer";
     const pic = appIcon(a.program, 15, t);
     const title = label || a.space_name || a.program?.name || a.address;
-    const pathText = formatAgentPath(cwd, machine);
+    const fullPath = formatAgentPath(cwd, machine);
+    const pathText = formatAgentPath(cwd, machine, maxPathChars);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     // The hover label is the compact preview: what the agent is, how long it has
     // been there, its note, and where it lives.
@@ -370,7 +478,7 @@ export class AgentList {
       a.labels?.["hctui.goal"] && `Goal: ${a.labels["hctui.goal"]}`,
       a.labels?.["hctui.summary"] && `Summary: ${a.labels["hctui.summary"]}`,
       [a.space_name, title].filter(Boolean).join(" · "),
-      cwd || pathText,
+      cwd || fullPath,
     ].filter(Boolean).join("\n");
     const focusedRow = a.focused && !shared(EXTERNAL_KEY);
     return v_flex().id(`agent-${a.address}`).h(pathText ? 42 : 30).px(8).gap(1).rounded(7).flex_none().justify_center()
@@ -439,7 +547,8 @@ export class AgentList {
       .child(mark(t, status, byPriority));
   }
 
-  rows(t, rail, cx = null) {
+  rows(t, rail, cx = null, sidebarWidth = 268) {
+    const maxPathChars = pathCharBudget(sidebarWidth);
     const refreshToken = refreshTokenOf();
     const machinesKey = this.connectedMachineNames().join(",");
     if (cx && (refreshToken !== this.lastRefreshToken || (machinesKey && machinesKey !== this.externalMachinesKey))) {
@@ -576,7 +685,7 @@ export class AgentList {
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
         const removableSection = state === "idle" || state === "done" ? state : null;
-        const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection, shownStatus(a));
+        const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection, shownStatus(a), maxPathChars);
         return [row,
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [])];
@@ -594,6 +703,6 @@ export class AgentList {
       })
       .child(div().flex_1())
       .child(svg(`mods/workspace-chrome/chevron-${this.externalOpen ? "down" : "right"}.svg`).size(13).text_color(t.dim));
-    return [...managedRows, extHeader, ...(this.externalOpen ? external.map(a => this.externalRow(t, a, selectedExtKey === a.key)) : [])];
+    return [...managedRows, extHeader, ...(this.externalOpen ? external.map(a => this.externalRow(t, a, selectedExtKey === a.key, maxPathChars)) : [])];
   }
 }
