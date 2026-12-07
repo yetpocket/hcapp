@@ -1170,6 +1170,7 @@ impl AppWindow {
         if settings_changed {
             let changed = self.refresh_option_projection();
             self.apply_look(window, cx);
+            self.sync_mosh_transports(cx);
             if changed {
                 self.reset_divider_interaction();
                 self.sync(window, cx);
@@ -1888,8 +1889,9 @@ impl AppWindow {
             let rec = self.live.get(&address);
             let dim = |k: &str, d: u64| rec.and_then(|r| r.get(k)).and_then(Value::as_u64).unwrap_or(d) as u16;
             let size_hint = (dim("cols", 120), dim("rows", 40));
+            let mosh_target = self.mosh_target_for_address(&address);
             let view = cx.new(|cx| {
-                let mut view = TerminalView::attach(self.core.clone(), address.clone(), size_hint, cx);
+                let mut view = TerminalView::attach_with_mosh(self.core.clone(), address.clone(), mosh_target, size_hint, cx);
                 if !displayed.contains(&id) {
                     view.blur();
                 }
@@ -2587,6 +2589,7 @@ impl AppWindow {
                 slot.legacy_child_lifetime = crate::hc::legacy_child_lifetime(&machine["version"]);
                 slot.target = machine["target"].as_str().map(str::to_owned);
             }
+            self.sync_mosh_transports(cx);
             if self.model.spaces.iter().any(|s| s.machine.as_deref().is_some_and(|m| !states.contains_key(m))) {
                 let mut view = crate::mirror::View::capture(&self.model);
                 if let Some(saved) = &self.initial_view {
@@ -3098,11 +3101,38 @@ impl AppWindow {
         )
     }
 
+    /// Mosh target for a remote `herdr-core` terminal address (`"machine/t1"`), or `None` for local/SSH terminals.
+    fn mosh_target_for_address(&self, address: &str) -> Option<String> {
+        let (machine, _) = address.split_once('/')?;
+        self.mosh_target(machine)
+    }
+
+    /// True when `machine` is configured as Mosh without a registered `herdr-core` on that host.
+    /// Registered `herdr-core` machines keep spaces, agents, chat and files on the remote core
+    /// while their panes attach via `mosh` PTY (`hc attach`).
+    fn is_mosh_only_machine(&self, machine: &str) -> bool {
+        self.mosh_target(machine).is_some() && !self.documents.contains_key(machine)
+    }
+
+    /// Reconciles live terminal panes with per-machine SSH/Mosh preferences.
+    fn sync_mosh_transports(&mut self, cx: &mut Context<Self>) {
+        let updates: Vec<_> = self
+            .terms
+            .values()
+            .map(|t| (t.view.clone(), self.mosh_target_for_address(&t.address)))
+            .collect();
+        let core = self.core.clone();
+        for (view, target) in updates {
+            view.update(cx, |v, cx| v.set_mosh_target(target, core.clone(), cx));
+        }
+    }
+
     /// A space with its first tab and terminal, shown at once unless focus is false.
     /// `machine`: another machine (`hc machine ls`). Without `folder`, it starts in the
     /// focused pane's folder when that pane is on the same machine, else in that machine's home.
     fn new_space(&mut self, name: &str, folder: Option<String>, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, focus: bool, window: &Window) -> Result<Value, String> {
         if let Some(m) = machine.as_deref()
+            && self.is_mosh_only_machine(m)
             && let Some(target) = self.mosh_target(m)
         {
             let mut cmd = argv.filter(|a| !a.is_empty());
@@ -3534,7 +3564,7 @@ impl AppWindow {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" {
-                Self::arg(&args, "machine").filter(|m| !m.is_empty() && self.mosh_target(m).is_none())
+                Self::arg(&args, "machine").filter(|m| !m.is_empty() && !self.is_mosh_only_machine(m))
             }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
                 else { target.and_then(|s| s.machine.as_deref()) };
@@ -10566,5 +10596,46 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    #[test]
+    fn registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport() {
+        in_own_process("registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport_inner");
+    }
+
+    #[gpui::test]
+    fn registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport_inner(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("registered_hc_machine_with_mosh_uses_remote_core_and_mosh_transport_inner") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "mosh", "", json!({
+            "id": "main",
+            "type": "block",
+            "content": { "tab": "active" }
+        }));
+        cx.update(|_, cx| view.update(cx, |this, _| {
+            this.person.machines.insert(
+                "devbox".into(),
+                crate::settings::MachineConfig {
+                    connection: crate::settings::MachineConnection::Mosh,
+                    target: Some("devbox".into()),
+                },
+            );
+            this.person.machines.insert(
+                "vps".into(),
+                crate::settings::MachineConfig {
+                    connection: crate::settings::MachineConnection::Mosh,
+                    target: Some("me@vps:2222".into()),
+                },
+            );
+            // devbox is a registered herdr-core machine; vps is mosh-only.
+            this.documents.entry("devbox".into()).or_default().target = Some("devbox".into());
+
+            assert!(!this.is_mosh_only_machine("devbox"), "registered hc machine must keep spaces/agents on remote core");
+            assert!(this.is_mosh_only_machine("vps"), "unregistered mosh host stays mosh-only");
+            assert_eq!(this.mosh_target_for_address("devbox/t64").as_deref(), Some("devbox"));
+            assert_eq!(this.mosh_target_for_address("t23"), None);
+        }));
     }
 }

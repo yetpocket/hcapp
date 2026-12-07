@@ -1016,9 +1016,13 @@ What's about the user, never a look:
   Updating, resetting or re-syncing the layout keeps these settings.
 - `machines`: per-machine connection preferences keyed by machine name, e.g.
   `{ "vps": { "connection": "mosh", "target": "user@vps:2222" } }`.
-  `connection` is `"ssh"` (default, via herdr-core) or `"mosh"` (local terminal
-  running `mosh` over UDP). Managed by the SSH / Mosh selector in Add machine
-  and Settings → Machines; spaces opened on a `"mosh"` machine connect via `mosh`.
+  `connection` is `"ssh"` (default, via herdr-core) or `"mosh"`. Managed by the
+  SSH / Mosh selector in Add machine and Settings → Machines. For registered
+  `herdr-core` machines set to `"mosh"`, spaces, tabs, agents, chat and file
+  operations stay on that machine's `herdr-core` while interactive terminal
+  panes attach over `mosh` (`hc attach`) for seamless UDP sleep/network roaming
+  (falling back to SSH if `mosh` is unavailable). For mosh-only hosts without
+  `herdr-core`, spaces open a local `mosh` terminal.
 - `zoom` scales the whole app: terminals, mods, the layout's px sizes
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
