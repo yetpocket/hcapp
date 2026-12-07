@@ -1,7 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
-import { discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents } from "./external-agents.js";
+import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
+import { EXTERNAL_AGENT_KEY, discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents } from "./external-agents.js";
 
 function formatAgentPath(cwd, machine) {
   if (!cwd) return "";
@@ -105,7 +105,9 @@ function helperChoices() {
 }
 const saveHelperChoices = choices => localStorage.setItem("helpers.folded", JSON.stringify(choices));
 
+const EXTERNAL_KEY = typeof EXTERNAL_AGENT_KEY === "string" ? EXTERNAL_AGENT_KEY : "chat.externalAgent";
 const refreshTokenOf = () => (typeof externalAgentsRefreshToken === "function" ? externalAgentsRefreshToken() : 0);
+const clearExternalSelection = () => { if (typeof setShared === "function" && shared(EXTERNAL_KEY)) setShared(EXTERNAL_KEY, null); };
 const filterExternal = (list, all, raw) => (typeof filterExternalAgents === "function" ? filterExternalAgents(list, all, raw) : []);
 const discoverExternal = opts => (typeof discoverAllExternalAgents === "function" ? discoverAllExternalAgents(opts) : Promise.resolve([]));
 const extIcon = (provider, size) => (typeof externalAgentIcon === "function" ? externalAgentIcon(provider, size) : null);
@@ -176,17 +178,12 @@ export class AgentList {
     return filterExternal(this.externalAgents, terminals(), agents()).length;
   }
 
-  openTakeover(agent) {
-    openOverlay({
-      mod: "sheet-side",
-      kind: "dialog",
-      width: 460,
-      height: 290,
-      props: { dialog: "takeover", agent },
-    });
+  previewExternal(agent) {
+    if (typeof setShared === "function") setShared(EXTERNAL_KEY, agent);
+    run("layout.select", { stack: "work-mode", child: "chat" });
   }
 
-  externalRow(t, a) {
+  externalRow(t, a, selected = false) {
     const machineLabel = a.machine ?? "This computer";
     const pathText = formatAgentPath(a.cwd, a.machine);
     const word = { blocked: "等待确认", working: "运行中", idle: "空闲" }[a.status] ?? a.status;
@@ -194,24 +191,20 @@ export class AgentList {
       `终端 Agent · ${word} · ${machineLabel}`,
       `PID ${a.pid} · Session ${a.sessionId.slice(0, 8)}`,
       a.cwd || pathText,
-      "点击接管并在 Herdr 中重新打开",
+      "点击查看会话内容并可接管到 Herdr",
     ].filter(Boolean).join("\n");
     return v_flex().id(`external-agent-${a.key}`).h(pathText ? 42 : 30).px(8).gap(1).rounded(7).flex_none().justify_center()
+      .when(selected, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
       .tooltip(tip)
-      .on_click(() => this.openTakeover(a))
+      .on_click(() => this.previewExternal(a))
       .child(h_flex().gap(7).items_center()
         .when(Boolean(extIcon(a.provider, 15)), el => el.child(extIcon(a.provider, 15)))
-        .child(div().id(`external-name-${a.key}`).flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
+        .child(div().id(`external-name-${a.key}`).flex_1().min_w(0).truncate()
+          .when(selected, el => el.font_medium())
+          .text_color(t.foreground).child(a.title))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(machineLabel))
-        .child(mark(t, a.status, true))
-        .child(h_flex().id(`external-takeover-${a.key}`).h(20).px(7).flex_none().items_center().justify_center()
-          .rounded(5).border_1().border_color(t.input).bg(t.raised)
-          .text_size(11).font_medium().text_color(t.foreground)
-          .hover(s => s.bg(t.selected)).cursor_pointer()
-          .tooltip("安全停止原终端进程并在 Herdr 中重新打开")
-          .on_click((_e, cx) => { cx.stop_propagation(); this.openTakeover(a); })
-          .child("接管")))
+        .child(mark(t, a.status, true)))
       .when(Boolean(pathText), el => el.child(
         div().id(`external-path-${a.key}`).pl(22).min_w(0).truncate().text_size(11).text_color(t.dim).child(pathText),
       ));
@@ -346,8 +339,9 @@ export class AgentList {
       [a.space_name, title].filter(Boolean).join(" · "),
       cwd || pathText,
     ].filter(Boolean).join("\n");
+    const focusedRow = a.focused && !shared(EXTERNAL_KEY);
     return v_flex().id(`agent-${a.address}`).h(pathText ? 42 : 30).px(8).gap(1).rounded(7).flex_none().justify_center()
-      .when(a.focused, el => el.bg(t.selected))
+      .when(focusedRow, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
       .tooltip(tip)
       .on_hover((over, cx) => {
@@ -355,7 +349,7 @@ export class AgentList {
         else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => { clearExternalSelection(); run("pane.focus", { pane: a.pane }); })
       // Right-click: the row's menu (its note, its pin).
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "agent", target: { terminal: a.address } } }); })
       .child(h_flex().gap(7).items_center()
@@ -403,7 +397,7 @@ export class AgentList {
     const pic = appIcon(k.program, 14, t);
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-      .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
+      .on_click(() => { clearExternalSelection(); run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }); })
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
@@ -486,6 +480,7 @@ export class AgentList {
     const pinned = top.filter(item => item.agent.pinned);
     const rest = top.filter(item => !item.agent.pinned);
 
+    const selectedExtKey = shared(EXTERNAL_KEY)?.key ?? null;
     const external = filterExternal(this.externalAgents, all, rawList);
 
     const ordered = [...pinned, ...rest];
@@ -493,14 +488,14 @@ export class AgentList {
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return [
       ...ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
-        .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-        .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
+        .rounded(6).flex_none().items_center().when(a.focused && !selectedExtKey, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => { clearExternalSelection(); run("pane.focus", { pane: a.pane }); })
         .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
         .child(mark(t, shownStatus(a), true)))),
       ...external.map(a => h_flex().flex_none().justify_center().child(h_flex().id(`external-agent-${a.key}`).w(36).h(26).px(1).gap(3)
-        .rounded(6).flex_none().items_center().hover(s => s.bg(t.hover)).cursor_pointer()
-        .tooltip(`${a.title} · ${a.machine ?? "This computer"} · 点击接管`)
-        .on_click(() => this.openTakeover(a))
+        .rounded(6).flex_none().items_center().when(selectedExtKey === a.key, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+        .tooltip(`${a.title} · ${a.machine ?? "This computer"} · 点击查看`)
+        .on_click(() => this.previewExternal(a))
         .child(h_flex().flex_1().min_w(0).justify_end().child(extIcon(a.provider, 15)))
         .child(mark(t, a.status, true)))),
     ];
@@ -566,6 +561,6 @@ export class AgentList {
       })
       .child(div().flex_1())
       .child(svg(`mods/workspace-chrome/chevron-${this.externalOpen ? "down" : "right"}.svg`).size(13).text_color(t.dim));
-    return [...managedRows, extHeader, ...(this.externalOpen ? external.map(a => this.externalRow(t, a)) : [])];
+    return [...managedRows, extHeader, ...(this.externalOpen ? external.map(a => this.externalRow(t, a, selectedExtKey === a.key)) : [])];
   }
 }

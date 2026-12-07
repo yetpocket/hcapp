@@ -1524,8 +1524,49 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(tree.contains("agent-section-external"), "{tree}");
     assert!(tree.contains("终端 Agent"), "{tree}");
     assert!(tree.contains("hc-android Moshi 移植"), "{tree}");
-    assert!(tree.contains("external-takeover-devbox:claude:0313f54a:785364"), "{tree}");
-    assert!(tree.contains("接管"), "{tree}");
+    assert!(tree.contains("external-agent-devbox:claude:0313f54a:785364"), "{tree}");
+
+    // Selecting an external terminal agent renders its transcript and bottom Takeover bar in Chat.
+    let mut chat_values = fixture(true, props(), updates("current", "current"));
+    chat_values.insert("sharedState".into(), json!({
+        "chat.externalAgent": {
+            "key": "devbox:claude:0313f54a:785364",
+            "provider": "claude",
+            "machine": "devbox",
+            "pid": 785364,
+            "procStart": "18621612",
+            "sessionId": "0313f54a-85b3-4aef-b41f-5a6943bc799c",
+            "cwd": "/data00/codes/hc-android",
+            "title": "hc-android Moshi 移植",
+            "status": "idle",
+            "flags": ["--dangerously-skip-permissions"]
+        }
+    }));
+    let chat_setup = r#"
+        this.externalSync.set("devbox:claude:0313f54a:785364", {
+            provider: "claude",
+            filePath: "/root/.claude/projects/-data00-codes-hc-android/0313f54a.jsonl",
+            byteOffset: 100,
+            hasLoaded: true,
+            loadFailed: false,
+            inFlight: false,
+            lastPollAt: Date.now(),
+            transcript: {
+                model: "cjadk/gemini-4-neon",
+                messages: [
+                    { id: "u1", role: "user", text: "你好", attachments: [], at: 1700000000000 },
+                    { id: "a1", role: "assistant", text: "你好！有什么可以帮你的吗？", work: [], streaming: false, at: 1700000001000 }
+                ]
+            }
+        });
+    "#;
+    let chat_tree = describe_with_values(cx, &staged, "mods/chat", chat_values, Some(chat_setup)).unwrap();
+    assert!(chat_tree.contains("chat-external-header"), "{chat_tree}");
+    assert!(chat_tree.contains("你好！有什么可以帮你的吗？"), "{chat_tree}");
+    assert!(chat_tree.contains("chat-external-takeover-bar"), "{chat_tree}");
+    assert!(chat_tree.contains("chat-external-takeover"), "{chat_tree}");
+    assert!(chat_tree.contains("在外部终端中的 Claude Code"), "{chat_tree}");
+    assert!(chat_tree.contains("接管"), "{chat_tree}");
 
     let dialog_props = json!({
         "dialog": "takeover",

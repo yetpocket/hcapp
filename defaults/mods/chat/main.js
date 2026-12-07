@@ -6,7 +6,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   spaces, panes, terminals, agents, focused, home, checking, theme, settings, window, run, exec, hc,
-  shared, setShared,
+  shared, setShared, openOverlay,
   readTextFile, knownAgents, pickFiles, pasteClipboard, stageImage, streamStart, streamNext, streamStop,
   nextCommand, notify,
 } from "herdr";
@@ -128,6 +128,9 @@ export default class Chat extends View {
     this.remoteHomes = new Map(); // machine -> remote $HOME
     this.activeStreams = new Map(); // threadId -> streamId (fallback when no terminal)
     this.termSync = new Map(); // terminalId -> live transcript & screen sync state
+    this.externalSync = new Map(); // externalAgent.key -> live transcript sync state
+    this.lastExternalKey = null;
+    this.externalScopeAnchor = null;
     this.lastTermSignal = ""; // detects turn/status/terminal changes for immediate refresh
     this.preloadingTranscript = false;
     this.expandedWork = new Set(); // messageId -> expanded
@@ -219,6 +222,11 @@ export default class Chat extends View {
     cx.timer.every(900, cx => {
       if (!window()?.visible) return;
       const ctx = this.currentContext();
+      const ext = this.activeExternalAgent(ctx);
+      if (ext) {
+        this.pollExternalAgent(cx, ext, false);
+        return;
+      }
       const sync = this.termSync.get(ctx.terminalId);
       this.pollActiveTerminal(cx);
       if (!ctx.terminalId || sync?.hasLoaded || sync?.loadFailed) {
@@ -2149,9 +2157,280 @@ export default class Chat extends View {
                 .child(svg("mods/chat/arrow-up.svg").size(15)))))));
   }
 
+  activeExternalAgent(ctx = null) {
+    const ext = shared("chat.externalAgent");
+    if (!ext || typeof ext !== "object" || !ext.key || !ext.sessionId) {
+      this.lastExternalKey = null;
+      this.externalScopeAnchor = null;
+      return null;
+    }
+    if (this.lastExternalKey !== ext.key) {
+      this.lastExternalKey = ext.key;
+      this.externalScopeAnchor = ctx?.scopeKey ?? null;
+      this.timeline = { following: true, lastOffset: null };
+      this.shouldScrollBottom = true;
+    } else if (ctx && this.externalScopeAnchor && ctx.scopeKey !== this.externalScopeAnchor) {
+      // User switched to a different hc tab/space: exit external preview.
+      this.lastExternalKey = null;
+      this.externalScopeAnchor = null;
+      setShared("chat.externalAgent", null);
+      return null;
+    }
+    return ext;
+  }
+
+  pollExternalAgent(cx, ext, force = false) {
+    if (!ext?.key || !ext?.pid) return;
+    let sync = this.externalSync.get(ext.key);
+    if (!sync) {
+      sync = {
+        provider: ext.provider || "claude",
+        filePath: ext.transcriptPath || "",
+        byteOffset: 0,
+        transcript: null,
+        inFlight: false,
+        lastPollAt: 0,
+        hasLoaded: false,
+        loadFailed: false,
+      };
+      this.externalSync.set(ext.key, sync);
+    }
+    if (sync.inFlight) return;
+    const now = Date.now();
+    const minInterval = ext.status === "working" ? 900 : 2000;
+    if (!force && sync.hasLoaded && now - sync.lastPollAt < minInterval) return;
+
+    sync.inFlight = true;
+    sync.lastPollAt = now;
+    const machine = ext.machine ?? null;
+    const cwd = ext.cwd ?? "";
+    const providerHint = ext.provider || "claude";
+
+    cx.spawn(async cx => {
+      let changed = false;
+      try {
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(ext.pid), cwd, sync.filePath, String(sync.byteOffset), providerHint],
+          { on: machine, timeout: 8000 },
+        );
+        if (r.code !== 0) {
+          sync.loadFailed = true;
+          changed = true;
+          return;
+        }
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+        const [kind, provider, _sid, sizeStr, filePath] = header.split("\t");
+        if (kind === "FULL" || kind === "DELTA") {
+          const prov = provider || providerHint;
+          sync.provider = prov;
+          if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
+            sync.transcript = createTranscriptState(prov);
+          }
+          sync.filePath = filePath;
+          sync.byteOffset = Number(sizeStr) || 0;
+          const chunk = (sync.transcript.pendingLine ?? "") + body;
+          const newline = chunk.lastIndexOf("\n");
+          sync.transcript.pendingLine = chunk.slice(newline + 1);
+          const complete = chunk.slice(0, newline + 1);
+          const parsedChanged = prov === "codex"
+            ? appendCodexTranscriptLines(sync.transcript, complete)
+            : appendClaudeTranscriptLines(sync.transcript, complete);
+          if (parsedChanged || kind === "FULL") {
+            changed = true;
+            if (this.lastExternalKey === ext.key) this.shouldScrollBottom = true;
+          }
+          sync.hasLoaded = true;
+          sync.loadFailed = false;
+        } else if (kind === "UNCHANGED" || kind === "WAITING" || kind === "NONE") {
+          if (!sync.hasLoaded) {
+            sync.hasLoaded = true;
+            changed = true;
+          }
+          sync.loadFailed = false;
+        } else {
+          sync.loadFailed = true;
+          changed = true;
+        }
+      } catch {
+        sync.loadFailed = true;
+        changed = true;
+      } finally {
+        sync.inFlight = false;
+        if (changed) cx.notify();
+      }
+    });
+  }
+
+  openExternalTakeover(ext) {
+    if (!ext || typeof openOverlay !== "function") return;
+    openOverlay({
+      mod: "sheet-side",
+      kind: "dialog",
+      width: 460,
+      height: 290,
+      props: { dialog: "takeover", agent: ext },
+    });
+  }
+
+  externalModelLabel(ext, sync) {
+    const live = sync?.transcript?.modelSelection || sync?.transcript?.model;
+    if (live) return live;
+    const flags = Array.isArray(ext?.flags) ? ext.flags : [];
+    for (let i = 0; i < flags.length; i++) {
+      if ((flags[i] === "--model" || flags[i] === "-m") && flags[i + 1]) return flags[i + 1];
+    }
+    return ext?.provider === "codex" ? "Codex" : "Claude Code";
+  }
+
+  formatExternalPath(cwd, machine) {
+    if (!cwd) return "";
+    const norm = cwd.replace(/\\/g, "/");
+    const baseHome = machine
+      ? shared("machines.homes")?.[machine]
+      : (typeof home === "function" ? home() : "");
+    const h = (baseHome ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (h && norm === h) return "~";
+    if (h && norm.startsWith(h + "/")) return "~" + norm.slice(h.length);
+    return norm;
+  }
+
+  renderExternalHeader(t, ext, sync, cx) {
+    const machineLabel = ext.machine ?? "This computer";
+    const pathText = this.formatExternalPath(ext.cwd, ext.machine);
+    const status = ext.status === "working"
+      ? { kind: "working", label: "Working" }
+      : ext.status === "blocked"
+        ? { kind: "blocked", label: "Needs you" }
+        : null;
+    return h_flex().id("chat-external-header").h(36).px(16).gap(8).flex_none().items_center()
+      .border_b(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().text_size(12.5)
+        .child(providerIcon(ext.provider, 14, t.muted))
+        .child(div().flex_none().font_medium().text_color(t.muted).child(machineLabel))
+        .child(div().flex_none().text_color(t.dim).child("/"))
+        .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(ext.title || "外部终端会话"))
+        .when(Boolean(pathText), el => el.child(
+          div().flex_none().ml(4).px(6).h(19).flex().items_center().rounded(5)
+            .bg(t.raised).text_size(11).text_color(t.dim).child(pathText),
+        )))
+      .child(h_flex().gap(6).flex_none().items_center()
+        .when(status !== null, el => el.child(this.renderStatusPill(t, status)))
+        .child(div().id("chat-external-refresh").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+          .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("刷新会话内容")
+          .on_click((_e, cx) => this.pollExternalAgent(cx, ext, true))
+          .child(svg("mods/chat/refresh.svg").size(13))));
+  }
+
+  renderExternalTakeoverFooter(t, ext, sync) {
+    const providerLabel = ext.provider === "codex" ? "Codex" : "Claude Code";
+    const machineLabel = ext.machine ?? "This computer";
+    const pathText = this.formatExternalPath(ext.cwd, ext.machine);
+    const modelLabel = this.externalModelLabel(ext, sync);
+    const inTerminalText = `在外部终端中的 ${providerLabel}`;
+
+    return v_flex().id("chat-external-footer").w_full().px(20).pt(8).pb(16).flex_none().items_center().gap(6)
+      // Persona-style takeover action bar directly above the muted composer
+      .child(h_flex().id("chat-external-takeover-bar").w_full().max_w(780).px(4).items_center().justify_between().gap(10)
+        .child(h_flex().gap(6).items_center().text_size(12.5).text_color(t.muted)
+          .child(div().child(inTerminalText))
+          .child(div().text_color(t.dim).child(`· ${machineLabel}`)))
+        .child(h_flex().id("chat-external-takeover").h(28).px(14).items_center().justify_center().rounded(8)
+          .bg(t.raised).border(1).border_color(t.input)
+          .text_size(12.5).font_medium().text_color(t.foreground)
+          .cursor_pointer().hover(s => s.bg(t.selected))
+          .tooltip("安全停止原终端进程并在 Herdr 中继续此会话")
+          .on_click(() => this.openExternalTakeover(ext))
+          .child("接管")))
+      // Muted read-only composer preview matching Persona's bottom box
+      .child(v_flex().id("chat-external-composer").w_full().max_w(780).px(14).pt(12).pb(10).gap(10)
+        .rounded(14).bg(t.surface).border(1).border_color(t.border).cursor_pointer()
+        .hover(s => s.border_color(t.input))
+        .on_click(() => this.openExternalTakeover(ext))
+        .child(div().text_size(13.5).text_color(t.dim).child("接管后即可在此继续对话…"))
+        .child(h_flex().items_center().justify_between().gap(8)
+          .child(div().text_size(11.5).text_color(t.dim).truncate().child(`${pathText} · PID ${ext.pid}`))
+          .child(h_flex().gap(8).items_center()
+            .child(h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
+              .child(providerIcon(ext.provider, 14, t.muted))
+              .child(div().max_w(220).truncate().child(modelLabel)))
+            .child(div().size(28).rounded_full().flex().items_center().justify_center()
+              .bg(t.raised).text_color(t.dim)
+              .child(svg("mods/chat/arrow-up.svg").size(14))))))
+      .child(h_flex().w_full().max_w(780).px(4).gap(8).items_center().text_size(11).text_color(t.dim)
+        .child(div().truncate().child(pathText || ext.cwd))
+        .child(div().child("·"))
+        .child(div().child(inTerminalText)));
+  }
+
+  renderExternalView(t, ext, cx) {
+    if (!checking()) {
+      this.pollExternalAgent(cx, ext, false);
+    }
+    const sync = this.externalSync.get(ext.key) ?? null;
+    const messages = sync?.transcript?.messages ?? [];
+    const loading = !sync?.hasLoaded && messages.length === 0
+      ? (sync?.loadFailed ? "retrying" : "loading")
+      : null;
+    const previewThread = {
+      id: `ext-${ext.key}`,
+      provider: ext.provider || "claude",
+      title: ext.title,
+    };
+
+    const content = this.timelineScroll.content_size();
+    const viewport = this.timelineScroll.viewport_size();
+    const step = timelineScrollStep(this.timeline, {
+      force: this.shouldScrollBottom,
+      measurable: content.height > 0 && viewport.height > 0,
+      offset: this.timelineScroll.offset().y,
+      contentHeight: content.height,
+      viewportHeight: viewport.height,
+    });
+    this.timeline = { following: step.following, lastOffset: step.lastOffset };
+    this.shouldScrollBottom = false;
+    if (step.follow && messages.length > 0) {
+      this.timelineScroll.scroll_to_item(messages.length - 1);
+    }
+
+    const startLabel = `在 ${this.formatExternalPath(ext.cwd, ext.machine) || ext.cwd} 开始`;
+
+    return v_flex().id("chat-root").size_full().bg(t.background).text_color(t.foreground)
+      .track_focus(this.handle)
+      .child(this.renderExternalHeader(t, ext, sync, cx))
+      .child(div().relative().flex_1().min_h(0).w_full()
+        .child(v_flex().id("chat-timeline").size_full().px(20).py(12).items_center()
+          .overflow_y_scroll().track_scroll(this.timelineScroll)
+          .when(Boolean(loading), el => el.child(this.renderTerminalLoading(t, loading)))
+          .when(!loading && messages.length === 0, el => el.child(
+            v_flex().flex_1().w_full().max_w(780).items_center().justify_center().py(32).gap(8)
+              .child(providerIcon(ext.provider, 24, t.muted))
+              .child(div().text_size(13).text_color(t.muted).child("该外部终端会话暂无可展示的对话记录"))
+              .child(div().text_size(12).text_color(t.dim).child("点击下方「接管」可在 Herdr 中直接打开并继续对话")),
+          ))
+          .when(messages.length > 0, el => el
+            .child(div().w_full().max_w(780).pb(8).text_center().text_size(11.5).text_color(t.dim).child(startLabel))
+            .children(
+              messages.map((msg, idx) =>
+                div().id(`row-${msg.id}`).w_full().max_w(780)
+                  .child(this.renderMessage(t, msg, previewThread, messages, idx, true)),
+              ),
+            )))
+        .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8)))
+      .child(this.renderExternalTakeoverFooter(t, ext, sync));
+  }
+
   render(cx) {
     const t = theme();
     const ctx = this.currentContext();
+    const ext = this.activeExternalAgent(ctx);
+    if (ext) {
+      return this.renderExternalView(t, ext, cx);
+    }
     this.syncScope(ctx);
     const termInfo = this.getTerminalInfo(ctx.terminalId);
     if (!checking()) {
