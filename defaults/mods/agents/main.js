@@ -222,9 +222,16 @@ export default class Agents extends View {
     const sort = sortOf();
     let list = agents();
     // Chat reports a sent turn before the agent reports `working` (shared
-    // `chat.working`, keyed by terminal address).
+    // `chat.working`, keyed by terminal address -> epoch ms). Bound by a TTL
+    // and never override `done` or `blocked`.
     const hints = shared("chat.working");
-    const chatWorking = (a) => Boolean(hints && typeof hints === "object" && hints[a.address]);
+    const chatWorking = (a) => {
+      if (a.status === "done" || a.status === "blocked") return false;
+      const ts = hints && typeof hints === "object" ? hints[a.address] : null;
+      if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return false;
+      if (ts >= 1e12 && Date.now() - ts >= 20000) return false;
+      return true;
+    };
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     this.migratePins(all);

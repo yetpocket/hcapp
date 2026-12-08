@@ -893,6 +893,9 @@ export class NewAgentDialog {
           .child(v_flex().id("na-composer").rounded(10).border_1()
             .border_color(this.dragging || this.promptFocused ? t.accent : t.input)
             .bg(t.background)
+            // Keep wheel scrolling inside the prompt composer from bubbling into `#na-body`
+            // even after the textarea reaches its top or bottom boundary.
+            .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
             .on_drop((e, cx) => {
               this.dragging = false;
               if (e?.paths?.length) this.addAttachments(e.paths);

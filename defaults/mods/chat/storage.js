@@ -3,9 +3,11 @@
 const THREADS_KEY = "chat.threads.v1";
 const ACTIVE_KEY = "chat.active.v1";
 const PREFS_KEY = "chat.prefs.v1";
+const STASH_KEY = "chat.stash.v1";
 const MAX_THREADS_PER_SCOPE = 25;
 const MAX_TOTAL_THREADS = 200;
 const MAX_MESSAGES_PER_THREAD = 120;
+const MAX_STASH_PER_SCOPE = 15;
 
 export function threadScopeKey(thread) {
   if (thread?.scopeKey) return thread.scopeKey;
@@ -82,12 +84,50 @@ export function saveThreads(threads) {
                 detail: typeof w.detail === "string" ? w.detail.slice(0, 800) : "",
                 output: typeof w.output === "string" ? w.output.slice(0, 800) : "",
                 status: w.status === "running" ? "done" : w.status,
+                ...(w.toolCategory ? { toolCategory: w.toolCategory } : {}),
+                ...(w.filePath ? { filePath: w.filePath } : {}),
+                ...(w.command ? { command: String(w.command).slice(0, 400) } : {}),
+                ...(w.diff ? { diff: { added: w.diff.added, removed: w.diff.removed, preview: String(w.diff.preview ?? "").slice(0, 800) } } : {}),
               }))
             : undefined,
+          ...(m.proposedPlan ? { proposedPlan: { title: String(m.proposedPlan.title ?? "").slice(0, 120), markdown: String(m.proposedPlan.markdown ?? "").slice(0, 12000) } } : {}),
+          ...(m.checkpoint && m.checkpoint.head ? { checkpoint: { head: m.checkpoint.head, stashRef: m.checkpoint.stashRef ?? null, cwd: m.checkpoint.cwd ?? "", at: m.checkpoint.at ?? 0 } } : {}),
         })),
       });
     }
     localStorage.setItem(THREADS_KEY, JSON.stringify(kept));
+  } catch {}
+}
+
+export function loadStash() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STASH_KEY) ?? "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const out = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (Array.isArray(v)) {
+          out[k] = v.filter(item => item && typeof item === "object" && typeof item.id === "string").slice(0, MAX_STASH_PER_SCOPE);
+        }
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+
+export function saveStash(stashMap) {
+  try {
+    const obj = {};
+    if (stashMap instanceof Map) {
+      for (const [k, v] of stashMap.entries()) {
+        if (Array.isArray(v) && v.length) obj[k] = v.slice(0, MAX_STASH_PER_SCOPE);
+      }
+    } else if (stashMap && typeof stashMap === "object") {
+      for (const [k, v] of Object.entries(stashMap)) {
+        if (Array.isArray(v) && v.length) obj[k] = v.slice(0, MAX_STASH_PER_SCOPE);
+      }
+    }
+    localStorage.setItem(STASH_KEY, JSON.stringify(obj));
   } catch {}
 }
 

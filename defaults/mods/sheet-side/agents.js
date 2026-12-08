@@ -178,10 +178,16 @@ function age(ms) {
 }
 
 // Chat reports a sent turn before the agent reports `working` (shared
-// `chat.working`, keyed by terminal address). The row spins from the send.
-function chatWorking(address) {
+// `chat.working`, keyed by terminal address -> epoch ms). Bounded by a short
+// TTL so a missed clear or app restart can never trap an idle agent in Working.
+const CHAT_WORKING_TTL_MS = 20000;
+function chatWorking(address, status) {
+  if (status === "done" || status === "blocked") return false;
   const hints = shared("chat.working");
-  return Boolean(hints && typeof hints === "object" && hints[address]);
+  const ts = hints && typeof hints === "object" ? hints[address] : null;
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return false;
+  if (ts >= 1e12 && Date.now() - ts >= CHAT_WORKING_TTL_MS) return false;
+  return true;
 }
 
 function appIcon(program, size, t) {
@@ -448,9 +454,15 @@ export class AgentList {
     openOverlay({ mod: "agent-note", kind: "dialog", width: 440, props: { terminal: address } });
   }
 
-  // Permanently closes a Done or Idle agent's pane (ending its terminal, and its tab or space if sole).
+  // Permanently closes a Working, Done, or Idle agent's pane (ending its terminal, and its tab or space if sole).
   remove(agent, cx) {
     if (this.hovered === agent.address) this.hovered = null;
+    const hints = shared("chat.working");
+    if (hints && typeof hints === "object" && agent.address in hints && typeof setShared === "function") {
+      const next = { ...hints };
+      delete next[agent.address];
+      setShared("chat.working", next);
+    }
     if (agent.pane) run("pane.close", { pane: agent.pane });
     else run("terminal.kill", { terminal: agent.address });
     cx.notify();
@@ -602,12 +614,12 @@ export class AgentList {
     const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
     const status = a => {
-      if (a.status !== "working" && chatWorking(a.address)) return "working";
+      if (a.status !== "working" && chatWorking(a.address, a.status)) return "working";
       return [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
         .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
     };
     // The row's own mark follows the same hint (a helper's work is not this row's).
-    const shownStatus = a => (a.status !== "working" && chatWorking(a.address) ? "working" : a.status);
+    const shownStatus = a => (a.status !== "working" && chatWorking(a.address, a.status) ? "working" : a.status);
     const now = Date.now();
     this.track(list, now);
     const at = a => Math.max(this.changed[a.address]?.at ?? 0, a.since ?? 0);
@@ -684,7 +696,7 @@ export class AgentList {
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
-        const removableSection = state === "idle" || state === "done" ? state : null;
+        const removableSection = state === "idle" || state === "done" || state === "working" ? state : null;
         const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection, shownStatus(a), maxPathChars);
         return [row,
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];

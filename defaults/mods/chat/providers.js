@@ -35,7 +35,131 @@ export function formatEffort(effort) {
 }
 
 export function stripAnsi(text) {
-  return String(text ?? "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  return String(text ?? "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "");
+}
+
+export function classifyProviderError(raw) {
+  const s = stripAnsi(raw).toLowerCase();
+  if (!s) return "generic";
+  if (
+    /usage[_ -]?limit|rate[_ -]?limit|too many requests|429|quota exceeded|out of (?:extra )?usage|hit your .*limit|credit balance is too low/.test(s)
+  ) {
+    return "usage_limit";
+  }
+  if (/missing environment variable|api[_ -]?key.*(?:missing|not set|required)|env.*not set/.test(s)) {
+    return "missing_env";
+  }
+  if (/401|unauthorized|authentication failed|invalid api key|oauth.*expired|token expired|not logged in|please log in/.test(s)) {
+    return "auth";
+  }
+  if (/econnrefused|enotfound|etimedout|network error|connection refused|timed out|502|503|504/.test(s)) {
+    return "network";
+  }
+  return "generic";
+}
+
+export function parseModelContextTag(model) {
+  const m = String(model ?? "").toLowerCase();
+  const tag = m.match(/\[(\d+(?:\.\d+)?)\s*([km])\]/);
+  if (!tag) return null;
+  const num = Number.parseFloat(tag[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.round(num * (tag[2] === "m" ? 1_000_000 : 1_000));
+}
+
+export function estimateContextLimit(model) {
+  const m = String(model ?? "").toLowerCase();
+  if (!m) return 200_000;
+  const tagged = parseModelContextTag(m);
+  if (tagged) return tagged;
+  if (/\b1m\b|gemini-(?:1\.5|[234])|deepseek-v4|gpt-6|seed-code/.test(m)) return 1_000_000;
+  if (/gpt-5|codex|o3|o4/.test(m)) return 272_000;
+  if (/claude/.test(m)) return 200_000;
+  if (/deepseek/.test(m)) return 128_000;
+  return 200_000;
+}
+
+export function categorizeToolName(name) {
+  const n = String(name ?? "").toLowerCase();
+  if (!n) return "tool";
+  if (n === "bash" || n === "shell" || n === "command_execution" || n === "exec_command" || n === "shell_command") {
+    return "command";
+  }
+  if (
+    n === "edit" || n === "multiedit" || n === "write" || n === "notebookedit" ||
+    n === "file_change" || n === "apply_patch" || n === "str_replace_editor"
+  ) {
+    return "file-change";
+  }
+  if (n === "read" || n === "file_read" || n === "view_file") {
+    return "file-read";
+  }
+  if (n === "grep" || n === "glob" || n === "websearch" || n === "webfetch" || n === "web_search" || n === "file_search") {
+    return "search";
+  }
+  if (n === "todowrite" || n === "taskcreate" || n === "taskupdate" || n === "update_plan" || n === "exitplanmode") {
+    return "plan";
+  }
+  if (n === "askuserquestion") {
+    return "question";
+  }
+  return "tool";
+}
+
+export function computeDiffSummary(oldStr, newStr, maxLines = 18) {
+  const oldLines = oldStr === null || oldStr === undefined || oldStr === "" ? [] : String(oldStr).split(/\r?\n/);
+  const newLines = newStr === null || newStr === undefined || newStr === "" ? [] : String(newStr).split(/\r?\n/);
+  if (!oldLines.length && !newLines.length) return null;
+
+  // Trim shared prefix/suffix for concise diff hunks.
+  let start = 0;
+  while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
+    start++;
+  }
+  let endOld = oldLines.length - 1;
+  let endNew = newLines.length - 1;
+  while (endOld >= start && endNew >= start && oldLines[endOld] === newLines[endNew]) {
+    endOld--;
+    endNew--;
+  }
+  const removedLines = oldLines.slice(start, endOld + 1);
+  const addedLines = newLines.slice(start, endNew + 1);
+  const removed = removedLines.length;
+  const added = addedLines.length;
+  if (!added && !removed) return null;
+
+  const previewLines = [];
+  const half = Math.max(4, Math.floor(maxLines / 2));
+  for (const line of removedLines.slice(0, half)) {
+    previewLines.push(`- ${line}`);
+  }
+  if (removedLines.length > half) {
+    previewLines.push(`… (-${removedLines.length - half} more lines)`);
+  }
+  for (const line of addedLines.slice(0, maxLines - previewLines.length)) {
+    previewLines.push(`+ ${line}`);
+  }
+  if (addedLines.length > Math.max(0, maxLines - Math.min(removedLines.length, half))) {
+    const shownAdded = Math.max(0, maxLines - previewLines.length);
+    const remaining = addedLines.length - Math.min(addedLines.length, maxLines - Math.min(removedLines.length, half));
+    if (remaining > 0 && shownAdded === 0) {
+      previewLines.push(`… (+${remaining} more lines)`);
+    }
+  }
+  return { added, removed, preview: previewLines.slice(0, maxLines + 2).join("\n") };
+}
+
+export function extractProposedPlan(text) {
+  const s = String(text ?? "");
+  const match = s.match(/<proposed_plan>([\s\S]*?)<\/proposed_plan>/i);
+  if (!match) return null;
+  const markdown = match[1].trim();
+  if (!markdown) return null;
+  const stripped = s.replace(match[0], "").trim();
+  return { markdown, stripped };
 }
 
 const ENV_MODEL_KEYS = [
@@ -51,24 +175,27 @@ export function parseClaudeSettings(raw, extraRaws = []) {
   const raws = (Array.isArray(raw) ? raw : [raw, ...(Array.isArray(extraRaws) ? extraRaws : [])])
     .filter(r => typeof r === "string" && r.trim());
   if (!raws.length) {
-    return { defaultModel: "", defaultMode: "", defaultEffort: "", hasExplicitList: false, models: [] };
+    return { defaultModel: "", defaultMode: "", defaultEffort: "", maxContextTokens: null, hasExplicitList: false, models: [] };
   }
   let defaultModel = "";
   let defaultMode = "";
   let defaultEffort = "";
+  let maxContextTokens = null;
   let hasExplicitList = false;
   const models = [];
   const seen = new Set();
-  const push = (id, label, description = "") => {
+  const push = (id, label, description = "", contextWindow = null) => {
     if (typeof id !== "string" || !id.trim() || seen.has(id.trim())) return;
     const cleanId = id.trim();
     seen.add(cleanId);
+    const taggedCtx = parseModelContextTag(cleanId);
     models.push({
       id: cleanId,
       label: (typeof label === "string" && label.trim()) || cleanId,
       description: typeof description === "string" ? description.trim() : "",
       efforts: DEFAULT_EFFORTS,
       defaultEffort: "high",
+      ...(contextWindow || taggedCtx ? { contextWindow: contextWindow || taggedCtx } : {}),
     });
   };
   const pushList = (list) => {
@@ -76,7 +203,8 @@ export function parseClaudeSettings(raw, extraRaws = []) {
     for (const item of list) {
       if (typeof item === "string") push(item, item);
       else if (item && typeof item === "object") {
-        push(item.model ?? item.id ?? item.slug, item.label ?? item.name ?? item.display_name ?? item.model ?? item.id, item.description);
+        const cw = Number(item.contextWindow ?? item.context_window ?? item.maxContextTokens ?? 0) || null;
+        push(item.model ?? item.id ?? item.slug, item.label ?? item.name ?? item.display_name ?? item.model ?? item.id, item.description, cw);
       }
     }
   };
@@ -114,6 +242,8 @@ export function parseClaudeSettings(raw, extraRaws = []) {
       }
     }
     if (data.env && typeof data.env === "object") {
+      const envMax = Number(data.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS || data.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || 0);
+      if (Number.isFinite(envMax) && envMax > 0) maxContextTokens = Math.round(envMax);
       for (const [envKey, desc] of ENV_MODEL_KEYS) {
         const val = data.env[envKey];
         if (typeof val === "string" && val.trim()) push(val, val, desc);
@@ -123,7 +253,7 @@ export function parseClaudeSettings(raw, extraRaws = []) {
   if (defaultModel && !seen.has(defaultModel)) {
     push(defaultModel, defaultModel);
   }
-  return { defaultModel, defaultMode, defaultEffort, hasExplicitList, models };
+  return { defaultModel, defaultMode, defaultEffort, maxContextTokens, hasExplicitList, models };
 }
 
 export function parseCodexToml(raw) {
@@ -171,12 +301,14 @@ export function parseCodexCatalog(raw) {
             .map(e => (typeof e === "string" ? e : e?.effort))
             .filter(e => typeof e === "string" && e.trim())
         : DEFAULT_EFFORTS;
+      const cw = Number(item.context_window ?? item.max_context_tokens ?? item.context_length ?? 0) || null;
       models.push({
         id,
         label: String(item.display_name ?? item.label ?? item.name ?? id).trim(),
         description: String(item.description ?? "").trim(),
         efforts: rawEfforts.length ? rawEfforts : DEFAULT_EFFORTS,
         defaultEffort: String(item.default_reasoning_level ?? "high").trim() || "high",
+        ...(cw ? { contextWindow: cw } : {}),
       });
     }
     return models;
@@ -236,6 +368,7 @@ export function buildCatalog({
       defaultModel: claudeCfg.defaultModel || claudeModels[0]?.id || "claude-sonnet-4-6",
       defaultEffort: claudeCfg.defaultEffort || "high",
       defaultMode: claudeCfg.defaultMode || "acceptEdits",
+      ...(claudeCfg.maxContextTokens ? { maxContextTokens: claudeCfg.maxContextTokens } : {}),
       models: claudeModels,
     },
     {
@@ -268,9 +401,13 @@ export function findModelInfo(catalog, providerId, modelId, { matchBackendId = f
   const provider = (catalog?.providers ?? []).find(p => p.id === providerId) ?? catalog?.providers?.[0];
   if (!provider) return null;
   const exact = provider.models.find(m => m.id === modelId);
-  // A Claude gateway may report only the last segment of a configured model ID.
+  // A Claude gateway may report only the last segment (and without a `[1m]` suffix) of a configured model ID.
+  const stripTag = s => String(s ?? "").replace(/\[[^\]]+\]$/, "");
   const aliases = !exact && matchBackendId && provider.id === "claude" && modelId && !modelId.includes("/")
-    ? provider.models.filter(m => m.id.endsWith(`/${modelId}`))
+    ? provider.models.filter(m => {
+        const base = stripTag(m.id);
+        return base === modelId || base.endsWith(`/${modelId}`);
+      })
     : [];
   const model = exact ?? (aliases.length === 1 ? aliases[0] : null) ?? {
     id: modelId || provider.defaultModel,
@@ -377,10 +514,67 @@ export function createTurnState() {
     costUsd: null,
     slashCommands: [],
     skills: [],
+    proposedPlan: null,
+    todos: [],
     _sawStreamText: false,
     _activeThinkingId: null,
     _toolById: new Map(),
   };
+}
+
+function buildToolMeta(name, input) {
+  const toolCategory = categorizeToolName(name);
+  const meta = { toolCategory };
+  if (!input || typeof input !== "object") return meta;
+  if (typeof input.command === "string") meta.command = input.command;
+  const fp = input.file_path ?? input.path ?? input.notebook_path;
+  if (typeof fp === "string" && fp.trim()) meta.filePath = fp.trim();
+  const lower = String(name ?? "").toLowerCase();
+  if (lower === "edit" && (typeof input.old_string === "string" || typeof input.new_string === "string")) {
+    const diff = computeDiffSummary(input.old_string ?? "", input.new_string ?? "");
+    if (diff) meta.diff = diff;
+  } else if (lower === "write" && typeof input.content === "string") {
+    const diff = computeDiffSummary("", input.content);
+    if (diff) meta.diff = diff;
+  } else if (lower === "multiedit" && Array.isArray(input.edits)) {
+    let added = 0;
+    let removed = 0;
+    const chunks = [];
+    for (const ed of input.edits.slice(0, 4)) {
+      const d = computeDiffSummary(ed?.old_string ?? "", ed?.new_string ?? "", 8);
+      if (d) {
+        added += d.added;
+        removed += d.removed;
+        chunks.push(d.preview);
+      }
+    }
+    if (added || removed) meta.diff = { added, removed, preview: chunks.join("\n---\n") };
+  }
+  return meta;
+}
+
+function extractTodosFromToolInput(name, input) {
+  if (!input || typeof input !== "object") return null;
+  const lower = String(name ?? "").toLowerCase();
+  if (lower === "todowrite" && Array.isArray(input.todos)) {
+    return input.todos
+      .filter(t => t && typeof t === "object" && (t.content || t.title || t.step))
+      .map((t, i) => ({
+        id: String(t.id ?? `todo-${i}`),
+        content: String(t.content ?? t.title ?? t.step ?? "").trim(),
+        status: String(t.status ?? "pending").toLowerCase(),
+      }));
+  }
+  if (lower === "update_plan" && Array.isArray(input.plan)) {
+    return input.plan
+      .filter(t => t && typeof t === "object" && t.step)
+      .map((t, i) => ({
+        id: `plan-${i}`,
+        content: String(t.step).trim(),
+        status: String(t.status ?? "pending").toLowerCase(),
+      }));
+  }
+  return null;
 }
 
 function summarizeToolInput(name, input) {
@@ -465,6 +659,7 @@ function applyClaudeEvent(state, ev) {
           title: block.name || "Tool",
           detail: summarizeToolInput(block.name, block.input),
           status: "running",
+          ...buildToolMeta(block.name, block.input),
         });
         return true;
       }
@@ -521,15 +716,27 @@ function applyClaudeEvent(state, ev) {
           title: block.name || "Tool",
           detail: summarizeToolInput(block.name, block.input),
           status: "running",
+          ...buildToolMeta(block.name, block.input),
         });
+        const todos = extractTodosFromToolInput(block.name, block.input);
+        if (todos) state.todos = todos;
+        if (block.name === "ExitPlanMode" && typeof block.input?.plan === "string" && block.input.plan.trim()) {
+          state.proposedPlan = { markdown: block.input.plan.trim() };
+        }
       }
+    }
+    if (ev.message.usage && typeof ev.message.usage === "object") {
+      state.usage = ev.message.usage;
     }
     if (fullText.length) {
       const joined = fullText.join("");
+      const plan = extractProposedPlan(joined);
+      const displayJoined = plan ? plan.stripped : joined;
+      if (plan) state.proposedPlan = { markdown: plan.markdown };
       if (!state._sawStreamText) {
-        state.text = state.text ? `${state.text}\n\n${joined}` : joined;
-      } else if (joined.length > state.text.length) {
-        state.text = joined;
+        state.text = state.text ? `${state.text}\n\n${displayJoined}` : displayJoined;
+      } else if (displayJoined.length > state.text.length || plan) {
+        state.text = displayJoined;
       }
     }
     state._sawStreamText = false;
@@ -608,12 +815,21 @@ function applyCodexEvent(state, ev) {
 
     if (item.type === "agent_message") {
       const txt = typeof item.text === "string" ? item.text : "";
-      if (txt) state.text = txt;
+      if (txt) {
+        const plan = extractProposedPlan(txt);
+        if (plan) {
+          state.proposedPlan = { markdown: plan.markdown };
+          state.text = plan.stripped;
+        } else {
+          state.text = txt;
+        }
+      }
       return true;
     }
     if (item.type === "reasoning") {
       upsertWorkItem(state, id, {
         kind: "thinking",
+        toolCategory: "thinking",
         title: "Reasoning",
         detail: truncateText(item.text ?? "", 2400),
         status: done ? "done" : "running",
@@ -624,9 +840,12 @@ function applyCodexEvent(state, ev) {
       const failed = done && typeof item.exit_code === "number" && item.exit_code !== 0;
       upsertWorkItem(state, id, {
         kind: "tool",
+        toolCategory: "command",
         title: "Shell",
+        command: String(item.command ?? ""),
         detail: String(item.command ?? "").slice(0, 160),
         output: truncateText(item.aggregated_output ?? "", 1600),
+        exitCode: typeof item.exit_code === "number" ? item.exit_code : null,
         status: done ? (failed ? "error" : "done") : "running",
       });
       return true;
@@ -637,7 +856,9 @@ function applyCodexEvent(state, ev) {
         : "";
       upsertWorkItem(state, id, {
         kind: "tool",
+        toolCategory: "file-change",
         title: "File change",
+        filePath: Array.isArray(item.changes) && item.changes[0]?.path ? String(item.changes[0].path) : "",
         detail: paths.slice(0, 160),
         status: done ? (item.status === "failed" ? "error" : "done") : "running",
       });

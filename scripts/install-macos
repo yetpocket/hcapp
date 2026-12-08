@@ -28,6 +28,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>${version}</string>
     <key>CFBundleVersion</key><string>${version}</string>
     <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Herdr can use the microphone, for example for voice input.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Herdr Chat uses speech recognition for voice dictation.</string>
     <key>NSCameraUsageDescription</key><string>Terminal programs running in Herdr can use the camera.</string>
     <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Herdr can use AppleScript to control other apps.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>

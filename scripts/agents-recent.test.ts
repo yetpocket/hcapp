@@ -34,7 +34,7 @@ const TIPS = new WeakMap<object, string>();
 const CLICKS = new WeakMap<object, (e: unknown, cx: unknown) => void>();
 const element = () => new Element();
 
-function harness({ list = [] as any[], changed = {} as Record<string, { s: string; at: number }>, dismissed = {}, tabs = [{ id: "tab1", name: "Project", named: true }] as any[], paneCwds = {} as Record<string, string>, homeDir = "/Users/dev" } = {}) {
+function harness({ list = [] as any[], changed = {} as Record<string, { s: string; at: number }>, dismissed = {}, tabs = [{ id: "tab1", name: "Project", named: true }] as any[], paneCwds = {} as Record<string, string>, homeDir = "/Users/dev", sharedState = {} as Record<string, unknown> } = {}) {
   const storage = new Map<string, string>();
   const runs: Array<{ name: string; args: unknown }> = [];
   if (Object.keys(changed).length) storage.set("agents.changed", JSON.stringify(changed));
@@ -45,7 +45,10 @@ function harness({ list = [] as any[], changed = {} as Record<string, { s: strin
     panes: () => list.map((a) => ({ pane: a.pane, tab: a.tab, terminal: a.address, program: a.program, title: a.title, cwd: paneCwds[a.pane] ?? "/Users/dev/codes/project" })),
     focused: () => null, spaces: () => [{ id: "s1", folder: "/Users/dev/codes/project", tabs }],
     home: () => homeDir,
-    hc: async () => ({ code: 0 }), run: (name: string, args: unknown) => { runs.push({ name, args }); }, shared: (k: string) => k === "agents.sort" ? "priority" : null, setAgentOrder: () => {},
+    hc: async () => ({ code: 0 }), run: (name: string, args: unknown) => { runs.push({ name, args }); },
+    shared: (k: string) => k in sharedState ? sharedState[k] : (k === "agents.sort" ? "priority" : null),
+    setShared: (k: string, v: unknown) => { sharedState[k] = v; },
+    setAgentOrder: () => {},
     window: () => ({ visible: true }), layoutOptions: () => ({}), layout: () => ({ id: "sidebar", size: { px: 268 } }),
     localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) },
     theme: () => new Proxy({}, { get: () => "#000000" }),
@@ -193,7 +196,7 @@ test("agent row follows tab name live, shows machine on the same line, and shows
   expect(textOf(tree, "agent-name-t1")).toEqual(["Renamed tab"]);
 });
 
-test("Idle and Done rows show an x button that permanently deletes the agent", () => {
+test("Working, Done, and Idle rows show an x button that permanently deletes the agent", () => {
   const now = Date.now();
   const { agents, runs } = harness({
     list: [
@@ -216,10 +219,10 @@ test("Idle and Done rows show an x button that permanently deletes the agent", (
   expect(ids).toContain("agent-idle-x-t-idle");
   expect(ids).toContain("agent-idle-x-t-recent");
   expect(ids).toContain("agent-done-x-t-done");
+  expect(ids).toContain("agent-working-x-t-working");
   expect(ids).not.toContain("agent-idle-x-t-pinned");
   expect(ids).not.toContain("agent-done-x-t-pinned");
-  expect(ids).not.toContain("agent-idle-x-t-working");
-  expect(ids).not.toContain("agent-done-x-t-working");
+  expect(ids).not.toContain("agent-working-x-t-pinned");
 
   let btn: object | null = null;
   walk(tree, (el) => { if (STATES.get(el)!.id === "agent-idle-x-t-idle") btn = el; });
@@ -247,9 +250,23 @@ test("Idle and Done rows show an x button that permanently deletes the agent", (
   expect(stopped).toBe(true);
   expect(notified).toBe(true);
   expect(agents.hovered).toBeNull();
+
+  let workingBtn: object | null = null;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "agent-working-x-t-working") workingBtn = el; });
+  expect(workingBtn).not.toBeNull();
+  expect(TIPS.get(workingBtn!)).toBe("Delete agent");
+
+  agents.hovered = "t-working";
+  stopped = false;
+  notified = false;
+  CLICKS.get(workingBtn!)!({}, { stop_propagation: () => { stopped = true; }, notify: () => { notified = true; } });
+  expect(stopped).toBe(true);
+  expect(notified).toBe(true);
+  expect(agents.hovered).toBeNull();
   expect(runs).toEqual([
     { name: "pane.close", args: { pane: "p-t-idle" } },
     { name: "pane.close", args: { pane: "p-t-done" } },
+    { name: "pane.close", args: { pane: "p-t-working" } },
   ]);
 });
 
@@ -259,6 +276,29 @@ test("Idle remove falls back to terminal.kill when an agent has no pane", () => 
   agents.remove({ address: "t-orphan", pane: null }, { notify: () => { notified = true; } });
   expect(notified).toBe(true);
   expect(runs).toEqual([{ name: "terminal.kill", args: { terminal: "t-orphan" } }]);
+});
+
+test("stale or superseded chat.working hints do not trap idle or done agents in Working", () => {
+  const now = Date.now();
+  const { agents } = harness({
+    list: [
+      agent("t-stale", "idle"),
+      agent("t-done", "done"),
+      agent("t-fresh", "idle"),
+    ],
+    sharedState: {
+      "chat.working": {
+        "t-stale": now - 60_000, // older than 20s TTL -> must stay Idle
+        "t-done": now - 1_000,   // core already reported Done -> must not override Done
+        "t-fresh": now - 2_000,  // fresh send -> optimistically shows Working
+      },
+    },
+  });
+  const tree = agents.rows({}, false);
+  const ids = idsOf(tree);
+  expect(ids).toContain("agent-idle-x-t-stale");
+  expect(ids).toContain("agent-done-x-t-done");
+  expect(ids).toContain("agent-working-x-t-fresh");
 });
 
 test("focusing a Done agent keeps it in Done until focus moves elsewhere", () => {

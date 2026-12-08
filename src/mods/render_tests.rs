@@ -784,6 +784,74 @@ export default class extends View {
     scroll(&mut context, 165., -36., "offsets 0 72"); // Filtered to one model; the outer body scrolls.
 }
 
+#[gpui::test]
+fn new_agent_prompt_composer_contains_scroll_without_scrolling_outer_body(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, VisualTestContext, point, px};
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View, div } from "gpui-kit";
+import { v_flex } from "gpui-base";
+import { theme } from "herdr";
+import { NewAgentDialog } from "./mods/sheet-side/new-agent.js";
+export default class extends View {
+  init(props, cx) {
+    this.dialog = new NewAgentDialog(props, cx);
+    this.dialog.prompt = Array.from({ length: 24 }, (_, i) => `line ${i + 1}`).join("\n");
+    this.dialog.promptInput.set_value(this.dialog.prompt);
+  }
+  render() {
+    return v_flex().w(520).h(340)
+      .child(v_flex().flex_1().min_h(0).child(this.dialog.render(theme())))
+      .child(div().id("probe").h(20).child(`body ${this.dialog.bodyScroll.offset().y}`));
+  }
+}
+"#).unwrap();
+    let mut values = fixture(false, Value::Null, updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    let policy = Policy::new().with_host_module(module(values, Default::default())).unwrap();
+    herdr_shell::policy::set_default(policy);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let view: gpui::Entity<herdr_shell::ScriptView> = window.root(&mut context).unwrap()
+        .read_with(&context, |root, cx| root.0.read(cx).content().clone().downcast().unwrap());
+
+    let scroll = |context: &mut VisualTestContext, y, delta| -> f32 {
+        context.simulate_event(ScrollEvent {
+            position: point(px(200.), px(y)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        });
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        context.update(|_, cx| view.update(cx, |view, cx| {
+            view.invalidate();
+            cx.notify();
+        }));
+        let tree = context.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.read(cx).snapshot().unwrap().debug_tree()
+        });
+        let line = tree.lines().find(|l| l.contains("body ")).unwrap();
+        line.split("body ").nth(1).unwrap().trim().trim_end_matches('"').parse::<f32>().unwrap()
+    };
+
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    // Scroll repeatedly downward inside the prompt composer past its bottom -> outer body must stay at 0.
+    for _ in 0..8 {
+        assert_eq!(scroll(&mut context, 115., -120.), 0.0);
+    }
+    // Scrolling back upward past the top of the prompt composer also keeps outer body at 0.
+    assert_eq!(scroll(&mut context, 115., 120.), 0.0);
+    // Scrolling outside the prompt composer (lower in `#na-body`) scrolls the outer body normally.
+    let after_outer = scroll(&mut context, 240., -60.);
+    assert!(after_outer > 0.0, "expected outer body to scroll outside composer, got {after_outer}");
+    // With outer body already scrolled, scrolling inside the composer still does not move `#na-body`.
+    assert_eq!(scroll(&mut context, 115., -120.), after_outer);
+    assert_eq!(scroll(&mut context, 115., 120.), after_outer);
+}
+
 /// A mod's localStorage write lands on the executor; one that lands after the
 /// staged folder's drop recreates it, and the folder outlives the test.
 #[gpui::test]
@@ -1702,6 +1770,245 @@ fn chat_shows_loading_instead_of_starter_prompts_until_the_agent_transcript_is_c
     let ready = describe_with_values(cx, &staged, "mods/chat", values,
         Some("this.ensureTermSync(this.currentContext().terminalId).hasLoaded = true;")).unwrap();
     assert!(ready.contains("starter-0") && !ready.contains("chat-terminal-loading"), "{ready}");
+}
+
+#[gpui::test]
+fn chat_renders_interactive_terminal_approval_ask_question_and_child_alerts(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 1. Live blocked terminal with Bash approval screen + another blocked agent in sidebar
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
+    }]));
+    values.insert("agents".into(), json!([
+        {"address": "t1", "pane": "p1", "space": "s1", "space_name": "app", "tab": "tab1", "tab_index": 1, "tab_name": "main", "status": "blocked", "program": {"key": "claude", "name": "Claude", "agent": true}, "title": "Claude", "seq": 2, "pinned": false, "focused": true, "labels": {}},
+        {"address": "t2", "pane": "p2", "space": "s1", "space_name": "app", "tab": "tab2", "tab_index": 2, "tab_name": "worker", "status": "blocked", "program": {"key": "codex", "name": "Codex", "agent": true}, "title": "Codex", "seq": 1, "pinned": false, "focused": false, "labels": {}}
+    ]));
+    let approval_setup = r#"
+        const sync = this.ensureTermSync(this.currentContext().terminalId);
+        sync.hasLoaded = true;
+        sync.rawScreen = [
+          "Bash command",
+          "  cargo test --locked",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. Yes, and don't ask again",
+          "  3. No",
+          "Esc to cancel"
+        ].join("\n");
+    "#;
+    let approval_tree = describe_with_values(cx, &staged, "mods/chat", values.clone(), Some(approval_setup)).unwrap();
+    assert!(approval_tree.contains("chat-terminal-prompt"), "{approval_tree}");
+    assert!(approval_tree.contains("Command approval"), "{approval_tree}");
+    assert!(approval_tree.contains("Do you want to proceed?"), "{approval_tree}");
+    assert!(approval_tree.contains("prompt-opt-0"), "{approval_tree}");
+    assert!(approval_tree.contains("prompt-opt-2"), "{approval_tree}");
+    assert!(approval_tree.contains("chat-prompt-open-term"), "{approval_tree}");
+    assert!(approval_tree.contains("chat-prompt-cancel"), "{approval_tree}");
+    assert!(approval_tree.contains("chat-child-approvals"), "{approval_tree}");
+    assert!(approval_tree.contains("child-focus-t2"), "{approval_tree}");
+    assert!(approval_tree.contains("Needs you"), "{approval_tree}");
+
+    // 2. Structured AskUserQuestion multi-step prompt from Claude transcript
+    let ask_setup = r#"
+        const sync = this.ensureTermSync(this.currentContext().terminalId);
+        sync.hasLoaded = true;
+        sync.transcript = {
+          provider: "claude",
+          model: "claude-opus-4-6",
+          messages: [],
+          pendingQuestion: {
+            toolUseId: "ask-1",
+            questions: [
+              {
+                id: "Approach",
+                header: "Approach",
+                question: "Which architecture do you prefer?",
+                multiSelect: false,
+                options: [
+                  { label: "Mod-only", description: "Keep core minimal", preview: "" },
+                  { label: "Hybrid", description: "Extend host API", preview: "" }
+                ]
+              },
+              {
+                id: "Tests",
+                header: "Tests",
+                question: "Which test suites?",
+                multiSelect: true,
+                options: [{ label: "Unit", description: "", preview: "" }]
+              }
+            ]
+          },
+          pendingPlan: null,
+          pendingTool: null,
+          todos: [],
+          usage: null
+        };
+    "#;
+    let ask_tree = describe_with_values(cx, &staged, "mods/chat", values, Some(ask_setup)).unwrap();
+    assert!(ask_tree.contains("Question from agent"), "{ask_tree}");
+    assert!(ask_tree.contains("1/2"), "{ask_tree}");
+    assert!(ask_tree.contains("Which architecture do you prefer?"), "{ask_tree}");
+    assert!(ask_tree.contains("prompt-q-opt-0"), "{ask_tree}");
+    assert!(ask_tree.contains("prompt-q-opt-1"), "{ask_tree}");
+    assert!(ask_tree.contains("Next question"), "{ask_tree}");
+}
+
+#[gpui::test]
+fn chat_renders_proposed_plan_diff_stats_context_meter_and_find_bar(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
+    }]));
+    let setup = r##"
+        const thread = this.activeThread(this.currentContext());
+        thread.usage = { totalContextTokens: 170000, maxContextTokens: 200000 };
+        thread.todos = [
+          { id: "1", content: "Parse prompts", status: "completed" },
+          { id: "2", content: "Render UI", status: "in_progress" }
+        ];
+        thread.messages = [
+          { id: "u1", role: "user", text: "Plan and update auth", attachments: [], at: 1700000000000 },
+          {
+            id: "a1", role: "assistant", text: "Updated auth flow.", at: 1700000002000, durationMs: 1800,
+            model: "claude-opus-4-6",
+            work: [{
+              id: "w1", kind: "tool", toolCategory: "file-change", title: "Edit",
+              filePath: "src/auth.ts", detail: "src/auth.ts", status: "done",
+              diff: { added: 3, removed: 1, preview: "- old\n+ new1\n+ new2\n+ new3" },
+              output: ""
+            }],
+            proposedPlan: {
+              title: "Auth Plan",
+              markdown: "# Auth Plan\n\n" + Array.from({ length: 24 }, (_, i) => `- Step ${i + 1}`).join("\n")
+            }
+          },
+          { id: "s1", role: "system", kind: "compaction", title: "Context compacted", detail: "170K tokens", at: 1700000003000 }
+        ];
+        this.expandedWork.add("a1");
+        this.findOpen = true;
+        this.findQuery = "auth";
+    "##;
+    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
+    assert!(tree.contains("chat-context-pill") && tree.contains("85%"), "{tree}");
+    assert!(tree.contains("chat-tasks-pill") && tree.contains("1/2"), "{tree}");
+    assert!(tree.contains("chat-find-bar") && tree.contains("chat-find-count"), "{tree}");
+    assert!(tree.contains("plan-card-a1") && tree.contains("Auth Plan") && tree.contains("Expand full plan"), "{tree}");
+    assert!(tree.contains("+3") && tree.contains("-1"), "{tree}");
+    assert!(tree.contains("Context compacted"), "{tree}");
+    assert!(tree.contains("cite-a1") && tree.contains("fork-a1") && tree.contains("rewind-u1"), "{tree}");
+}
+
+#[gpui::test]
+fn chat_renders_left_gutter_timeline_minimap_with_fisheye_and_hover_preview(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
+    }]));
+
+    // 1. Single turn: minimap stays hidden (< 2 turns)
+    let single_setup = r#"
+        const thread = this.activeThread(this.currentContext());
+        thread.messages = [
+          { id: "u1", role: "user", text: "Hello", attachments: [], at: 1700000000000 },
+          { id: "a1", role: "assistant", text: "Hi there", work: [], at: 1700000001000 }
+        ];
+    "#;
+    let single_tree = describe_with_values(cx, &staged, "mods/chat", values.clone(), Some(single_setup)).unwrap();
+    assert!(!single_tree.contains("chat-minimap"), "{single_tree}");
+
+    // 2. Four turns with hovered mark 1: renders rail, fisheye widths (24/16/10), and floating preview card
+    let multi_setup = r#"
+        const thread = this.activeThread(this.currentContext());
+        thread.messages = [
+          { id: "u1", role: "user", text: "First question", attachments: [], at: 1700000000000 },
+          { id: "a1", role: "assistant", text: "First answer", work: [], at: 1700000001000 },
+          { id: "u2", role: "user", text: "谢谢", attachments: [], at: 1700000002000 },
+          { id: "a2", role: "assistant", text: "不客气！有其他需要随时说。", work: [], at: 1700000003000 },
+          { id: "u3", role: "user", text: "Third question", attachments: [], at: 1700000004000 },
+          { id: "a3", role: "assistant", text: "Third answer", work: [], at: 1700000005000 },
+          { id: "u4", role: "user", text: "Fourth question", attachments: [], at: 1700000006000 },
+          { id: "a4", role: "assistant", text: "Fourth answer", work: [], at: 1700000007000 }
+        ];
+        this.minimapHovered = true;
+        this.minimapHoverIndex = 1;
+    "#;
+    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(multi_setup)).unwrap();
+    assert!(tree.contains("chat-minimap"), "{tree}");
+    assert!(tree.contains(".right[Number(14.0)]"), "{tree}");
+    assert!(tree.contains("chat-minimap-rail"), "{tree}");
+    assert!(tree.contains("minimap-mark-0"), "{tree}");
+    assert!(tree.contains("minimap-mark-1"), "{tree}");
+    assert!(tree.contains("minimap-mark-2"), "{tree}");
+    assert!(tree.contains("minimap-mark-3"), "{tree}");
+    assert!(tree.contains(".w[Number(24.0)]"), "{tree}");
+    assert!(tree.contains(".w[Number(16.0)]"), "{tree}");
+    assert!(tree.contains(".w[Number(10.0)]"), "{tree}");
+    assert!(tree.contains("chat-minimap-preview"), "{tree}");
+    assert!(tree.contains("谢谢") && tree.contains("不客气！有其他需要随时说。"), "{tree}");
+    // Right-side minimap puts preview card BEFORE the rail so it opens to the left.
+    assert!(tree.find("chat-minimap-preview").unwrap() < tree.find("chat-minimap-rail").unwrap(), "{tree}");
+}
+
+#[gpui::test]
+fn chat_renders_voice_tts_selection_bar_markdown_artifacts_and_rewind_dialog(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
+    }]));
+
+    let setup = r##"
+        const thread = this.activeThread(this.currentContext());
+        thread.messages = [
+          { id: "u1", role: "user", text: "Show diagram, table and html", attachments: [], checkpoint: { head: "abc1234", stashRef: "def5678", cwd: "/repo", at: 1 }, at: 1700000000000 },
+          {
+            id: "a1", role: "assistant", at: 1700000002000, model: "claude-opus-4-6", work: [],
+            text: [
+              "```mermaid",
+              "flowchart LR",
+              "  A[Browser] -->|HTTP| B[Server]",
+              "```",
+              "",
+              "| Name | Value |",
+              "| --- | --- |",
+              "| Alpha | 42 |",
+              "",
+              "```html",
+              "<div><h3>Widget</h3><p>Live HTML</p></div>",
+              "```"
+            ].join("\n")
+          }
+        ];
+        this.selectedText = "Live HTML";
+        this.voiceActive = true;
+        this.voiceReady = true;
+        this.voicePartial = "listening text";
+        this.ttsStreamId = "tts-1";
+        this.ttsMsgId = "a1";
+        this.ttsText = "Reading aloud sample";
+        this.pendingRewind = { msgIndex: 0, msg: thread.messages[0], checkpoint: thread.messages[0].checkpoint };
+    "##;
+
+    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
+    // Mermaid, Table, HTML artifact cards
+    assert!(tree.contains("artifact-mermaid-a1-0") && tree.contains("Mermaid · Flowchart") && tree.contains("Browser") && tree.contains("Server"), "{tree}");
+    assert!(tree.contains("artifact-table-a1-0") && tree.contains("Export PNG") && tree.contains("Alpha") && tree.contains("42"), "{tree}");
+    assert!(tree.contains("artifact-html-a1-0") && tree.contains("Open in Browser") && tree.contains("Widget"), "{tree}");
+    // Voice dictation bar + Mic button + Read Aloud bar + Selection floating bar
+    assert!(tree.contains("chat-voice-btn"), "{tree}");
+    assert!(tree.contains("chat-voice-bar") && tree.contains("Listening") && tree.contains("listening text"), "{tree}");
+    assert!(tree.contains("chat-read-aloud-bar") && tree.contains("chat-tts-rate") && tree.contains("chat-tts-stop"), "{tree}");
+    assert!(tree.contains("chat-selection-bar") && tree.contains("sel-cite-btn") && tree.contains("sel-tts-btn"), "{tree}");
+    // Git Checkpoint Rewind confirmation dialog
+    assert!(tree.contains("chat-rewind-dialog") && tree.contains("rewind-chat-only") && tree.contains("rewind-with-files"), "{tree}");
 }
 
 #[gpui::test]

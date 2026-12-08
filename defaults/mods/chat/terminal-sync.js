@@ -1,7 +1,14 @@
 // Bidirectional sync helpers between Herdr's Chat view and a live terminal
 // running Claude Code, Codex, or a plain shell via herdr-core (`hc`).
 
-import { isImagePath } from "./providers.js";
+import {
+  isImagePath,
+  categorizeToolName,
+  computeDiffSummary,
+  extractProposedPlan,
+  estimateContextLimit,
+  cleanProviderError,
+} from "./providers.js";
 
 export function shellQuote(str, isFish = false) {
   const s = String(str ?? "");
@@ -259,15 +266,156 @@ export function createTranscriptState(provider = "claude") {
   return {
     provider,
     model: null,
+    requestModel: null,
     modelSelection: null, // Claude Code's /model display name, not the backend model ID
+    contextWindow: null, // Explicit context window from api-request betas (e.g. context-1m) or Codex token_count
     permissionMode: null,
     messages: [],
+    pendingQuestion: null,
+    pendingPlan: null,
+    pendingTool: null,
+    todos: [],
+    usage: null,
+    lastError: null,
     _claudeModelCommand: false,
+    _inclusiveInputTokens: false,
+    _prevUsage: null,
     _assistant: null,
     _toolById: new Map(),
+    _pendingTools: new Map(),
     _seenUuids: new Set(),
     _seq: 0,
   };
+}
+
+function refreshPendingTool(state) {
+  let latest = null;
+  for (const item of state._pendingTools.values()) latest = item;
+  state.pendingTool = latest;
+}
+
+function extractPlanTitle(markdown) {
+  for (const line of String(markdown ?? "").split(/\r?\n/)) {
+    const m = line.trim().match(/^#{1,3}\s+(.+)$/);
+    if (m && m[1].trim()) return m[1].trim().slice(0, 80);
+  }
+  return "Proposed plan";
+}
+
+function extractToolDetails(name, input) {
+  const toolCategory = categorizeToolName(name);
+  const extra = { toolCategory };
+  if (!input || typeof input !== "object") return extra;
+  if (typeof input.command === "string") extra.command = input.command;
+  const fp = input.file_path ?? input.path ?? input.notebook_path;
+  if (typeof fp === "string" && fp.trim()) extra.filePath = fp.trim();
+  const lower = String(name ?? "").toLowerCase();
+  if (lower === "edit" && (typeof input.old_string === "string" || typeof input.new_string === "string")) {
+    const diff = computeDiffSummary(input.old_string ?? "", input.new_string ?? "");
+    if (diff) extra.diff = diff;
+  } else if (lower === "write" && typeof input.content === "string") {
+    const diff = computeDiffSummary("", input.content);
+    if (diff) extra.diff = diff;
+  } else if (lower === "multiedit" && Array.isArray(input.edits)) {
+    let added = 0;
+    let removed = 0;
+    const chunks = [];
+    for (const ed of input.edits.slice(0, 4)) {
+      const d = computeDiffSummary(ed?.old_string ?? "", ed?.new_string ?? "", 8);
+      if (d) {
+        added += d.added;
+        removed += d.removed;
+        chunks.push(d.preview);
+      }
+    }
+    if (added || removed) extra.diff = { added, removed, preview: chunks.join("\n---\n") };
+  }
+  return extra;
+}
+
+function parsePatchDiff(patchText) {
+  const s = String(patchText ?? "");
+  if (!s) return null;
+  let added = 0;
+  let removed = 0;
+  let filePath = "";
+  const previewLines = [];
+  for (const line of s.split(/\r?\n/)) {
+    if (!filePath) {
+      const m = line.match(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/);
+      if (m) filePath = m[1].trim();
+    }
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      added++;
+      if (previewLines.length < 18) previewLines.push(line);
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      removed++;
+      if (previewLines.length < 18) previewLines.push(line);
+    }
+  }
+  if (!added && !removed) return filePath ? { filePath, diff: null } : null;
+  return { filePath, diff: { added, removed, preview: previewLines.join("\n") } };
+}
+
+function normalizeAskQuestions(rawQuestions) {
+  if (!Array.isArray(rawQuestions)) return [];
+  return rawQuestions
+    .filter(q => q && typeof q === "object" && typeof q.question === "string" && q.question.trim())
+    .map((q, qi) => ({
+      id: String(q.id || q.header || `q-${qi}`),
+      header: String(q.header || "").trim(),
+      question: q.question.trim(),
+      multiSelect: Boolean(q.multiSelect),
+      options: Array.isArray(q.options)
+        ? q.options
+            .filter(o => o && typeof o === "object" && typeof o.label === "string" && o.label.trim())
+            .map(o => ({
+              label: o.label.trim(),
+              description: typeof o.description === "string" ? o.description.trim() : "",
+              preview: typeof o.preview === "string" ? o.preview : "",
+            }))
+        : [],
+    }));
+}
+
+function updateTodosFromTool(state, name, input) {
+  if (!input || typeof input !== "object") return false;
+  const lower = String(name ?? "").toLowerCase();
+  if (lower === "todowrite" && Array.isArray(input.todos)) {
+    state.todos = input.todos
+      .filter(t => t && typeof t === "object" && (t.content || t.title || t.step))
+      .map((t, i) => ({
+        id: String(t.id ?? `todo-${i}`),
+        content: String(t.content ?? t.title ?? t.step ?? "").trim(),
+        status: String(t.status ?? "pending").toLowerCase(),
+      }));
+    return true;
+  }
+  if (lower === "update_plan" && Array.isArray(input.plan)) {
+    state.todos = input.plan
+      .filter(t => t && typeof t === "object" && t.step)
+      .map((t, i) => ({
+        id: `plan-${i}`,
+        content: String(t.step).trim(),
+        status: String(t.status ?? "pending").toLowerCase(),
+      }));
+    return true;
+  }
+  if (lower === "taskcreate" && typeof input.subject === "string" && input.subject.trim()) {
+    state.todos = [
+      ...state.todos,
+      { id: `task-${++state._seq}`, content: input.subject.trim(), status: "pending" },
+    ];
+    return true;
+  }
+  if (lower === "taskupdate" && input.taskId && input.status) {
+    const idx = state.todos.findIndex(t => t.id === String(input.taskId));
+    if (idx >= 0) {
+      state.todos = state.todos.map((t, i) => i === idx ? { ...t, status: String(input.status).toLowerCase() } : t);
+      return true;
+    }
+  }
+  return false;
 }
 
 export function appendClaudeTranscriptLines(state, chunk) {
@@ -291,6 +439,7 @@ export function appendClaudeTranscriptLines(state, chunk) {
     }
 
     const type = obj.type;
+    const at = parseTimestamp(obj.timestamp);
     if (type === "permission-mode" || (type === "user" && obj.permissionMode !== undefined)) {
       const mode = claudePermissionMode(obj.permissionMode) || "custom";
       if (state.permissionMode !== mode) {
@@ -298,10 +447,51 @@ export function appendClaudeTranscriptLines(state, chunk) {
         changed = true;
       }
     }
+    if (type === "system") {
+      if (obj.subtype === "compact_boundary") {
+        const pre = obj.compactMetadata?.preTokens;
+        const trigger = obj.compactMetadata?.trigger;
+        const detail = pre ? `${Math.round(pre / 1000)}K tokens${trigger ? ` · ${trigger}` : ""}` : (trigger || "");
+        state.messages.push({
+          id: obj.uuid || `sys-${++state._seq}`,
+          role: "system",
+          kind: "compaction",
+          title: "Context compacted",
+          detail,
+          at,
+        });
+        state._assistant = null;
+        changed = true;
+      } else if (obj.subtype === "turn_duration" && typeof obj.durationMs === "number" && state._assistant) {
+        state._assistant.durationMs = obj.durationMs;
+        changed = true;
+      } else if (obj.subtype === "api_error" && (obj.error?.message || obj.message)) {
+        const errMsg = cleanProviderError(obj.error?.message ?? obj.message);
+        state.lastError = errMsg;
+        if (state._assistant) state._assistant.error = errMsg;
+        changed = true;
+      }
+      continue;
+    }
+    if (type === "api-request" && obj.params && typeof obj.params === "object") {
+      if (typeof obj.params.model === "string" && obj.params.model && state.requestModel !== obj.params.model) {
+        state.requestModel = obj.params.model;
+        changed = true;
+      }
+      if (Array.isArray(obj.params.betas) && obj.params.betas.some(b => typeof b === "string" && /context-1m/i.test(b))) {
+        if (state.contextWindow !== 1_000_000) {
+          state.contextWindow = 1_000_000;
+          if (state.usage) {
+            state.usage = { ...state.usage, explicitMaxContextTokens: 1_000_000, maxContextTokens: 1_000_000 };
+          }
+          changed = true;
+        }
+      }
+      continue;
+    }
     if (type !== "user" && type !== "assistant") continue;
     const msg = obj.message;
     if (!msg || typeof msg !== "object") continue;
-    const at = parseTimestamp(obj.timestamp);
     const content = msg.content;
 
     if (type === "user") {
@@ -329,6 +519,11 @@ export function appendClaudeTranscriptLines(state, chunk) {
           at,
         });
         state._assistant = null;
+        state.pendingQuestion = null;
+        state.pendingPlan = null;
+        state._pendingTools.clear();
+        state.pendingTool = null;
+        state.lastError = null;
         changed = true;
         continue;
       }
@@ -342,6 +537,18 @@ export function appendClaudeTranscriptLines(state, chunk) {
             if (item) {
               item.status = block.is_error ? "error" : "done";
               item.output = truncateText(extractTextContent(block.content));
+              changed = true;
+            }
+            if (state._pendingTools.delete(block.tool_use_id)) {
+              refreshPendingTool(state);
+              changed = true;
+            }
+            if (state.pendingQuestion?.toolUseId === block.tool_use_id) {
+              state.pendingQuestion = null;
+              changed = true;
+            }
+            if (state.pendingPlan?.toolUseId === block.tool_use_id) {
+              state.pendingPlan = null;
               changed = true;
             }
           } else if (block.type === "text" && typeof block.text === "string") {
@@ -364,6 +571,11 @@ export function appendClaudeTranscriptLines(state, chunk) {
             at,
           });
           state._assistant = null;
+          state.pendingQuestion = null;
+          state.pendingPlan = null;
+          state._pendingTools.clear();
+          state.pendingTool = null;
+          state.lastError = null;
           changed = true;
         }
       }
@@ -378,6 +590,50 @@ export function appendClaudeTranscriptLines(state, chunk) {
     if (model && state.model !== model) {
       state.model = model;
       changed = true;
+    }
+    if (msg.usage && typeof msg.usage === "object") {
+      const sample = Array.isArray(msg.usage.iterations) && msg.usage.iterations.length
+        ? ([...msg.usage.iterations].reverse().find(it => it && it.type === "message") ?? msg.usage)
+        : msg.usage;
+      const inputTokens = Number(sample.input_tokens ?? 0);
+      const cacheRead = Number(sample.cache_read_input_tokens ?? 0);
+      const cacheWrite = Number(sample.cache_creation_input_tokens ?? 0);
+      const outputTokens = Number(sample.output_tokens ?? 0);
+      if (inputTokens > 0 || cacheRead > 0 || cacheWrite > 0 || outputTokens > 0) {
+        const prev = state._prevUsage;
+        const distinctTurn = !prev || prev.input !== inputTokens || prev.cacheRead !== cacheRead || prev.cacheWrite !== cacheWrite;
+        if (distinctTurn) {
+          if (inputTokens < cacheRead) {
+            // Native Anthropic API: input_tokens is uncached-only (typically << cache_read).
+            state._inclusiveInputTokens = false;
+          } else if (
+            prev &&
+            prev.input > 0 &&
+            prev.cacheRead > 0 &&
+            cacheRead > 0 &&
+            inputTokens >= cacheRead &&
+            Math.abs(cacheRead - prev.input) < Math.abs(cacheRead - (prev.input + prev.cacheRead))
+          ) {
+            // OpenAI/DeepSeek-style gateway: input_tokens already includes cache_read_input_tokens.
+            state._inclusiveInputTokens = true;
+          }
+          state._prevUsage = { input: inputTokens, cacheRead, cacheWrite };
+        }
+        const totalContextTokens = state._inclusiveInputTokens
+          ? Math.max(inputTokens, cacheRead + cacheWrite)
+          : (inputTokens + cacheRead + cacheWrite);
+        const explicitMax = state.contextWindow || null;
+        state.usage = {
+          inputTokens,
+          cacheReadTokens: cacheRead,
+          cacheWriteTokens: cacheWrite,
+          outputTokens,
+          totalContextTokens,
+          explicitMaxContextTokens: explicitMax,
+          maxContextTokens: explicitMax || estimateContextLimit(state.requestModel || model || state.model),
+        };
+        changed = true;
+      }
     }
 
     const blocks = Array.isArray(content)
@@ -396,6 +652,7 @@ export function appendClaudeTranscriptLines(state, chunk) {
           text: "",
           work: [],
           error: null,
+          proposedPlan: null,
           streaming: false,
           provider: "claude",
           model: model || state.model || "",
@@ -410,6 +667,21 @@ export function appendClaudeTranscriptLines(state, chunk) {
       return state._assistant;
     };
 
+    if (obj.isApiErrorMessage) {
+      const errText = blocks
+        .filter(b => b?.type === "text" && typeof b.text === "string")
+        .map(b => b.text)
+        .join("\n")
+        .trim();
+      if (errText) {
+        const turn = ensureAssistant();
+        turn.error = cleanProviderError(errText);
+        state.lastError = turn.error;
+        changed = true;
+        continue;
+      }
+    }
+
     for (const block of blocks) {
       if (!block || typeof block !== "object") continue;
       if (block.type === "thinking") {
@@ -419,6 +691,7 @@ export function appendClaudeTranscriptLines(state, chunk) {
         turn.work.push({
           id: `think-${++state._seq}`,
           kind: "thinking",
+          toolCategory: "thinking",
           title: "Thinking",
           detail: truncateText(thinking, 900),
           output: "",
@@ -428,6 +701,7 @@ export function appendClaudeTranscriptLines(state, chunk) {
       } else if (block.type === "tool_use") {
         const turn = ensureAssistant();
         const id = block.id || `tool-${++state._seq}`;
+        const details = extractToolDetails(block.name, block.input);
         let item = state._toolById.get(id);
         if (!item) {
           item = {
@@ -437,23 +711,49 @@ export function appendClaudeTranscriptLines(state, chunk) {
             detail: summarizeToolInput(block.name, block.input),
             output: "",
             status: "running",
+            ...details,
           };
           state._toolById.set(id, item);
+          state._pendingTools.set(id, item);
+          refreshPendingTool(state);
           turn.work.push(item);
         } else {
           item.detail = summarizeToolInput(block.name, block.input) || item.detail;
+          Object.assign(item, details);
         }
+        if (block.name === "AskUserQuestion") {
+          const questions = normalizeAskQuestions(block.input?.questions);
+          if (questions.length > 0) {
+            state.pendingQuestion = { toolUseId: id, questions };
+          }
+        } else if (block.name === "ExitPlanMode") {
+          const planMd = typeof block.input?.plan === "string" ? block.input.plan.trim() : "";
+          const planTitle = extractPlanTitle(planMd);
+          state.pendingPlan = { toolUseId: id, title: planTitle, markdown: planMd };
+          if (planMd) {
+            turn.proposedPlan = { title: planTitle, markdown: planMd };
+          }
+        }
+        updateTodosFromTool(state, block.name, block.input);
         addedContent = true;
       } else if (block.type === "text") {
-        const text = String(block.text ?? "").trim();
-        if (!text) continue;
+        const rawText = String(block.text ?? "").trim();
+        if (!rawText) continue;
         const turn = ensureAssistant();
-        if (!turn.text) {
-          turn.text = text;
-        } else if (!turn.text.endsWith(text)) {
-          turn.text = `${turn.text}\n\n${text}`;
+        const plan = extractProposedPlan(rawText);
+        const text = plan ? plan.stripped : rawText;
+        if (plan) {
+          turn.proposedPlan = { title: extractPlanTitle(plan.markdown), markdown: plan.markdown };
+          addedContent = true;
         }
-        addedContent = true;
+        if (text) {
+          if (!turn.text) {
+            turn.text = text;
+          } else if (!turn.text.endsWith(text)) {
+            turn.text = `${turn.text}\n\n${text}`;
+          }
+          addedContent = true;
+        }
       }
     }
     if (addedContent) changed = true;
@@ -509,6 +809,47 @@ export function appendCodexTranscriptLines(state, chunk) {
       continue;
     }
 
+    if (obj.type === "event_msg" && p && typeof p === "object") {
+      if (p.type === "token_count" && p.info && typeof p.info === "object") {
+        const lastUsage = p.info.last_token_usage ?? p.info.total_token_usage;
+        const explicitMax = Number(p.info.model_context_window ?? 0) || null;
+        const maxCtx = explicitMax || estimateContextLimit(state.model);
+        if (lastUsage && typeof lastUsage === "object") {
+          const inputTokens = Number(lastUsage.input_tokens ?? 0);
+          const cached = Number(lastUsage.cached_input_tokens ?? 0);
+          const outputTokens = Number(lastUsage.output_tokens ?? 0);
+          const total = Number(lastUsage.total_tokens ?? (inputTokens + cached));
+          state.usage = {
+            inputTokens,
+            cacheReadTokens: cached,
+            cacheWriteTokens: 0,
+            outputTokens,
+            totalContextTokens: total || inputTokens,
+            explicitMaxContextTokens: explicitMax,
+            maxContextTokens: maxCtx,
+          };
+          changed = true;
+        }
+      } else if (p.type === "context_compacted") {
+        state.messages.push({
+          id: `csys-${++state._seq}`,
+          role: "system",
+          kind: "compaction",
+          title: "Context compacted",
+          detail: "",
+          at,
+        });
+        state._assistant = null;
+        changed = true;
+      } else if (p.type === "error" && p.message) {
+        const errText = cleanProviderError(p.message);
+        state.lastError = errText;
+        if (state._assistant) state._assistant.error = errText;
+        changed = true;
+      }
+      continue;
+    }
+
     if (obj.type !== "response_item" || !p || typeof p !== "object") continue;
 
     if (p.type === "message" && p.role === "user") {
@@ -527,6 +868,9 @@ export function appendCodexTranscriptLines(state, chunk) {
         at,
       });
       state._assistant = null;
+      state._pendingTools.clear();
+      state.pendingTool = null;
+      state.lastError = null;
       changed = true;
       continue;
     }
@@ -539,6 +883,7 @@ export function appendCodexTranscriptLines(state, chunk) {
           text: "",
           work: [],
           error: null,
+          proposedPlan: null,
           streaming: false,
           provider: "codex",
           model: state.model || "codex",
@@ -555,25 +900,42 @@ export function appendCodexTranscriptLines(state, chunk) {
 
     if (p.type === "message" && p.role === "assistant") {
       const parts = Array.isArray(p.content) ? p.content : [];
-      const text = parts
+      const rawText = parts
         .filter(c => c && (c.type === "output_text" || c.type === "text") && typeof c.text === "string")
         .map(c => c.text)
         .join("\n")
         .trim();
-      if (!text) continue;
+      if (!rawText) continue;
       const turn = ensureAssistant();
-      if (!turn.text) turn.text = text;
-      else if (!turn.text.endsWith(text)) turn.text = `${turn.text}\n\n${text}`;
+      const plan = extractProposedPlan(rawText);
+      const text = plan ? plan.stripped : rawText;
+      if (plan) {
+        turn.proposedPlan = { title: extractPlanTitle(plan.markdown), markdown: plan.markdown };
+      }
+      if (text) {
+        if (!turn.text) turn.text = text;
+        else if (!turn.text.endsWith(text)) turn.text = `${turn.text}\n\n${text}`;
+      }
       changed = true;
     } else if (p.type === "function_call" || p.type === "custom_tool_call") {
       const turn = ensureAssistant();
       const id = p.call_id || p.id || `ctool-${++state._seq}`;
       let detail = "";
+      let parsedArgs = null;
       try {
-        const parsed = typeof p.arguments === "string" ? JSON.parse(p.arguments) : p.arguments;
-        detail = summarizeToolInput(p.name, parsed);
+        parsedArgs = typeof p.arguments === "string" ? JSON.parse(p.arguments) : (p.arguments ?? p.input);
+        detail = summarizeToolInput(p.name, parsedArgs);
       } catch {
         detail = String(p.arguments ?? p.input ?? "").slice(0, 120);
+      }
+      const details = extractToolDetails(p.name, parsedArgs);
+      if (String(p.name ?? "").toLowerCase() === "apply_patch") {
+        const patchInfo = parsePatchDiff(typeof p.input === "string" ? p.input : parsedArgs?.input ?? parsedArgs?.patch ?? "");
+        if (patchInfo) {
+          if (patchInfo.filePath) details.filePath = patchInfo.filePath;
+          if (patchInfo.diff) details.diff = patchInfo.diff;
+          if (!detail && patchInfo.filePath) detail = patchInfo.filePath;
+        }
       }
       const item = {
         id,
@@ -582,8 +944,12 @@ export function appendCodexTranscriptLines(state, chunk) {
         detail,
         output: "",
         status: "running",
+        ...details,
       };
       state._toolById.set(id, item);
+      state._pendingTools.set(id, item);
+      refreshPendingTool(state);
+      updateTodosFromTool(state, p.name, parsedArgs);
       turn.work.push(item);
       changed = true;
     } else if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
@@ -591,6 +957,10 @@ export function appendCodexTranscriptLines(state, chunk) {
       if (item) {
         item.status = "done";
         item.output = truncateText(typeof p.output === "string" ? p.output : JSON.stringify(p.output ?? ""));
+        changed = true;
+      }
+      if (p.call_id && state._pendingTools.delete(p.call_id)) {
+        refreshPendingTool(state);
         changed = true;
       }
     } else if (p.type === "reasoning") {
@@ -602,6 +972,7 @@ export function appendCodexTranscriptLines(state, chunk) {
         turn.work.push({
           id: `creason-${++state._seq}`,
           kind: "thinking",
+          toolCategory: "thinking",
           title: "Reasoning",
           detail: truncateText(summary, 900),
           output: "",
