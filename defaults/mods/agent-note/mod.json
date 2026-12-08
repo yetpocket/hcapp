@@ -1,7 +1,0 @@
-{
-  "place": "none",
-  "title": "Task note",
-  "palette": [
-    { "title": "Set an agent's task note", "command": "mod.open", "args": { "name": "agent-note" }, "words": "goal summary note task hctui" }
-  ]
-}

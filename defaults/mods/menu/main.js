@@ -26,12 +26,11 @@ function items(p, git) {
   const tg = p.target ?? {};
   switch (p.tab) {
     case "agent": {
-      // An agent row's own menu: its note, and the pin every client shares.
+      // An agent row's own menu: the pin every client shares.
       const term = terminals().find((t) => t.address === tg.terminal);
       if (!term) return [];
       const pinned = Boolean(term.labels?.["herdr.pinned"]);
       return [
-        ["Set task note", "note", { terminal: term.address }],
         [pinned ? "Unpin" : "Pin to the top", "terminal.pin", { terminal: term.address, pinned: !pinned }],
       ];
     }
@@ -62,7 +61,6 @@ function items(p, git) {
             ]
           : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
-        ...(term ? [["Set task note", "note", { terminal: term.address }]] : []),
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
     }
@@ -92,7 +90,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command === "note" ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : command === "terminal.pin" ? "pin" : "terminal";
+  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : command === "terminal.pin" ? "pin" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -172,7 +170,6 @@ export default class Menu extends View {
     if (!it) return;
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
-    else if (it[1] === "note") openOverlay({ mod: "agent-note", kind: "dialog", width: 440, props: { terminal: it[2].terminal } });
     else run(it[1], it[2]);
   }
 

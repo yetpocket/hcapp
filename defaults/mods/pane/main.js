@@ -61,8 +61,6 @@ export default class Pane extends View {
     const p = this.me();
     if (!p) return div();
     const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
-    // The agent's task note (`hc label`), when its terminal carries one.
-    const goal = p.terminal ? terminals().find(t => t.address === p.terminal)?.labels?.["hctui.goal"] : null;
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
@@ -82,7 +80,6 @@ export default class Pane extends View {
       .on_click(() => run("pane.focus", { pane }))
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))
-      .when(Boolean(goal), el => el.child(div().id(`ph-goal-${pane}`).flex_none().truncate().max_w(240).text_size(11).text_color(t.dim).child(`· ${goal}`)))
       .child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))

@@ -19,7 +19,8 @@ import {
 import {
   isFishShell, detectTerminalProvider, formatPromptForTerminal, terminalLaunchPermissionMode,
   buildInteractiveLaunchCommand, createTranscriptState,
-  appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+  appendClaudeTranscriptLines, appendCodexTranscriptLines,
+  prependTranscriptLines, formatByteSize, SESSION_POLL_SCRIPT, SESSION_PAGE_SCRIPT,
 } from "./terminal-sync.js";
 import {
   rowsToPlainText, parseTerminalScreenPrompt, extractTerminalScreenError,
@@ -441,7 +442,6 @@ export default class Chat extends View {
     const cwd = focusedPane?.cwd || tabPane?.cwd || f?.cwd || activeSpace?.folder || home() || "";
     const machine = activeSpace?.machine ?? null;
     const terminalName = (activeTab?.named && activeTab.name)
-      || focusedPane?.labels?.["hctui.goal"]
       || focusedPane?.program?.name
       || (activeTab?.name && !/^\d+$/.test(activeTab.name) ? activeTab.name : null)
       || terminalId
@@ -564,6 +564,10 @@ export default class Chat extends View {
         pid: null,
         filePath: "",
         byteOffset: 0,
+        startOffset: 0,
+        hasEarlier: false,
+        loadingEarlier: false,
+        lastEarlierAt: 0,
         provider: null,
         sessionId: null,
         transcript: null,
@@ -599,6 +603,9 @@ export default class Chat extends View {
     sync.sessionId = sessionId;
     sync.filePath = "";
     sync.byteOffset = 0;
+    sync.startOffset = 0;
+    sync.hasEarlier = false;
+    sync.loadingEarlier = false;
     sync.transcript = null;
     sync.sawSession ||= Boolean(provider);
     sync.screenPreview = "";
@@ -934,12 +941,15 @@ export default class Chat extends View {
         const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
         const body = nl >= 0 ? out.slice(nl + 1) : "";
 
-        const [kind, provider, sessionId, sizeStr, filePath, moreFlag] = header.split("\t");
-        hasMore = moreFlag === "1";
+        const [kind, provider, sessionId, sizeStr, filePath, extraFlag] = header.split("\t");
+        hasMore = kind === "DELTA" && extraFlag === "1";
         if (kind === "FULL" || kind === "DELTA") {
           changed = this.bindTerminalSession(ctx, sync, provider, sessionId);
           if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
             sync.transcript = createTranscriptState(provider);
+            const startOff = kind === "FULL" ? Math.max(0, Number(extraFlag) || 0) : 0;
+            sync.startOffset = startOff;
+            sync.hasEarlier = startOff > 0;
           }
           sync.filePath = filePath;
           sync.byteOffset = Number(sizeStr) || 0;
@@ -1103,6 +1113,115 @@ export default class Chat extends View {
         }
       }
     });
+  }
+
+  loadEarlierTranscript(cx, ctx) {
+    const terminalId = ctx?.terminalId;
+    if (!terminalId) return;
+    const sync = this.termSync.get(terminalId);
+    if (!sync || sync.loadingEarlier || !sync.hasEarlier || sync.startOffset <= 0 || !sync.filePath) return;
+
+    const beforeTurn = sync.startOffset;
+    const targetFile = sync.filePath;
+    const targetSession = sync.sessionId;
+    const prov = sync.provider || "claude";
+    sync.loadingEarlier = true;
+    sync.lastEarlierAt = Date.now();
+    cx?.notify();
+
+    cx.spawn(async cx => {
+      try {
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_PAGE_SCRIPT, "chat-page", targetFile, prov, String(beforeTurn), "15"],
+          { on: ctx.machine ?? null, timeout: 15000 },
+        );
+        if (r.code !== 0) return;
+        if (sync.filePath !== targetFile || sync.sessionId !== targetSession) return;
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+        const [kind, startStr] = header.split("\t");
+        if (kind === "PAGE" || kind === "EMPTY") {
+          const nextStart = Math.max(0, Number(startStr) || 0);
+          sync.startOffset = nextStart;
+          sync.hasEarlier = nextStart > 0;
+          if (body && sync.transcript) {
+            prependTranscriptLines(sync.transcript, body);
+            const thread = this.findThread(ctx);
+            if (thread) this.updateThreadFromTerminal(thread, sync);
+          }
+        }
+      } catch {
+      } finally {
+        sync.loadingEarlier = false;
+        if (this.lastScopeKey === ctx.scopeKey) cx.notify();
+      }
+    });
+  }
+
+  loadEarlierExternal(cx, ext) {
+    if (!ext?.key) return;
+    const sync = this.externalSync.get(ext.key);
+    if (!sync || sync.loadingEarlier || !sync.hasEarlier || sync.startOffset <= 0 || !sync.filePath) return;
+
+    const beforeTurn = sync.startOffset;
+    const targetFile = sync.filePath;
+    const prov = sync.provider || ext.provider || "claude";
+    sync.loadingEarlier = true;
+    sync.lastEarlierAt = Date.now();
+    cx?.notify();
+
+    cx.spawn(async cx => {
+      try {
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_PAGE_SCRIPT, "chat-page", targetFile, prov, String(beforeTurn), "15"],
+          { on: ext.machine ?? null, timeout: 15000 },
+        );
+        if (r.code !== 0 || sync.filePath !== targetFile) return;
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+        const [kind, startStr] = header.split("\t");
+        if (kind === "PAGE" || kind === "EMPTY") {
+          const nextStart = Math.max(0, Number(startStr) || 0);
+          sync.startOffset = nextStart;
+          sync.hasEarlier = nextStart > 0;
+          if (body && sync.transcript) {
+            prependTranscriptLines(sync.transcript, body);
+          }
+        }
+      } catch {
+      } finally {
+        sync.loadingEarlier = false;
+        if (this.lastExternalKey === ext.key) cx.notify();
+      }
+    });
+  }
+
+  renderLoadEarlierBar(t, sync, onLoad) {
+    if (!sync?.hasEarlier) return null;
+    const remain = Number(sync.startOffset ?? 0);
+    const label = sync.loadingEarlier
+      ? "Loading earlier turns…"
+      : remain > 0
+        ? `Load earlier turns · ${remain} earlier`
+        : "Load earlier turns";
+    return h_flex().id("chat-load-earlier-wrap").w_full().max_w(780).pb(10).justify_center()
+      .child(h_flex().id("chat-load-earlier").h(28).px(12).gap(6).items_center().rounded_full()
+        .bg(t.surface).border(1).border_color(t.border).text_size(11.5).text_color(t.muted)
+        .when(!sync.loadingEarlier, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => onLoad(cx)))
+        .when(sync.loadingEarlier, el => el.child(
+          svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
+        ))
+        .when(!sync.loadingEarlier, el => el.child(
+          svg("mods/chat/history.svg").size(12).text_color(t.dim)
+        ))
+        .child(label));
   }
 
   effectivePrefs() {
@@ -4973,6 +5092,10 @@ export default class Chat extends View {
         provider: ext.provider || "claude",
         filePath: ext.transcriptPath || "",
         byteOffset: 0,
+        startOffset: 0,
+        hasEarlier: false,
+        loadingEarlier: false,
+        lastEarlierAt: 0,
         transcript: null,
         inFlight: false,
         lastPollAt: 0,
@@ -5016,13 +5139,16 @@ export default class Chat extends View {
         const nl = out.indexOf("\n");
         const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
         const body = nl >= 0 ? out.slice(nl + 1) : "";
-        const [kind, provider, _sid, sizeStr, filePath, moreFlag] = header.split("\t");
-        hasMore = moreFlag === "1";
+        const [kind, provider, _sid, sizeStr, filePath, extraFlag] = header.split("\t");
+        hasMore = kind === "DELTA" && extraFlag === "1";
         if (kind === "FULL" || kind === "DELTA") {
           const prov = provider || providerHint;
           sync.provider = prov;
           if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
             sync.transcript = createTranscriptState(prov);
+            const startOff = kind === "FULL" ? Math.max(0, Number(extraFlag) || 0) : 0;
+            sync.startOffset = startOff;
+            sync.hasEarlier = startOff > 0;
           }
           sync.filePath = filePath;
           sync.byteOffset = Number(sizeStr) || 0;
@@ -5215,6 +5341,18 @@ export default class Chat extends View {
         this.minimapPinnedOffset = null;
       }
     }
+    if (
+      !checking() &&
+      sync?.hasEarlier &&
+      !sync.loadingEarlier &&
+      !this.timeline.following &&
+      content.height > viewport.height &&
+      Math.abs(extOffsetY) < 80 &&
+      Date.now() - (sync.lastEarlierAt ?? 0) > 400
+    ) {
+      this.loadEarlierExternal(cx, ext);
+    }
+    const extLoadEarlier = this.renderLoadEarlierBar(t, sync, cx => this.loadEarlierExternal(cx, ext));
     const extMinimapItems = deriveMinimapItems(messages);
     const extMinimapCur = estimateCurrentMinimapIndex(extMinimapItems, messages.length, {
       following: this.timeline.following,
@@ -5223,7 +5361,7 @@ export default class Chat extends View {
       viewportHeight: viewport.height,
       pinnedIndex: this.minimapPinnedIndex,
     });
-    const extMinimap = this.renderTimelineMinimap(t, messages, extMinimapCur, 1);
+    const extMinimap = this.renderTimelineMinimap(t, messages, extMinimapCur, 1 + (extLoadEarlier ? 1 : 0));
 
     return v_flex().id("chat-root").size_full().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
@@ -5240,6 +5378,7 @@ export default class Chat extends View {
           ))
           .when(messages.length > 0, el => el
             .child(div().w_full().max_w(780).pb(8).text_center().text_size(11.5).text_color(t.dim).child(startLabel))
+            .when(extLoadEarlier !== null, inner => inner.child(extLoadEarlier))
             .children(
               messages.map((msg, idx) =>
                 div().id(`row-${msg.id}`).w_full().max_w(780)
@@ -5341,7 +5480,7 @@ export default class Chat extends View {
     this.timeline = { following: step.following, lastOffset: step.lastOffset };
     this.shouldScrollBottom = false;
     if (step.follow && messages.length > 0) {
-      this.timelineScroll.scroll_to_item(messages.length - 1);
+      this.timelineScroll.scroll_to_item(messages.length - 1 + (sync?.hasEarlier ? 1 : 0));
     }
     if (this.timeline.following) {
       this.minimapPinnedIndex = null;
@@ -5353,7 +5492,20 @@ export default class Chat extends View {
         this.minimapPinnedOffset = null;
       }
     }
+    // Auto lazy-load the previous history page when the user scrolls near the top.
+    if (
+      !checking() &&
+      sync?.hasEarlier &&
+      !sync.loadingEarlier &&
+      !this.timeline.following &&
+      content.height > viewport.height &&
+      Math.abs(offsetY) < 80 &&
+      Date.now() - (sync.lastEarlierAt ?? 0) > 400
+    ) {
+      this.loadEarlierTranscript(cx, ctx);
+    }
 
+    const loadEarlierBar = this.renderLoadEarlierBar(t, sync, cx => this.loadEarlierTranscript(cx, ctx));
     const minimapItems = deriveMinimapItems(messages);
     const minimapCur = estimateCurrentMinimapIndex(minimapItems, messages.length, {
       following: this.timeline.following,
@@ -5362,7 +5514,7 @@ export default class Chat extends View {
       viewportHeight: viewport.height,
       pinnedIndex: this.minimapPinnedIndex,
     });
-    const minimap = this.renderTimelineMinimap(t, messages, minimapCur, 0);
+    const minimap = this.renderTimelineMinimap(t, messages, minimapCur, loadEarlierBar ? 1 : 0);
 
     const headerPopover = this.renderHeaderPopovers(t, ctx, thread, allScopeThreads, contextMeter, todos);
     const findBar = this.renderFindBar(t, findMatches);
@@ -5388,12 +5540,14 @@ export default class Chat extends View {
           .overflow_y_scroll().track_scroll(this.timelineScroll)
           .when(Boolean(loading), el => el.child(this.renderTerminalLoading(t, loading)))
           .when(messages.length === 0 && !loading, el => el.child(this.renderEmptyState(t, ctx, thread, sync?.screenPreview || "")))
-          .when(messages.length > 0, el => el.children(
-            messages.map((msg, idx) =>
-              div().id(`row-${msg.id}`).w_full().max_w(780)
-                .child(this.renderMessage(t, msg, thread, messages, idx, running, msg.id === activeFindMsgId, workingElapsed))
-            )
-          )))
+          .when(messages.length > 0, el => el
+            .when(loadEarlierBar !== null, inner => inner.child(loadEarlierBar))
+            .children(
+              messages.map((msg, idx) =>
+                div().id(`row-${msg.id}`).w_full().max_w(780)
+                  .child(this.renderMessage(t, msg, thread, messages, idx, running, msg.id === activeFindMsgId, workingElapsed))
+              )
+            )))
         .when(minimap !== null, el => el.child(minimap))
         .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8))
         .when(scrollPill !== null, el => el.child(scrollPill)))

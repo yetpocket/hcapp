@@ -40,8 +40,6 @@ export default class TerminalsPane extends View {
     // Shells often put the folder in their title already.
     const title = p.title || "shell";
     const dir = where && !title.includes(where) && !/^[~/]/.test(title) ? where : "";
-    // The agent's task note (`hc label`), when its terminal carries one.
-    const goal = p.terminal ? terminals().find(t => t.address === p.terminal)?.labels?.["hctui.goal"] : null;
     return h_flex()
       .id(`tm-head-${pane}`)
       .size_full()
@@ -55,8 +53,6 @@ export default class TerminalsPane extends View {
         el.child(g.tint ? svg(g.icon).size(16).flex_none().text_color("#d6d8db") : image(g.icon).w(15).h(15).flex_none()),
       )
       .child(div().flex_none().max_w(320).truncate().font_semibold().text_color(p.focused ? "#e8e9eb" : "#a9adb3").child(title))
-      .when(Boolean(goal), el => el.child(div().id(`tm-goal-${pane}`).flex_none().max_w(240).truncate()
-        .text_size(13).text_color("#8b8f95").child(`· ${goal}`)))
       .child(div().flex_1().truncate().text_color("#8b8f95").child(dir))
       .child(this.button(`th-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
       .child(this.button(`th-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))

@@ -90,11 +90,11 @@ test("busy tabs include only working agents in tab order, excluding non-agent co
   ]);
 });
 
-test("a busy agent's task note names its tab row", () => {
+test("a busy agent's tab row aligns with the tab bar label (live title, else program name)", () => {
   const { list } = harness();
   const s = space("s1", [{ id: "t1", name: "2", named: false, settled: false }]);
-  const rows = list.busyTabs(s, [{ pane: "p1", tab: "t1", status: "working", running: null, program: { name: "Claude" } }],
-    [{ address: "a1", space: "s1", tab: "t1", status: "working", program: { name: "Claude" }, labels: { "hctui.goal": "Fix OAuth retry" } }]);
+  const rows = list.busyTabs(s, [{ pane: "p1", tab: "t1", status: "working", running: null, title: "Fix OAuth retry", program: { key: "claude", name: "Claude" } }],
+    [{ address: "a1", pane: "p1", space: "s1", tab: "t1", status: "working", title: "Fix OAuth retry", program: { key: "claude", name: "Claude" } }]);
   expect(rows.map((r: any) => r.name)).toEqual(["Fix OAuth retry"]);
 });
 

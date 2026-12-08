@@ -50,7 +50,10 @@ import {
   createTranscriptState,
   appendClaudeTranscriptLines,
   appendCodexTranscriptLines,
+  prependTranscriptLines,
+  formatByteSize,
   SESSION_POLL_SCRIPT,
+  SESSION_PAGE_SCRIPT,
 } from "../defaults/mods/chat/terminal-sync.js";
 
 test("discovers Claude settings and Codex TOML + models.json catalog (including DeepSeek-Flash)", () => {
@@ -477,7 +480,8 @@ test("chat threads are isolated per terminal even within the same space", async 
     createThread, deriveThreadTitle: (s: string) => s, threadScopeKey,
     isFishShell, detectTerminalProvider, formatPromptForTerminal,
     buildInteractiveLaunchCommand, createTranscriptState,
-    appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+    appendClaudeTranscriptLines, appendCodexTranscriptLines,
+    prependTranscriptLines, formatByteSize, SESSION_POLL_SCRIPT, SESSION_PAGE_SCRIPT,
     ...terminalPrompt,
     ...minimap,
     ...voice,
@@ -1004,7 +1008,8 @@ test("chat supports image paste, staged previews, remote hc put upload, and tran
     createThread, deriveThreadTitle: (s: string) => s, threadScopeKey,
     isFishShell, detectTerminalProvider, formatPromptForTerminal,
     buildInteractiveLaunchCommand, createTranscriptState,
-    appendClaudeTranscriptLines, appendCodexTranscriptLines, SESSION_POLL_SCRIPT,
+    appendClaudeTranscriptLines, appendCodexTranscriptLines,
+    prependTranscriptLines, formatByteSize, SESSION_POLL_SCRIPT, SESSION_PAGE_SCRIPT,
     ...terminalPrompt,
     ...minimap,
     ...voice,

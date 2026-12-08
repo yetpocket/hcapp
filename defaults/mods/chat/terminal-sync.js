@@ -986,6 +986,312 @@ export function appendCodexTranscriptLines(state, chunk) {
   return changed;
 }
 
+export function formatByteSize(bytes) {
+  const n = Number(bytes ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+/**
+ * Parses an earlier history page (`chunk`) and prepends it ahead of `state.messages`,
+ * deduplicating by UUID/ID and seamlessly merging an assistant turn split across the
+ * page boundary so lazy scroll-up pagination never fragments a single long turn.
+ */
+export function prependTranscriptLines(state, chunk) {
+  if (!state || !chunk || typeof chunk !== "string") return false;
+  const page = createTranscriptState(state.provider);
+  const changed = state.provider === "codex"
+    ? appendCodexTranscriptLines(page, chunk)
+    : appendClaudeTranscriptLines(page, chunk);
+  if (!changed && !page.messages.length) return false;
+
+  for (const uuid of page._seenUuids) state._seenUuids.add(uuid);
+  for (const [tid, item] of page._toolById.entries()) {
+    if (!state._toolById.has(tid)) state._toolById.set(tid, item);
+  }
+  if (!state.model && page.model) state.model = page.model;
+  if (!state.requestModel && page.requestModel) state.requestModel = page.requestModel;
+  if (!state.contextWindow && page.contextWindow) state.contextWindow = page.contextWindow;
+  if (!state.permissionMode && page.permissionMode) state.permissionMode = page.permissionMode;
+
+  if (!page.messages.length) return changed;
+
+  const existingIds = new Set(state.messages.map(m => m.id));
+  const fresh = page.messages.filter(m => !existingIds.has(m.id));
+  if (!fresh.length) return false;
+
+  const lastOld = fresh[fresh.length - 1];
+  const firstCur = state.messages[0];
+  if (lastOld && firstCur && lastOld.role === "assistant" && firstCur.role === "assistant") {
+    const existingWorkIds = new Set((firstCur.work ?? []).map(w => w.id));
+    const earlierWork = (lastOld.work ?? []).filter(w => !existingWorkIds.has(w.id));
+    firstCur.work = [...earlierWork, ...(firstCur.work ?? [])];
+    if (lastOld.text && !firstCur.text) {
+      firstCur.text = lastOld.text;
+    } else if (lastOld.text && firstCur.text && !firstCur.text.startsWith(lastOld.text)) {
+      firstCur.text = `${lastOld.text}\n\n${firstCur.text}`;
+    }
+    if (!firstCur.proposedPlan && lastOld.proposedPlan) firstCur.proposedPlan = lastOld.proposedPlan;
+    if (!firstCur.durationMs && lastOld.durationMs) firstCur.durationMs = lastOld.durationMs;
+    fresh.pop();
+  }
+
+  state.messages = [...fresh, ...state.messages];
+  return true;
+}
+
+// Shared Python helper embedded in both SESSION_POLL_SCRIPT and SESSION_PAGE_SCRIPT
+// to slice large (>1.5MB) transcripts by complete conversation TURNS (User input +
+// AI response), keeping 100% of user text & assistant responses while trimming giant
+// thinking signatures / tool_result blobs so 1 turn never takes 10+ MB to load.
+const TURN_SLICE_PYTHON = `
+import json, os, re, sys
+
+STRIP_TAGS_RE = re.compile(r"<(?:system-reminder|local-command-caveat|local-command-stdout|local-command-stderr|command-name|command-message|command-args)>[\\s\\S]*?</(?:system-reminder|local-command-caveat|local-command-stdout|local-command-stderr|command-name|command-message|command-args)>")
+
+def is_real_claude_user(o):
+    if o.get("type") != "user" or o.get("isMeta"):
+        return False
+    m = o.get("message")
+    if not isinstance(m, dict):
+        return False
+    c = m.get("content")
+    if isinstance(c, str):
+        return bool(STRIP_TAGS_RE.sub("", c).strip())
+    if isinstance(c, list):
+        for b in c:
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                if STRIP_TAGS_RE.sub("", b["text"]).strip():
+                    return True
+    return False
+
+def is_real_codex_user(o):
+    if o.get("type") != "response_item":
+        return False
+    p = o.get("payload")
+    if not isinstance(p, dict) or p.get("type") != "message" or p.get("role") != "user":
+        return False
+    parts = p.get("content") or []
+    txt = "\\n".join(c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") in ("input_text", "text") and isinstance(c.get("text"), str)).strip()
+    if not txt:
+        return False
+    for pre in ("# AGENTS.md instructions", "<environment_context>", "<permissions instructions>", "<INSTRUCTIONS>"):
+        if txt.startswith(pre):
+            return False
+    return True
+
+def trim_tool_input(name, inp):
+    if not isinstance(inp, dict):
+        return inp
+    if name in ("AskUserQuestion", "ExitPlanMode", "TodoWrite", "TaskCreate", "TaskUpdate", "update_plan"):
+        return inp
+    out = {}
+    for k, v in inp.items():
+        if isinstance(v, str):
+            limit = 2048 if k in ("old_string", "new_string", "content", "command", "patch", "input") else 320
+            out[k] = v[:limit]
+        elif k == "edits" and isinstance(v, list):
+            out[k] = [
+                {ek: (ev[:1024] if isinstance(ev, str) else ev) for ek, ev in ed.items()}
+                for ed in v[:4] if isinstance(ed, dict)
+            ]
+        elif isinstance(v, (int, float, bool)) or v is None:
+            out[k] = v
+    return out
+
+def project_claude(o):
+    if not isinstance(o, dict) or o.get("isMeta"):
+        return None, False
+    t = o.get("type")
+    if t == "api-request":
+        p = o.get("params") or {}
+        if isinstance(p, dict):
+            return {"type": "api-request", "params": {"model": p.get("model"), "betas": p.get("betas")}}, False
+        return None, False
+    if t == "permission-mode":
+        return {"type": "permission-mode", "permissionMode": o.get("permissionMode")}, False
+    if t == "system":
+        if o.get("subtype") in ("compact_boundary", "turn_duration", "api_error"):
+            return o, False
+        return None, False
+    if t not in ("user", "assistant"):
+        return None, False
+    m = o.get("message")
+    if not isinstance(m, dict):
+        return None, False
+    new_turn = is_real_claude_user(o)
+    c = m.get("content")
+    if isinstance(c, list):
+        nc = []
+        for b in c:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if bt == "thinking":
+                th = str(b.get("thinking") or "").strip()
+                if th:
+                    nc.append({"type": "thinking", "thinking": th[:400]})
+            elif bt == "tool_result":
+                bc = b.get("content")
+                if isinstance(bc, list):
+                    bc = "\\n".join(x.get("text", "") if isinstance(x, dict) else str(x) for x in bc)
+                nc.append({
+                    "type": "tool_result",
+                    "tool_use_id": b.get("tool_use_id"),
+                    "is_error": b.get("is_error"),
+                    "content": str(bc or "")[:500],
+                })
+            elif bt == "tool_use":
+                nc.append({
+                    "type": "tool_use",
+                    "id": b.get("id"),
+                    "name": b.get("name"),
+                    "input": trim_tool_input(b.get("name"), b.get("input")),
+                })
+            elif bt == "text":
+                # Always keep 100% of user input text and assistant response text untruncated.
+                nc.append({"type": "text", "text": b.get("text", "")})
+        nm = {k: v for k, v in m.items() if k in ("role", "model", "usage", "id")}
+        nm["content"] = nc
+    else:
+        nm = {k: v for k, v in m.items() if k in ("role", "model", "usage", "id", "content")}
+    out = {k: v for k, v in o.items() if k in ("type", "uuid", "timestamp", "permissionMode", "isApiErrorMessage")}
+    out["message"] = nm
+    return out, new_turn
+
+def project_codex(o):
+    if not isinstance(o, dict):
+        return None, False
+    t = o.get("type")
+    if t == "turn_context":
+        return o, False
+    if t == "event_msg":
+        p = o.get("payload") or {}
+        if isinstance(p, dict) and p.get("type") in ("token_count", "context_compacted", "error"):
+            return o, False
+        return None, False
+    if t != "response_item":
+        return None, False
+    p = o.get("payload")
+    if not isinstance(p, dict):
+        return None, False
+    new_turn = is_real_codex_user(o)
+    pt = p.get("type")
+    if pt in ("function_call_output", "custom_tool_call_output"):
+        out_val = p.get("output")
+        if isinstance(out_val, str) and len(out_val) > 500:
+            p = dict(p, output=out_val[:500])
+            o = dict(o, payload=p)
+    elif pt in ("function_call", "custom_tool_call"):
+        inp_val = p.get("input")
+        if isinstance(inp_val, str) and len(inp_val) > 2048:
+            p = dict(p, input=inp_val[:2048])
+            o = dict(o, payload=p)
+    return o, new_turn
+
+def load_turns(path, provider):
+    proj = project_codex if provider == "codex" else project_claude
+    preamble = []
+    turns = []
+    current = []
+    latest_meta = {}
+    with open(path, "rb") as f:
+        for raw in f:
+            if not raw.strip().startswith(b"{"):
+                continue
+            try:
+                o = json.loads(raw)
+            except Exception:
+                continue
+            item, is_user_turn = proj(o)
+            if item is None:
+                continue
+            it = item.get("type")
+            if it in ("api-request", "permission-mode", "turn_context"):
+                latest_meta[it] = item
+            if is_user_turn:
+                if current:
+                    turns.append(current)
+                current = [item]
+            else:
+                if current:
+                    current.append(item)
+                else:
+                    preamble.append(item)
+    if current:
+        turns.append(current)
+    elif preamble:
+        turns.append(preamble)
+        preamble = []
+    if preamble and turns:
+        turns[0] = preamble + turns[0]
+    return turns, list(latest_meta.values())
+
+def encode_turns(turns_slice, meta_items, max_bytes=4500000):
+    out = []
+    used = 0
+    for m in meta_items:
+        enc = (json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\\n").encode("utf-8")
+        out.append(enc)
+        used += len(enc)
+    for turn in turns_slice:
+        for item in turn:
+            enc = (json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\\n").encode("utf-8")
+            if used + len(enc) > max_bytes:
+                # Never drop real user or assistant text replies even in extreme turns
+                is_dialogue = (
+                    (item.get("type") in ("user", "assistant") and isinstance(item.get("message"), dict) and (
+                        isinstance(item["message"].get("content"), str) or
+                        any(isinstance(b, dict) and b.get("type") == "text" for b in (item["message"].get("content") or []))
+                    )) or
+                    (item.get("type") == "response_item" and isinstance(item.get("payload"), dict) and item["payload"].get("type") == "message")
+                )
+                if not is_dialogue:
+                    continue
+            out.append(enc)
+            used += len(enc)
+    return out
+`;
+
+// POSIX shell script run via `exec("sh", ["-c", SESSION_PAGE_SCRIPT, "chat-page", filePath, provider, beforeTurn, pageTurns], { on: machine })`.
+// Loads the previous `pageTurns` complete conversation turns (User input + AI response) before `beforeTurn`.
+export const SESSION_PAGE_SCRIPT = `
+file="$1"
+provider="$2"
+before_turn="\${3:-0}"
+page_turns="\${4:-15}"
+
+if [ -z "$file" ] || [ ! -f "$file" ] || [ "$before_turn" -le 0 ]; then
+  printf 'EMPTY\\t0\\t0\\n'
+  exit 0
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$file" "$provider" "$before_turn" "$page_turns" <<'PY'
+${TURN_SLICE_PYTHON}
+file, provider, before_s, page_s = sys.argv[1:5]
+before_turn = int(before_s) if before_s.isdigit() else 0
+page_turns = max(1, min(50, int(page_s) if page_s.isdigit() else 15))
+turns, meta = load_turns(file, provider)
+end_idx = min(len(turns), before_turn)
+start_idx = max(0, end_idx - page_turns)
+if end_idx <= start_idx:
+    sys.stdout.write("EMPTY\\t0\\t0\\n")
+    sys.exit(0)
+encoded = encode_turns(turns[start_idx:end_idx], [])
+sys.stdout.write(f"PAGE\\t{start_idx}\\t{end_idx}\\n")
+sys.stdout.flush()
+for chunk in encoded:
+    sys.stdout.buffer.write(chunk)
+PY
+  exit 0
+fi
+
+printf 'EMPTY\\t0\\t0\\n'
+`;
+
 // POSIX shell script run via `exec("sh", ["-c", SESSION_POLL_SCRIPT, "sh", pid, cwd, hintPath, byteOffset, providerHint], { on: machine })`.
 // Resolves the live Claude Code or Codex transcript file for a terminal PID and returns only new bytes.
 export const SESSION_POLL_SCRIPT = `
@@ -1077,12 +1383,13 @@ fi
 
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$file" "$provider" "$session_id" "$hint" "$offset" <<'PY'
-import os, sys
+${TURN_SLICE_PYTHON}
 file, provider, sid, hint, offset_s = sys.argv[1:6]
 offset = int(offset_s) if offset_s.isdigit() else 0
 max_chunk = 2000000
 max_catchup = 20000000
-full_tail = 2500000
+full_raw_limit = 1500000
+initial_turns = 15
 size = os.path.getsize(file)
 if file == hint and size == offset:
     sys.stdout.write("UNCHANGED\\n")
@@ -1118,14 +1425,27 @@ if file == hint and 0 < offset < size and (size - offset) <= max_catchup:
         more = "\\t1" if next_off < size else ""
         sys.stdout.write(f"DELTA\\t{provider}\\t{sid}\\t{next_off}\\t{file}{more}\\n")
         sys.exit(0)
-with open(file, "rb") as f:
-    if size > full_tail:
-        f.seek(size - full_tail)
-        f.readline()
-    data = f.read()
-sys.stdout.write(f"FULL\\t{provider}\\t{sid}\\t{size}\\t{file}\\n")
+
+# Small transcript (<= 1.5MB): return raw bytes directly.
+if size <= full_raw_limit:
+    with open(file, "rb") as f:
+        data = f.read()
+    sys.stdout.write(f"FULL\\t{provider}\\t{sid}\\t{size}\\t{file}\\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(data)
+    sys.exit(0)
+
+# Large transcript (> 1.5MB): load the latest 15 COMPLETE conversation turns (each turn
+# always pairs the user's full prompt with the AI's full final response), returning
+# earlier turn count in the 6th column for lazy scroll-up pagination by turns.
+turns, meta = load_turns(file, provider)
+start_turn = max(0, len(turns) - initial_turns)
+encoded = encode_turns(turns[start_turn:], meta)
+extra = f"\\t{start_turn}" if start_turn > 0 else ""
+sys.stdout.write(f"FULL\\t{provider}\\t{sid}\\t{size}\\t{file}{extra}\\n")
 sys.stdout.flush()
-sys.stdout.buffer.write(data)
+for chunk in encoded:
+    sys.stdout.buffer.write(chunk)
 PY
   exit 0
 fi
@@ -1138,6 +1458,7 @@ fi
 
 max_chunk=2000000
 max_catchup=20000000
+full_tail=1500000
 
 if [ "$file" = "$hint" ] && [ "$offset" -gt 0 ] && [ "$size" -gt "$offset" ]; then
   delta=$((size - offset))
@@ -1153,10 +1474,12 @@ if [ "$file" = "$hint" ] && [ "$offset" -gt 0 ] && [ "$size" -gt "$offset" ]; th
   fi
 fi
 
-printf 'FULL\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
-if [ "$size" -gt 2500000 ]; then
-  tail -c 2500000 "$file" | sed '1d'
+if [ "$size" -gt "$full_tail" ]; then
+  start_off=$((size - full_tail))
+  printf 'FULL\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file" "$start_off"
+  tail -c "$full_tail" "$file" | sed '1d'
 else
+  printf 'FULL\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
   cat "$file"
 fi
 `;

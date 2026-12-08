@@ -236,13 +236,10 @@ transcript polling retains incomplete JSONL records until their remaining bytes
 arrive, so a write split across polls does not lose a message.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
-space), and pane headers show their folder's git branch. An agent's task note
-(`agent-note`, written to its terminal as `hctui.goal` and `hctui.summary`)
-titles its sidebar row when it has no name, sits softly beside its pane
-header's name, is the row's hover label (status, time, goal, summary, place),
-and names the toast when it needs you or finishes (its summary, else the
-place); each Done and Idle row's `x` button closes and
-ends that agent permanently.
+space), and pane headers show their folder's git branch. Sidebar agent rows
+align their displayed name directly with the tab bar (named tab, else live
+terminal title, else program name); each Working, Done and Idle row's `x`
+button closes and ends that agent permanently.
 
 Under Settings > Look, Pane gaps sets the space between split panes
 (off, 4, 8 or 12), and Sidebar button chooses whether the button folds
@@ -266,13 +263,6 @@ remembers whether it is open. Other agent groups fold for the current session.
 
 Herdr also ships `terminals` ("Terminals", with tabs in the title bar and
 a space picker) and `win98` ("Herdr 98", a desktop in the `win98` mod).
-`agent-note` ("Task note", no place) is the dialog for an agent's goal and
-summary: it writes them with `hc label`, a terminal's or agent row's
-right-click menu and the sidebar's note button open it for that terminal, and
-the palette entry falls back to the focused one. `scripts/agent-context-hook.py` in the source tree
-fills the same labels from Claude Code hooks (`UserPromptSubmit` refreshes the
-goal on substantive prompts and refines it in the background with `claude -p`;
-`Stop` and `Notification` write the summary).
 Add a layout by writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
@@ -1490,7 +1480,7 @@ All of it is in `herdr.d.ts`. In short:
   `panes()` still lists only model panes; none is focused while a terminal block is.
   `panes()[i].running` names the command a terminal is busy with ("cargo test"),
   and is null at a shell's prompt, in a mod pane or for an agent. `panes()[i].labels`
-  is its terminal's labels (a task note's `hctui.goal` names its tab, as in the lists).
+  is its terminal's labels.
   `terminalRows(terminal, from, count)` reads up to 128 terminal rows with their cell
   text, widths and wraps for copy-mode motions and searches, or returns null without
   an attached view. Reading rows does not subscribe to terminal output.

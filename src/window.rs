@@ -141,24 +141,13 @@ fn unix_agent_argv(sh: String, cmd: Vec<String>, login: bool) -> Vec<String> {
     run
 }
 
-/// A toast's title and body for an agent alert: the agent's task note
-/// (`hctui.goal`) names the work and its latest conclusion (`hctui.summary`)
-/// says where it stands, with the place as the fallback body. Every Herdr
-/// client writes the same labels, so the toast says what the lists say.
-fn alert_text(name: &str, alert: model::Alert, record: Option<&Value>, place: Option<String>) -> (String, Option<String>) {
-    let label = |key: &str| record.and_then(|r| r.pointer(&format!("/labels/{key}"))).and_then(Value::as_str)
-        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let goal = label("hctui.goal");
-    let summary = label("hctui.summary");
-    let (title, verb) = match alert {
-        model::Alert::Blocked => (format!("{name} needs you"), "needs you"),
-        model::Alert::Done => (format!("{name} finished"), "finished"),
+/// A toast's title and body for an agent alert.
+fn alert_text(name: &str, alert: model::Alert, _record: Option<&Value>, place: Option<String>) -> (String, Option<String>) {
+    let title = match alert {
+        model::Alert::Blocked => format!("{name} needs you"),
+        model::Alert::Done => format!("{name} finished"),
     };
-    let title = match goal {
-        Some(goal) => format!("{goal} · {verb}"),
-        None => title,
-    };
-    (title, summary.or(place))
+    (title, place)
 }
 
 fn launch_failure(record: &Value, output: &str) -> Option<String> {
@@ -6750,20 +6739,11 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_task_note_names_its_toast_and_its_summary_says_where_it_stands() {
+    fn agent_alert_toast_uses_agent_name_and_place() {
         use super::{alert_text, model};
-        use serde_json::json;
         let place = Some("Project / Build".to_owned());
-        // Without a note, the toast says what it always did.
         assert_eq!(alert_text("Claude", model::Alert::Done, None, place.clone()), ("Claude finished".into(), place.clone()));
-        let note = json!({"labels": {"hctui.goal": "Fix OAuth retry", "hctui.summary": "Tests green"}});
-        assert_eq!(
-            alert_text("Claude", model::Alert::Blocked, Some(&note), place.clone()),
-            ("Fix OAuth retry · needs you".into(), Some("Tests green".into())),
-        );
-        // An empty label is no label; the place still says where the agent lives.
-        let blank = json!({"labels": {"hctui.goal": " ", "hctui.summary": ""}});
-        assert_eq!(alert_text("Claude", model::Alert::Done, Some(&blank), place.clone()), ("Claude finished".into(), place));
+        assert_eq!(alert_text("Claude", model::Alert::Blocked, None, place.clone()), ("Claude needs you".into(), place));
     }
 
     #[test]

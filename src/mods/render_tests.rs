@@ -1478,20 +1478,14 @@ fn pane_header_divider_faces_the_terminal(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_pane_header_shows_the_agents_task_note_beside_its_name(cx: &mut TestAppContext) {
+fn pane_headers_omit_removed_task_note_goal_label(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     for entry in ["mods/pane", "mods/sheet-pane"] {
         let mut values = fixture(true, props(), updates("current", "current"));
-        let tree = describe_with_values(cx, &staged, entry, values.clone(), None).unwrap();
-        assert!(!tree.contains("ph-goal-"), "{entry} without a note: {tree}");
-        // t1's terminal carries the note; the header finds it by its terminal address.
         values.get_mut("terminals").unwrap()[0]["labels"] = json!({"hctui.goal": "Fix OAuth retry"});
         let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
-        let lines: Vec<&str> = tree.lines().collect();
-        let at = lines.iter().position(|l| l.contains("ph-goal-p1")).unwrap_or_else(|| panic!("{entry}: no goal: {tree}"));
-        let goal = lines[at..].iter().take(3).copied().collect::<Vec<_>>().join("\n");
-        assert!(goal.contains("Fix OAuth retry"), "{entry}: {goal}");
+        assert!(!tree.contains("ph-goal-"), "{entry} should not render task note goal: {tree}");
     }
 }
 
@@ -1979,6 +1973,28 @@ fn chat_renders_proposed_plan_diff_stats_context_meter_and_find_bar(cx: &mut Tes
     assert!(tree.contains("+3") && tree.contains("-1"), "{tree}");
     assert!(tree.contains("Context compacted"), "{tree}");
     assert!(tree.contains("cite-a1") && tree.contains("fork-a1") && tree.contains("rewind-u1"), "{tree}");
+
+    // When a large transcript has earlier unloaded pages, render the lazy "Load earlier messages" bar at top.
+    let mut lazy_values = fixture(true, props(), updates("current", "current"));
+    lazy_values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
+    }]));
+    let lazy_setup = r#"
+        const sync = this.ensureTermSync(this.currentContext().terminalId);
+        sync.hasLoaded = true;
+        sync.hasEarlier = true;
+        sync.startOffset = 12;
+        sync.filePath = "/tmp/big.jsonl";
+        sync.transcript = {
+          provider: "claude",
+          model: "DeepSeek-V4.1-Flash",
+          messages: [{ id: "a-tail", role: "assistant", text: "Latest reply", work: [], at: 1700000002000 }],
+          todos: [],
+          usage: null,
+        };
+    "#;
+    let lazy_tree = describe_with_values(cx, &staged, "mods/chat", lazy_values, Some(lazy_setup)).unwrap();
+    assert!(lazy_tree.contains("chat-load-earlier") && lazy_tree.contains("12 earlier"), "{lazy_tree}");
 }
 
 #[gpui::test]

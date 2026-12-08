@@ -164,12 +164,23 @@ export class SpaceList {
       if (p.pane) paneById.set(p.pane, p);
       if (p.cwd && !cwdByTab.has(p.tab)) cwdByTab.set(p.tab, p.cwd);
     }
+    const cleanTitle = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
     const busy = new Map();
     for (const a of list) {
-      // An agent with a task note names its tab by the note, as the agents list does.
+      // Align busy tab naming with the tab bar's label rule: live telling title, else program name.
       if (a.space === space.id && a.status === "working") {
-        const cwd = paneById.get(a.pane)?.cwd || cwdByTab.get(a.tab) || space.folder || "";
-        busy.set(a.tab, { agent: true, name: a.labels?.["hctui.goal"] || a.program?.name || a.app || "agent", program: a.program, cwd });
+        const pane = paneById.get(a.pane);
+        const cwd = pane?.cwd || cwdByTab.get(a.tab) || space.folder || "";
+        const prog = pane?.program?.name ?? a.program?.name;
+        const rawTitle = pane?.title ?? a.title ?? "";
+        const live = cleanTitle(rawTitle);
+        const isPath = /^[~/]|^[A-Za-z]:\\/.test(rawTitle.replace(/^[^\p{L}\p{N}~/]+/u, ""));
+        const telling = Boolean(
+          live && live !== (pane?.terminal ?? a.address) && live !== prog && !isPath && !live.includes("@") &&
+          live.toLowerCase() !== (pane?.program?.key ?? a.program?.key ?? "").toLowerCase(),
+        );
+        const name = telling ? live : (prog || a.app || "agent");
+        busy.set(a.tab, { agent: true, name, program: a.program, cwd });
       }
     }
     const rows = [];
@@ -177,7 +188,8 @@ export class SpaceList {
       if (tab.settled) continue;
       const work = busy.get(tab.id);
       if (!work) continue;
-      const name = tab.named && tab.name ? tab.name : work.name;
+      const prog = work.program?.name;
+      const name = tab.named && tab.name && tab.name !== prog ? tab.name : work.name;
       rows.push({ id: tab.id, name, program: work.program, agent: work.agent, cwd: work.cwd });
     }
     return rows;

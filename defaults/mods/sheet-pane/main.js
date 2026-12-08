@@ -62,8 +62,6 @@ export default class Pane extends View {
     const title = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
     const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
-    // The agent's task note (`hc label`), when its terminal carries one.
-    const goal = p.terminal ? terminals().find(t => t.address === p.terminal)?.labels?.["hctui.goal"] : null;
     const st = p.status;
     return h_flex()
       .id(`pane-head-${pane}`)
@@ -77,9 +75,6 @@ export default class Pane extends View {
       .on_click(() => run("pane.focus", { pane }))
       .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
-      // The agent's task note, softly beside its name; it leaves cleanly when narrow.
-      .when(Boolean(goal), el => el.child(div().id(`ph-goal-${pane}`).flex_none().truncate().max_w(240).text_size(11.5)
-        .text_color(t.dim).child(`· ${goal}`)))
       .when(p.zoomed, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(7).gap(5).items_center().rounded(6)
         .bg(t.accent + "24").text_size(11).font_medium().text_color(t.accent).cursor_pointer()
         .hover(s => s.bg(t.accent + "38")).tooltip("Show all panes")

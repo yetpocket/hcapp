@@ -106,12 +106,12 @@ test("recently finished agents on a fresh window also appear under Idle", () => 
   expect(ids).toContain("agent-idle-x-t2");
 });
 
-test("an agent row's hover label previews its note and where it lives", () => {
+test("an agent row's hover label previews status, age, tab title, and path without task note fields", () => {
   const now = Date.now();
   const { agents } = harness({
     list: [{
       ...agent("t1", "blocked"),
-      labels: { "hctui.goal": "Fix OAuth retry", "hctui.summary": "Waiting on the token" },
+      labels: { "hctui.goal": "Ignored goal", "hctui.summary": "Ignored summary" },
     }],
     changed: { t1: { s: "blocked", at: now - 3 * 60 * 1000 } },
   });
@@ -120,10 +120,10 @@ test("an agent row's hover label previews its note and where it lives", () => {
     const tip = TIPS.get(el);
     if (tip) tips.push(tip);
   });
-  const tip = tips.find((t) => t.includes("Goal: Fix OAuth retry"));
+  const tip = tips.find((t) => t.includes("Needs you · 3m"));
   expect(tip).toBeDefined();
-  expect(tip).toContain("Needs you · 3m");
-  expect(tip).toContain("Summary: Waiting on the token");
+  expect(tip).not.toContain("Goal:");
+  expect(tip).not.toContain("Summary:");
   expect(tip).toContain("Project");
 });
 
@@ -156,7 +156,7 @@ test("priority sections render in exact order Needs you, Done, Working, Idle", (
   ]);
 });
 
-test("agent row follows tab name live, shows machine on the same line, and shows path below", () => {
+test("agent row aligns identically with tab bar label, shows machine on the same line, and shows path below", () => {
   const now = Date.now();
   const tabs = [
     { id: "tab1", name: "Fix OAuth login", named: true },
@@ -165,7 +165,7 @@ test("agent row follows tab name live, shows machine on the same line, and shows
   const { agents } = harness({
     list: [
       { ...agent("t1", "working"), tab: "tab1" },
-      { ...agent("devbox/t2", "working"), tab: "tab2", labels: { "hctui.goal": "Review gateway" } },
+      { ...agent("devbox/t2", "working"), tab: "tab2", title: "Review gateway", labels: { "hctui.goal": "Stale goal" } },
     ],
     tabs,
     paneCwds: {
@@ -189,6 +189,7 @@ test("agent row follows tab name live, shows machine on the same line, and shows
   expect(textOf(tree, "agent-name-devbox/t2")).toEqual(["Review gateway"]);
   expect(textOf(tree, "agent-machine-devbox/t2")).toEqual(["devbox"]);
   expect(textOf(tree, "agent-path-devbox/t2")).toEqual(["/data00/codes/gateway"]);
+  expect(idsOf(tree)).not.toContain("note-t1");
 
   // Renaming the tab updates the agent row's name immediately.
   tabs[0].name = "Renamed tab";

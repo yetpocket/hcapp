@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   SESSION_POLL_SCRIPT,
+  SESSION_PAGE_SCRIPT,
   createTranscriptState,
   appendClaudeTranscriptLines,
+  prependTranscriptLines,
+  formatByteSize,
 } from "../defaults/mods/chat/terminal-sync.js";
 import {
   parseTerminalScreenPrompt,
@@ -130,6 +133,156 @@ test.skipIf(process.platform === "win32")("single oversized >2.5MB JSONL record 
     }
 
     expect(state.messages.some((m: any) => m.text === "Recovered after giant record.")).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function runSessionPage(filePath: string, provider: string, beforeTurn: number, pageTurns = 15) {
+  const p = Bun.spawn(
+    ["sh", "-c", SESSION_PAGE_SCRIPT, "chat-page", filePath, provider, String(beforeTurn), String(pageTurns)],
+    { env: { PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" }, stdout: "pipe", stderr: "pipe" },
+  );
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(p.stdout).text(),
+    new Response(p.stderr).text(),
+    p.exited,
+  ]);
+  return { code, stdout, stderr };
+}
+
+test.skipIf(process.platform === "win32")("single-turn >4MB transcript with heavy thinking/tools shows BOTH user prompt and AI reply immediately in 1 load", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hcapp-single-turn-big-"));
+  try {
+    const configDir = join(dir, ".claude");
+    const sessionsDir = join(configDir, "sessions");
+    const projDir = join(configDir, "projects", "-repo");
+    await Bun.write(join(sessionsDir, `${process.pid}.json`), JSON.stringify({ sessionId: "one-turn-sid", cwd: "/repo" }));
+
+    const lines: string[] = [
+      JSON.stringify({
+        uuid: "u-first",
+        type: "user",
+        timestamp: "2026-12-08T00:00:00Z",
+        message: { role: "user", content: "原始第一条提问：请全量审计 sign_service 与 gm_machine 差异。" },
+      }),
+    ];
+    const hugeOut = "日志输出内容".repeat(2500);
+    const hugeSig = "S".repeat(12_000);
+    for (let i = 0; i < 90; i++) {
+      lines.push(JSON.stringify({
+        uuid: `th-${i}`,
+        type: "assistant",
+        timestamp: "2026-12-08T00:05:00Z",
+        message: {
+          role: "assistant",
+          model: "DeepSeek-V4.1-Flash",
+          content: [
+            { type: "thinking", thinking: `深度思考 ${i}`, signature: hugeSig },
+            { type: "tool_use", id: `call-${i}`, name: "Bash", input: { command: `git grep pat_${i}` } },
+          ],
+        },
+      }));
+      lines.push(JSON.stringify({
+        uuid: `tr-${i}`,
+        type: "user",
+        timestamp: "2026-12-08T00:05:01Z",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: `call-${i}`, content: hugeOut }] },
+      }));
+    }
+    lines.push(JSON.stringify({
+      uuid: "a-final",
+      type: "assistant",
+      timestamp: "2026-12-08T02:00:00Z",
+      message: { role: "assistant", model: "DeepSeek-V4.1-Flash", content: [{ type: "text", text: "最终结论：所有模块已核对完成。" }] },
+    }));
+    const rawContent = lines.join("\n") + "\n";
+    expect(Buffer.byteLength(rawContent, "utf8")).toBeGreaterThan(4_000_000);
+    await Bun.write(join(projDir, "one-turn-sid.jsonl"), rawContent);
+
+    const res = await runSessionPoll(configDir, "", 0);
+    expect(res.code, res.stderr).toBe(0);
+    const nl = res.stdout.indexOf("\n");
+    const header = res.stdout.slice(0, nl).trim();
+    const body = res.stdout.slice(nl + 1);
+    const [kind, , , , , earlierTurnsStr] = header.split("\t");
+    expect(kind).toBe("FULL");
+    expect(earlierTurnsStr).toBeUndefined();
+    expect(body).not.toContain("�");
+
+    const state = createTranscriptState("claude");
+    appendClaudeTranscriptLines(state, body);
+    expect(state.messages).toHaveLength(2);
+    expect(state.messages[0]).toMatchObject({
+      role: "user",
+      text: "原始第一条提问：请全量审计 sign_service 与 gm_machine 差异。",
+    });
+    expect(state.messages[1].text).toBe("最终结论：所有模块已核对完成。");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("multi-turn >2MB transcript loads latest 15 complete turns first and paginates earlier turns lazily", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hcapp-multi-turn-lazy-"));
+  try {
+    const configDir = join(dir, ".claude");
+    const sessionsDir = join(configDir, "sessions");
+    const projDir = join(configDir, "projects", "-repo");
+    await Bun.write(join(sessionsDir, `${process.pid}.json`), JSON.stringify({ sessionId: "multi-sid", cwd: "/repo" }));
+
+    const lines: string[] = [];
+    const padThinking = "思考过程内容".repeat(4000);
+    for (let t = 0; t < 25; t++) {
+      lines.push(JSON.stringify({
+        uuid: `u-${t}`,
+        type: "user",
+        timestamp: `2026-12-08T00:${String(t).padStart(2, "0")}:00Z`,
+        message: { role: "user", content: `第 ${t + 1} 轮提问` },
+      }));
+      lines.push(JSON.stringify({
+        uuid: `a-${t}`,
+        type: "assistant",
+        timestamp: `2026-12-08T00:${String(t).padStart(2, "0")}:30Z`,
+        message: {
+          role: "assistant",
+          model: "DeepSeek-V4.1-Flash",
+          content: [
+            { type: "thinking", thinking: padThinking, signature: "S".repeat(5000) },
+            { type: "text", text: `第 ${t + 1} 轮完整回复` },
+          ],
+        },
+      }));
+    }
+    const jsonlPath = join(projDir, "multi-sid.jsonl");
+    await Bun.write(jsonlPath, lines.join("\n") + "\n");
+
+    const res = await runSessionPoll(configDir, "", 0);
+    expect(res.code, res.stderr).toBe(0);
+    const nl = res.stdout.indexOf("\n");
+    const header = res.stdout.slice(0, nl).trim();
+    const body = res.stdout.slice(nl + 1);
+    const [kind, , , , , earlierStr] = header.split("\t");
+    expect(kind).toBe("FULL");
+    expect(Number(earlierStr)).toBe(10);
+
+    const state = createTranscriptState("claude");
+    appendClaudeTranscriptLines(state, body);
+    expect(state.messages).toHaveLength(30);
+    expect(state.messages[0]).toMatchObject({ role: "user", text: "第 11 轮提问" });
+    expect(state.messages.at(-1)).toMatchObject({ role: "assistant", text: "第 25 轮完整回复" });
+
+    const pageRes = await runSessionPage(jsonlPath, "claude", 10, 15);
+    expect(pageRes.code, pageRes.stderr).toBe(0);
+    const pnl = pageRes.stdout.indexOf("\n");
+    const ph = pageRes.stdout.slice(0, pnl).trim();
+    const pb = pageRes.stdout.slice(pnl + 1);
+    expect(ph).toBe("PAGE\t0\t10");
+    prependTranscriptLines(state, pb);
+    expect(state.messages).toHaveLength(50);
+    expect(state.messages[0]).toMatchObject({ role: "user", text: "第 1 轮提问" });
+    expect(state.messages[1]).toMatchObject({ role: "assistant", text: "第 1 轮完整回复" });
+    expect(formatByteSize(1_500_000)).toBe("1.5 MB");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

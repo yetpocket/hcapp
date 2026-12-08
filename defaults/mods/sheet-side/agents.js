@@ -150,19 +150,24 @@ function labelsFor(list, allPanes, allSpaces) {
     const many = counts.get(a.tab) > 1;
     const lead = many ? a : leads.get(a.tab);
     const program = lead?.program?.name ?? a.program?.name;
-    const goal = a.labels?.["hctui.goal"] || lead?.labels?.["hctui.goal"];
-    const live = clean(lead?.title ?? a.title);
     const rawTitle = lead?.title ?? a.title ?? "";
+    const live = clean(rawTitle);
     const isPath = /^[~/]|^[A-Za-z]:\\/.test(rawTitle.replace(/^[^\p{L}\p{N}~/]+/u, ""));
-    const telling = live && live !== (lead?.terminal ?? a.address) && live !== program && !isPath && !live.includes("@") && live.toLowerCase() !== (lead?.program?.key ?? a.program?.key);
-    // Follow the tab bar's exact naming rule: an explicit tab name always wins,
-    // else the agent's task note (hctui.goal), else its live title, else program/tab/space name.
-    let name;
-    if (tab?.named && tab.name) name = tab.name;
-    else if (goal) name = goal;
-    else if (telling) name = live;
-    else if (tab?.name && !/^\d+$/.test(tab.name)) name = tab.name;
-    else name = program || tab?.name || a.space_name || a.address;
+    const telling = Boolean(
+      live &&
+      live !== (lead?.terminal ?? a.address) &&
+      live !== program &&
+      !isPath &&
+      !live.includes("@") &&
+      live.toLowerCase() !== (lead?.program?.key ?? a.program?.key ?? "").toLowerCase(),
+    );
+    // Align sidebar agent labels 1:1 with the tab bar's `label(tab, lead)` rule:
+    // an explicit user-given tab name (other than the program name) stays;
+    // otherwise follow the agent's live telling title, else program / tab / space name.
+    const base = tab?.named && tab.name
+      ? tab.name
+      : (program || (tab?.name && !/^\d+$/.test(tab.name) ? tab.name : null) || a.space_name || a.address);
+    const name = (!tab?.named || tab.name === program) && telling ? live : base;
     const cwd = paneById.get(a.pane)?.cwd || cwdByTab.get(a.tab) || spaceById.get(a.space)?.folder || "";
     labels.set(a.address, { label: name, detail: tab?.name ?? null, cwd });
   }
@@ -449,11 +454,6 @@ export class AgentList {
     if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
   }
 
-  // Opens the task-note dialog for an agent (its `hctui.goal` and `hctui.summary`).
-  note(address) {
-    openOverlay({ mod: "agent-note", kind: "dialog", width: 440, props: { terminal: address } });
-  }
-
   // Permanently closes a Working, Done, or Idle agent's pane (ending its terminal, and its tab or space if sole).
   remove(agent, cx) {
     if (this.hovered === agent.address) this.hovered = null;
@@ -483,12 +483,10 @@ export class AgentList {
     const pathText = formatAgentPath(cwd, machine, maxPathChars);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     // The hover label is the compact preview: what the agent is, how long it has
-    // been there, its note, and where it lives.
+    // been there, and where it lives.
     const word = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" }[status] ?? status;
     const tip = [
       [word, duration, machineLabel].filter(Boolean).join(" · "),
-      a.labels?.["hctui.goal"] && `Goal: ${a.labels["hctui.goal"]}`,
-      a.labels?.["hctui.summary"] && `Summary: ${a.labels["hctui.summary"]}`,
       [a.space_name, title].filter(Boolean).join(" · "),
       cwd || fullPath,
     ].filter(Boolean).join("\n");
@@ -503,7 +501,7 @@ export class AgentList {
         cx.notify();
       })
       .on_click(() => { clearExternalSelection(); run("pane.focus", { pane: a.pane }); })
-      // Right-click: the row's menu (its note, its pin).
+      // Right-click: the row's menu (pin).
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "agent", target: { terminal: a.address } } }); })
       .child(h_flex().gap(7).items_center()
         .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
@@ -519,12 +517,6 @@ export class AgentList {
             .on_click(toggle).tooltip(folded ? "Show helpers" : "Hide helpers"))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))
           .when(folded, btn => btn.child(String(members.length)))))
-        .when(this.hovered === a.address, el => el.child(
-          div().id(`note-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
-            .hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Set a task note")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.note(a.address); })
-            .child(svg("mods/workspace-chrome/square-pen.svg").size(13))))
         .when(this.hovered === a.address, el => el.child(
           div().id(`pin-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
             .hover(s => s.bg(t.hover).text_color(t.foreground))

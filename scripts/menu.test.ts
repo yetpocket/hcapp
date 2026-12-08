@@ -69,22 +69,20 @@ test("a command with no binding leaves the hint empty", () => {
   expect(text).not.toContain("Ctrl");
 });
 
-test("an agent's row menu sets its note or flips its shared pin", () => {
+test("an agent's row menu flips its shared pin without offering task notes", () => {
   const { menu, calls, overlays } = harness({ tab: "agent", target: { terminal: "t1" }, pinned: true });
   const text = textOf(menu.render());
-  expect(text).toContain("Set task note");
+  expect(text).not.toContain("Set task note");
   expect(text).toContain("Unpin");
-  menu.choose(1, { notify() {} });
+  menu.choose(0, { notify() {} });
   expect(calls).toEqual([["terminal.pin", { terminal: "t1", pinned: false }]]);
   expect(overlays).toEqual([]);
 });
 
-test("a terminal's menu opens its task note for that terminal", () => {
+test("a terminal's menu runs pane commands without a task note entry", () => {
   const { menu, overlays, calls } = harness();
-  expect(textOf(menu.render())).toContain("Set task note");
-  // The note row sits just above Close pane; find it by what the menu lists.
+  expect(textOf(menu.render())).not.toContain("Set task note");
   for (let i = 0; i < 8; i++) menu.choose(i, { notify() {} });
-  expect(overlays).toEqual([[{ mod: "agent-note", kind: "dialog", width: 440, props: { terminal: "t1" } }]]);
-  // The other rows still run commands, and the note opened no command of its own.
+  expect(overlays).toEqual([]);
   expect(calls.map(([name]) => name)).toEqual(["pane.rename", "pane.split", "pane.split", "pane.zoom", "terminal.right_click", "pane.close"]);
 });

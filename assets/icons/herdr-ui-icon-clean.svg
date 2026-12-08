@@ -1,67 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <linearGradient id="bg" x1="120" y1="90" x2="900" y2="930" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E2B4D"/>
-      <stop offset="52%" stop-color="#11182E"/>
-      <stop offset="100%" stop-color="#090D1A"/>
+    <linearGradient id="bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2025"/>
+      <stop offset="100%" stop-color="#101114"/>
     </linearGradient>
-    <radialGradient id="glowCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(740 240) rotate(135) scale(520 520)">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
-      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#090D1A" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowWarm" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(260 800) rotate(-30) scale(420 420)">
-      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#090D1A" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="rim" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
-      <stop offset="35%" stop-color="#93C5FD" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    <linearGradient id="rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
     </linearGradient>
-    <linearGradient id="chevronGrad" x1="250" y1="300" x2="560" y2="720" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#BAE6FD"/>
+    <linearGradient id="rail" x1="230" y1="224" x2="230" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2A2D34"/>
+      <stop offset="100%" stop-color="#1D1F25"/>
     </linearGradient>
-    <linearGradient id="barGrad" x1="500" y1="670" x2="770" y2="670" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#818CF8"/>
-    </linearGradient>
-    <linearGradient id="sparkGrad" x1="690" y1="240" x2="740" y2="480" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFBEB"/>
-      <stop offset="55%" stop-color="#FDE68A"/>
-      <stop offset="100%" stop-color="#F59E0B"/>
-    </linearGradient>
-    <filter id="drop" x="150" y="180" width="740" height="660" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#020617" flood-opacity="0.55"/>
-    </filter>
-    <filter id="sparkGlow" x="540" y="180" width="340" height="340" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="16" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
   </defs>
 
-  <!-- macOS squircle tile -->
-  <rect x="96" y="96" width="832" height="832" rx="188" fill="url(#bg)"/>
-  <rect x="96" y="96" width="832" height="832" rx="188" fill="url(#glowCyan)"/>
-  <rect x="96" y="96" width="832" height="832" rx="188" fill="url(#glowWarm)"/>
-  <rect x="100" y="100" width="824" height="824" rx="184" stroke="url(#rim)" stroke-width="8"/>
+  <!-- macOS squircle base (824x824 centered inside 1024x1024) -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" stroke="url(#rim)" stroke-width="3"/>
 
-  <!-- Subtle inner glass sheen -->
-  <path d="M284 108 H740 C835 108 912 185 912 280 V320 C780 250 640 222 512 222 C384 222 244 250 112 320 V280 C112 185 189 108 284 108 Z" fill="#FFFFFF" fill-opacity="0.055"/>
+  <!-- Minimal left sidebar rail representing managed workspaces/agents -->
+  <rect x="184" y="216" width="140" height="592" rx="44" fill="url(#rail)" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="2"/>
+  <rect x="218" y="276" width="72" height="18" rx="9" fill="#E5A952"/>
+  <rect x="218" y="328" width="54" height="16" rx="8" fill="#5D6270"/>
+  <rect x="218" y="376" width="66" height="16" rx="8" fill="#464A56"/>
+  <rect x="218" y="424" width="44" height="16" rx="8" fill="#3B3F4A"/>
+  <circle cx="234" cy="744" r="14" fill="#3B3F4A"/>
 
-  <!-- Terminal prompt chevron > -->
-  <g filter="url(#drop)">
-    <path d="M276 352 L486 520 L276 688" stroke="url(#chevronGrad)" stroke-width="84" stroke-linecap="round" stroke-linejoin="round"/>
-    <!-- Glowing prompt cursor bar _ -->
-    <line x1="518" y1="688" x2="736" y2="688" stroke="url(#barGrad)" stroke-width="76" stroke-linecap="round"/>
-  </g>
-
-  <!-- Four-point AI agent spark -->
-  <g filter="url(#sparkGlow)">
-    <path d="M712 248 C719 324 736 341 812 348 C736 355 719 372 712 448 C705 372 688 355 612 348 C688 341 705 324 712 248 Z" fill="url(#sparkGrad)"/>
-  </g>
+  <!-- Precision matte terminal chevron and solid block cursor (zero glow, zero sparkles) -->
+  <path d="M430 374L572 512L430 650" stroke="#F4F5F7" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="636" y="596" width="168" height="54" rx="16" fill="#F4F5F7" fill-opacity="0.92"/>
 </svg>

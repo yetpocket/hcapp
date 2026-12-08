@@ -53,12 +53,14 @@ test("every exec() call in defaults/mods/chat specifies an explicit millisecond 
   expect(count).toBeGreaterThanOrEqual(10);
 });
 
-test("SESSION_POLL_SCRIPT enforces bounded chunks and UTF-8-safe newline alignment", async () => {
+test("SESSION_POLL_SCRIPT and SESSION_PAGE_SCRIPT enforce bounded turn-based lazy loading and UTF-8-safe newline alignment", async () => {
   const syncSrc = await readMod("defaults/mods/chat/terminal-sync.js");
   expect(syncSrc).toContain("max_chunk");
   expect(syncSrc).toContain("max_catchup");
+  expect(syncSrc).toContain("SESSION_PAGE_SCRIPT");
+  expect(syncSrc).toContain("load_turns");
+  expect(syncSrc).toContain("prependTranscriptLines");
   expect(syncSrc).toContain("rfind(");
-  expect(syncSrc).toContain("f.readline()");
 });
 
 test("every chat.working reader enforces TTL and never overrides done or blocked", async () => {
