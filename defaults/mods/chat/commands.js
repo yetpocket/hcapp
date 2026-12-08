@@ -205,7 +205,7 @@ export function collapsedPlanPreview(markdown, maxLines = 10) {
 export function formatTokenCount(n) {
   const num = Number(n ?? 0);
   if (!Number.isFinite(num) || num <= 0) return "0";
-  if (num >= 1_000_000) {
+  if (num >= 999_500) {
     const m = num / 1_000_000;
     return Math.abs(m - Math.round(m)) < 0.05 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`;
   }

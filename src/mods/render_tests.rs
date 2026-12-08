@@ -852,6 +852,69 @@ export default class extends View {
     assert_eq!(scroll(&mut context, 115., 120.), after_outer);
 }
 
+#[gpui::test]
+fn chat_raw_blocked_prompt_quick_keys_are_clickable_and_never_occluded(cx: &mut TestAppContext) {
+    use gpui::{VisualTestContext, point, px};
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View, div } from "gpui-kit";
+import { v_flex } from "gpui-base";
+import { theme } from "herdr";
+import Chat from "./mods/chat/main.js";
+export default class extends View {
+  init(props, cx) {
+    this.chat = new Chat();
+    this.chat.init(props, cx);
+    this.clicked = [];
+    this.chat.respondToTerminalPrompt = (_cx, _prompt, response) => {
+      this.clicked.push(response.key ?? response.type);
+    };
+    const sync = this.chat.ensureTermSync("t1");
+    sync.hasLoaded = true;
+    sync.rawScreen = Array.from({ length: 30 }, (_, i) => `Custom TUI line ${i + 1} with lots of text`).join("\n");
+  }
+  render(cx) {
+    const t = theme();
+    const ctx = this.chat.currentContext();
+    const prompt = this.chat.activeTerminalPrompt(ctx, { address: "t1", state: "live", status: "blocked" });
+    return v_flex().w(680).h(420).p(12)
+      .child(this.chat.renderTerminalPromptDock(t, ctx, prompt))
+      .child(div().id("click-probe").h(20).child(`clicked:${this.clicked.join(",")}`));
+  }
+}
+"#).unwrap();
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
+    }]));
+    let policy = Policy::new().with_host_module(module(values, Default::default())).unwrap();
+    herdr_shell::policy::set_default(policy);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let view: gpui::Entity<herdr_shell::ScriptView> = window.root(&mut context).unwrap()
+        .read_with(&context, |root, cx| root.0.read(cx).content().clone().downcast().unwrap());
+
+    context.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Layout geometry: outer p(12), header ~34px, body p(12) + title ~20px + gap(8) + h(150) excerpt + gap(8) = y ~244..270.
+    // Click across the quick-key row (Enter is at x~48, Yes (y) at x~105) to confirm clicks reach buttons rather than TextView!
+    for x in [48., 105.] {
+        context.simulate_click(point(px(x), px(256.)), gpui::Modifiers::default());
+        context.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    context.update(|_, cx| view.update(cx, |view, cx| { view.invalidate(); cx.notify(); }));
+    let tree = context.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.read(cx).snapshot().unwrap().debug_tree()
+    });
+    let probe = tree.lines().find(|l| l.contains("clicked:")).unwrap();
+    assert!(probe.contains("enter") && probe.contains("y"), "expected Enter and Yes(y) clicks to land unoccluded, got {probe}");
+}
+
 /// A mod's localStorage write lands on the executor; one that lands after the
 /// staged folder's drop recreates it, and the folder outlives the test.
 #[gpui::test]
@@ -1854,6 +1917,21 @@ fn chat_renders_interactive_terminal_approval_ask_question_and_child_alerts(cx: 
     assert!(ask_tree.contains("prompt-q-opt-0"), "{ask_tree}");
     assert!(ask_tree.contains("prompt-q-opt-1"), "{ask_tree}");
     assert!(ask_tree.contains("Next question"), "{ask_tree}");
+
+    // 3. Raw blocked fallback with a long excerpt strictly clips scroll container above quick-key buttons
+    let mut raw_values = fixture(true, props(), updates("current", "current"));
+    raw_values.insert("terminals".into(), json!([{
+        "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
+    }]));
+    let raw_setup = r#"
+        const sync = this.ensureTermSync(this.currentContext().terminalId);
+        sync.hasLoaded = true;
+        sync.rawScreen = Array.from({ length: 30 }, (_, i) => `Custom TUI line ${i + 1}`).join("\n");
+    "#;
+    let raw_tree = describe_with_values(cx, &staged, "mods/chat", raw_values, Some(raw_setup)).unwrap();
+    assert!(raw_tree.contains("prompt-raw-scroll"), "{raw_tree}");
+    assert!(raw_tree.contains(".h[Number(150.0)]") && raw_tree.contains(".overflow_hidden"), "{raw_tree}");
+    assert!(raw_tree.contains("prompt-key-y") && raw_tree.contains("prompt-key-enter"), "{raw_tree}");
 }
 
 #[gpui::test]

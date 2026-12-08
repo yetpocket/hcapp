@@ -649,3 +649,109 @@ test.skipIf(process.platform === "win32")("git checkpoint captures dirty state a
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform === "win32")("chunked DELTA streams >2MB transcript growth without exceeding exec output cap and recovers from repeated poll errors", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hcapp-chat-bigdelta-"));
+  try {
+    const configDir = join(dir, ".claude");
+    const sessionsDir = join(configDir, "sessions");
+    const projDir = join(configDir, "projects", "-repo");
+    await Bun.write(join(sessionsDir, `${process.pid}.json`), JSON.stringify({ sessionId: "big-sid", cwd: "/repo" }));
+
+    // Build a ~5.2MB JSONL file (larger than max_chunk=2MB so it requires 3 chunked DELTAs).
+    const pad = "x".repeat(4000);
+    const lines: string[] = [
+      JSON.stringify({ uuid: "u0", type: "user", timestamp: "2026-12-07T00:00:00Z", message: { role: "user", content: "audit repo" } }),
+    ];
+    for (let i = 0; i < 1200; i++) {
+      lines.push(JSON.stringify({
+        uuid: `t-${i}`,
+        type: "assistant",
+        timestamp: "2026-12-07T00:01:00Z",
+        message: { role: "assistant", model: "DeepSeek-V4.1-Flash", content: [{ type: "thinking", thinking: `${i}:${pad}` }] },
+      }));
+    }
+    lines.push(JSON.stringify({
+      uuid: "final-msg",
+      type: "assistant",
+      timestamp: "2026-12-07T01:00:00Z",
+      message: { role: "assistant", model: "DeepSeek-V4.1-Flash", content: [{ type: "text", text: "最终分析结论：已完成全量核对。" }] },
+    }));
+    const jsonlPath = join(projDir, "big-sid.jsonl");
+    await Bun.write(jsonlPath, lines.join("\n") + "\n");
+
+    const runPoll = async (hint: string, offset: number) => {
+      const p = Bun.spawn(
+        ["sh", "-c", terminalSync.SESSION_POLL_SCRIPT, "chat-sync", String(process.pid), "/repo", hint, String(offset), "claude"],
+        { env: { PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: configDir }, stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(p.stdout).text(),
+        new Response(p.stderr).text(),
+        p.exited,
+      ]);
+      return { code, stdout, stderr };
+    };
+
+    // Start from offset = 100 (simulating a huge >5MB growth while away)
+    const chunks: number[] = [];
+    const h = createChatHarness({
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "sh" && args[2] === "chat-sync") {
+          const res = await runPoll(args[5], Number(args[6]));
+          chunks.push(res.stdout.length);
+          return res;
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    h.terminalInfo.get("t1").pid = process.pid;
+    const sync = h.chat.ensureTermSync("t1");
+    sync.filePath = jsonlPath;
+    sync.byteOffset = 100;
+    sync.provider = "claude";
+    sync.sessionId = "big-sid";
+    sync.transcript = terminalSync.createTranscriptState("claude");
+
+    h.chat.pollActiveTerminal(h.cx, true);
+    await h.drain();
+
+    // Must have streamed in multiple bounded chunks (each <= 2.1MB) and reached the final message!
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    for (const len of chunks) expect(len).toBeLessThan(2_100_000);
+    expect(sync.loadFailed).toBe(false);
+    const msgs = h.chat.displayedMessages(h.chat.currentContext(), h.threads[0], h.terminalInfo.get("t1"));
+    expect(msgs.some((m: any) => m.role === "assistant" && m.text.includes("最终分析结论：已完成全量核对。"))).toBe(true);
+
+    // Also verify repeated delta failure resets cursor to 0 so the next poll recovers cleanly
+    let failCount = 0;
+    const hRecover = createChatHarness({
+      exec: async (cmd: string, args: string[]) => {
+        if (cmd === "sh" && args[2] === "chat-sync") {
+          failCount++;
+          if (failCount <= 2) return { code: 1, stdout: "", stderr: "output exceeded limit" };
+          return runPoll(args[5], Number(args[6]));
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    hRecover.terminalInfo.get("t1").pid = process.pid;
+    const s2 = hRecover.chat.ensureTermSync("t1");
+    s2.filePath = jsonlPath;
+    s2.byteOffset = 12345;
+    hRecover.chat.pollActiveTerminal(hRecover.cx, true);
+    await hRecover.drain();
+    expect(s2.byteOffset).toBe(12345);
+    hRecover.chat.pollActiveTerminal(hRecover.cx, true);
+    await hRecover.drain();
+    // After 2nd consecutive failure, byteOffset resets to 0 for FULL tail recovery
+    expect(s2.byteOffset).toBe(0);
+    expect(s2.filePath).toBe("");
+    hRecover.chat.pollActiveTerminal(hRecover.cx, true);
+    await hRecover.drain();
+    expect(s2.loadFailed).toBe(false);
+    expect(s2.transcript.messages.some((m: any) => m.text?.includes("最终分析结论：已完成全量核对。"))).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

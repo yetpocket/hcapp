@@ -53,7 +53,8 @@ import {
 } from "./storage.js";
 
 function formatClock(ms) {
-  const d = new Date(ms ?? Date.now());
+  const safe = typeof ms === "number" && Number.isFinite(ms) ? ms : Date.now();
+  const d = new Date(safe);
   let h = d.getHours();
   const m = String(d.getMinutes()).padStart(2, "0");
   const ampm = h >= 12 ? "PM" : "AM";
@@ -62,11 +63,15 @@ function formatClock(ms) {
 }
 
 function formatDuration(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return "";
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
   if (ms < 1000) return `${Math.round(ms)}ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${s.toFixed(1)}s`;
-  const totalSec = Math.round(s);
+  if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec >= 3600) {
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
   const m = Math.floor(totalSec / 60);
   return `${m}m ${totalSec % 60}s`;
 }
@@ -564,6 +569,7 @@ export default class Chat extends View {
         transcript: null,
         hasLoaded: false,
         loadFailed: false,
+        consecutiveErrors: 0,
         sawSession: false,
         screenPreview: "",
         rawScreen: "",
@@ -902,6 +908,7 @@ export default class Chat extends View {
     cx.spawn(async cx => {
       let changed = false;
       let loaded = false;
+      let hasMore = false;
       try {
         let pid = termInfo?.pid ?? sync.pid ?? null;
         if (!pid) {
@@ -918,7 +925,7 @@ export default class Chat extends View {
         const r = await exec(
           "sh",
           ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(pid ?? ""), cwd, sync.filePath, String(sync.byteOffset), providerHint],
-          { on: machine, timeout: 8000 }
+          { on: machine, timeout: 15000 }
         );
         if (r.code !== 0) return;
 
@@ -927,7 +934,8 @@ export default class Chat extends View {
         const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
         const body = nl >= 0 ? out.slice(nl + 1) : "";
 
-        const [kind, provider, sessionId, sizeStr, filePath] = header.split("\t");
+        const [kind, provider, sessionId, sizeStr, filePath, moreFlag] = header.split("\t");
+        hasMore = moreFlag === "1";
         if (kind === "FULL" || kind === "DELTA") {
           changed = this.bindTerminalSession(ctx, sync, provider, sessionId);
           if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
@@ -939,7 +947,8 @@ export default class Chat extends View {
 
           // JSONL writes may be observed mid-record. Keep the unfinished tail
           // with this transcript so the next delta completes it instead of losing it.
-          const chunk = (sync.transcript.pendingLine ?? "") + body;
+          const prevPending = sync.transcript.pendingLine ?? "";
+          const chunk = (prevPending.length > 4_000_000 ? "" : prevPending) + body;
           const newline = chunk.lastIndexOf("\n");
           sync.transcript.pendingLine = chunk.slice(newline + 1);
           const complete = chunk.slice(0, newline + 1);
@@ -1070,6 +1079,18 @@ export default class Chat extends View {
 
       } catch {
       } finally {
+        if (loaded) {
+          sync.consecutiveErrors = 0;
+        } else {
+          sync.consecutiveErrors = (sync.consecutiveErrors ?? 0) + 1;
+          // If incremental delta polling fails repeatedly (e.g. oversized gap or rotated file),
+          // reset the read cursor so the next poll recovers with a bounded FULL tail read.
+          if (sync.consecutiveErrors >= 2 && sync.byteOffset > 0) {
+            sync.filePath = "";
+            sync.byteOffset = 0;
+            sync.consecutiveErrors = 0;
+          }
+        }
         if (loaded && !sync.hasLoaded) changed = true;
         if (sync.loadFailed !== !loaded) changed = true;
         sync.hasLoaded ||= loaded;
@@ -1077,6 +1098,9 @@ export default class Chat extends View {
         sync.inFlight = false;
         onComplete?.();
         if (changed && this.lastScopeKey === ctx.scopeKey) cx.notify();
+        if (loaded && hasMore && this.lastScopeKey === ctx.scopeKey) {
+          this.pollTerminal(cx, ctx, true, this.getTerminalInfo(terminalId));
+        }
       }
     });
   }
@@ -1101,7 +1125,7 @@ export default class Chat extends View {
   async resolveMachineHome(machine) {
     if (!machine) return (home() ?? "").replace(/\/+$/, "");
     if (this.remoteHomes.has(machine)) return this.remoteHomes.get(machine);
-    const r = await exec("sh", ["-c", 'printf "%s" "$HOME"'], { on: machine }).catch(() => null);
+    const r = await exec("sh", ["-c", 'printf "%s" "$HOME"'], { on: machine, timeout: 5000 }).catch(() => null);
     const resolved = r?.code === 0 ? (r.stdout ?? "").trim().replace(/\/+$/, "") : "";
     if (resolved) this.remoteHomes.set(machine, resolved);
     return resolved || null;
@@ -3152,7 +3176,9 @@ export default class Chat extends View {
         : allScopeThreads;
       return div().id("chat-history-popover").px(16).pt(6).flex_none()
         .child(h_flex().justify_end()
-          .child(v_flex().w(320).max_h(300).p(8).gap(4).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md().overflow_y_scrollbar()
+          .child(v_flex().id("chat-history-scroll").w(320).max_h(300).overflow_hidden().p(8).gap(4).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
+            .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+            .overflow_y_scrollbar()
             .child(h_flex().px(6).py(2).items_center().justify_between()
               .child(div().text_size(11).font_medium().text_color(t.dim).child(ctx.terminalId ? "Threads in this terminal" : "Threads in this space"))
               .child(div().id("chat-history-new").text_size(11).text_color(t.accent).cursor_pointer()
@@ -3190,7 +3216,9 @@ export default class Chat extends View {
 
       return div().id("chat-details-popover").px(16).pt(6).flex_none()
         .child(h_flex().justify_end()
-          .child(v_flex().w(340).max_h(380).p(10).gap(10).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md().overflow_y_scrollbar()
+          .child(v_flex().id("chat-details-scroll").w(340).max_h(380).overflow_hidden().p(10).gap(10).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
+            .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+            .overflow_y_scrollbar()
             .child(h_flex().items_center().justify_between()
               .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Thread details"))
               .child(div().id("chat-details-close").p(3).rounded(5).text_color(t.dim).cursor_pointer()
@@ -3906,9 +3934,10 @@ export default class Chat extends View {
           : "Commands";
 
     return v_flex().id("chat-trigger-menu").w_full().max_w(780).mb(6).p(6).gap(2)
-      .rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
+      .rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md().overflow_hidden()
+      .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
       .child(div().px(8).py(3).text_size(11).font_medium().text_color(t.dim).child(title))
-      .child(v_flex().id("chat-trigger-list").max_h(210).overflow_y_scrollbar().track_scroll(this.menuScroll)
+      .child(v_flex().id("chat-trigger-list").max_h(210).overflow_hidden().overflow_y_scrollbar().track_scroll(this.menuScroll)
         .children(items.map((item, i) => {
           const selected = i === Math.min(this.menuIndex, items.length - 1);
           return h_flex().id(`trig-${i}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
@@ -3985,7 +4014,8 @@ export default class Chat extends View {
         .child(Input.new(this.pickerInput).w_full()))
       // Two columns: models list (left) + reasoning effort column (right, like t3code's ModelPickerContent)
       .child(h_flex().gap(10).items_start()
-        .child(div().relative().flex_1().min_w(0).max_h(280)
+        .child(div().relative().flex_1().min_w(0).max_h(280).overflow_hidden()
+          .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
           .child(v_flex().id("pick-models-list").w_full().max_h(280).min_h(0).pr(10).gap(2).overflow_y_scroll().track_scroll(this.pickerScroll)
             .when(Boolean(exactTyped), el => el.child(
               h_flex().id("pick-custom-model").flex_none().px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
@@ -4088,7 +4118,9 @@ export default class Chat extends View {
     if (!this.stashOpen) return null;
     const list = this.scopeStash(ctx.scopeKey);
     return div().id("chat-stash-popover").w_full().max_w(780).mb(8)
-      .child(v_flex().w(360).max_h(260).p(8).gap(4).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md().overflow_y_scrollbar()
+      .child(v_flex().id("chat-stash-scroll").w(360).max_h(260).overflow_hidden().p(8).gap(4).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
+        .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+        .overflow_y_scrollbar()
         .child(h_flex().px(6).py(2).items_center().justify_between()
           .child(div().text_size(11).font_medium().text_color(t.dim).child(`Stashed drafts (${list.length})`))
           .when(Boolean(this.draft.trim() || this.attachments.length), el => el.child(
@@ -4225,11 +4257,13 @@ export default class Chat extends View {
             div().text_size(13).font_medium().text_color(t.foreground)
               .child(activeQ?.question || prompt.question)
           ))
-          // Command / File / Detail excerpt
+          // Command / File / Detail excerpt (strictly bounded so it never overlaps option buttons)
           .when(Boolean(prompt.detail && !isQuestion), el => el.child(
-            div().p(8).rounded(8).bg(t.background).border(1).border_color(t.border)
-              .text_size(12).text_color(t.muted)
-              .child(TextView.html(`prompt-detail-${prompt.id}`, preTextHtml(prompt.detail)).selectable(true).on_selection_change(s => this.trackSelection(s)))
+            div().w_full().max_h(120).overflow_hidden().rounded(8).bg(t.background).border(1).border_color(t.border)
+              .child(div().id("prompt-detail-scroll").w_full().max_h(120).p(8).overflow_y_scrollbar()
+                .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+                .text_size(12).text_color(t.muted)
+                .child(TextView.html(`prompt-detail-${prompt.id}`, preTextHtml(prompt.detail)).selectable(true).on_selection_change(s => this.trackSelection(s))))
           ))
           // Diff preview for pending Edit/Write approvals
           .when(Boolean(prompt.diff?.preview), el => el.child(
@@ -4339,11 +4373,13 @@ export default class Chat extends View {
           .when(isRaw, el => el.child(
             v_flex().gap(8)
               .when(Boolean(prompt.screenExcerpt), d => d.child(
-                div().max_h(180).p(8).rounded(8).bg(t.background).border(1).border_color(t.border).overflow_y_scrollbar()
-                  .text_size(11.5).text_color(t.muted)
-                  .child(TextView.html(`prompt-raw-${prompt.id}`, preTextHtml(prompt.screenExcerpt)).selectable(true).on_selection_change(s => this.trackSelection(s)))
+                div().w_full().h(150).flex_none().overflow_hidden().rounded(8).bg(t.background).border(1).border_color(t.border)
+                  .child(div().id("prompt-raw-scroll").size_full().p(8).overflow_y_scrollbar()
+                    .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+                    .text_size(11.5).text_color(t.muted)
+                    .child(TextView.html(`prompt-raw-${prompt.id}`, preTextHtml(prompt.screenExcerpt)).selectable(true).on_selection_change(s => this.trackSelection(s))))
               ))
-              .child(h_flex().gap(6).flex_wrap().items_center()
+              .child(h_flex().flex_none().gap(6).flex_wrap().items_center()
                 .children([
                   ["Enter", "enter"],
                   ["Yes (y)", "y"],
@@ -4355,10 +4391,13 @@ export default class Chat extends View {
                   ["↓", "down"],
                   ["Esc", "esc"],
                 ].map(([label, key]) =>
-                  h_flex().id(`prompt-key-${key}`).h(24).px(8).items_center().rounded(6).cursor_pointer()
-                    .bg(t.raised).border(1).border_color(t.border).text_size(11).font_medium().text_color(t.foreground)
+                  h_flex().id(`prompt-key-${key}`).h(26).px(9).flex_none().items_center().rounded(6).cursor_pointer()
+                    .bg(t.raised).border(1).border_color(t.border).text_size(11.5).font_medium().text_color(t.foreground)
                     .hover(s => s.bg(t.selected))
-                    .on_click((_e, cx) => this.respondToTerminalPrompt(cx, prompt, { type: "key", key }))
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      this.respondToTerminalPrompt(cx, prompt, { type: "key", key });
+                    })
                     .child(label)
                 )))
           ))
@@ -4955,13 +4994,20 @@ export default class Chat extends View {
 
     cx.spawn(async cx => {
       let changed = false;
+      let hasMore = false;
       try {
         const r = await exec(
           "sh",
           ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(ext.pid), cwd, sync.filePath, String(sync.byteOffset), providerHint],
-          { on: machine, timeout: 8000 },
+          { on: machine, timeout: 15000 },
         );
         if (r.code !== 0) {
+          sync.consecutiveErrors = (sync.consecutiveErrors ?? 0) + 1;
+          if (sync.consecutiveErrors >= 2 && sync.byteOffset > 0) {
+            sync.filePath = "";
+            sync.byteOffset = 0;
+            sync.consecutiveErrors = 0;
+          }
           sync.loadFailed = true;
           changed = true;
           return;
@@ -4970,7 +5016,8 @@ export default class Chat extends View {
         const nl = out.indexOf("\n");
         const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
         const body = nl >= 0 ? out.slice(nl + 1) : "";
-        const [kind, provider, _sid, sizeStr, filePath] = header.split("\t");
+        const [kind, provider, _sid, sizeStr, filePath, moreFlag] = header.split("\t");
+        hasMore = moreFlag === "1";
         if (kind === "FULL" || kind === "DELTA") {
           const prov = provider || providerHint;
           sync.provider = prov;
@@ -4979,7 +5026,8 @@ export default class Chat extends View {
           }
           sync.filePath = filePath;
           sync.byteOffset = Number(sizeStr) || 0;
-          const chunk = (sync.transcript.pendingLine ?? "") + body;
+          const prevPending = sync.transcript.pendingLine ?? "";
+          const chunk = (prevPending.length > 4_000_000 ? "" : prevPending) + body;
           const newline = chunk.lastIndexOf("\n");
           sync.transcript.pendingLine = chunk.slice(newline + 1);
           const complete = chunk.slice(0, newline + 1);
@@ -4992,22 +5040,33 @@ export default class Chat extends View {
           }
           sync.hasLoaded = true;
           sync.loadFailed = false;
+          sync.consecutiveErrors = 0;
         } else if (kind === "UNCHANGED" || kind === "WAITING" || kind === "NONE") {
           if (!sync.hasLoaded) {
             sync.hasLoaded = true;
             changed = true;
           }
           sync.loadFailed = false;
+          sync.consecutiveErrors = 0;
         } else {
           sync.loadFailed = true;
           changed = true;
         }
       } catch {
+        sync.consecutiveErrors = (sync.consecutiveErrors ?? 0) + 1;
+        if (sync.consecutiveErrors >= 2 && sync.byteOffset > 0) {
+          sync.filePath = "";
+          sync.byteOffset = 0;
+          sync.consecutiveErrors = 0;
+        }
         sync.loadFailed = true;
         changed = true;
       } finally {
         sync.inFlight = false;
         if (changed) cx.notify();
+        if (hasMore && this.lastExternalKey === ext.key) {
+          this.pollExternalAgent(cx, ext, true);
+        }
       }
     });
   }

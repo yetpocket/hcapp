@@ -152,6 +152,31 @@ test("parses Claude Code folder trust and ExitPlanMode prompts", () => {
   expect(trust?.kind).toBe("trust");
   expect(trust?.options).toHaveLength(2);
 
+  // Claude Code v2.1 Quick safety check with trailing link/footer lines below the options
+  const quickSafety = [
+    "# claude",
+    "────────────────────────────────────────────",
+    "Accessing workspace:",
+    "",
+    "/data00/codes/tun2socks-app",
+    "",
+    "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open",
+    "source project, or work from your team).",
+    "",
+    "Claude Code'll be able to read, edit, and execute files here.",
+    "",
+    "❯ 1. Yes, I trust this folder",
+    "  2. No, exit",
+    "",
+    "Enter to confirm · Esc to cancel",
+    "Security guide: https://docs.anthropic.com/security",
+  ].join("\n");
+  const qs = parseTerminalScreenPrompt(quickSafety, { isBlocked: true, provider: "claude" });
+  expect(qs?.kind).toBe("trust");
+  expect(qs?.options.map((o: any) => o.label)).toEqual(["Yes, I trust this folder", "No, exit"]);
+  expect(buildTerminalPromptResponseActions(qs, { type: "option", optionIndex: 0 }))
+    .toEqual([{ type: "keys", keys: ["enter"] }]);
+
   const planScreen = [
     "Ready to code?",
     "❯ 1. Yes, clear context and bypass permissions (shift+tab)",

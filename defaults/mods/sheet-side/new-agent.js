@@ -1070,7 +1070,11 @@ export class NewAgentDialog {
                       .when(this.dirTab === "recent", x => x.bg(t.raised).text_color(t.foreground).font_medium())
                       .when(this.dirTab !== "recent", x => x.text_color(t.dim).hover(s => s.text_color(t.foreground)))
                       .cursor_pointer().on_click((_e, cx) => { this.dirTab = "recent"; cx.notify(); }).child("最近用过"))))
-                .child(v_flex().id("na-dir-list").h(140).p(4).overflow_y_scrollbar().mode("hover").track_scroll(this.dirScroll)
+                .child(v_flex().id("na-dir-scroll-boundary").flex_none().overflow_hidden()
+                  .on_scroll_wheel((_e, cx) => {
+                    if (this.dirScroll.content_size().height > this.dirScroll.viewport_size().height) cx.stop_propagation();
+                  })
+                  .child(v_flex().id("na-dir-list").h(140).p(4).overflow_y_scrollbar().mode("hover").track_scroll(this.dirScroll)
                   .when(this.dirTab === "browse" && Boolean(this.dirError), b => b.child(
                     div().px(8).py(8).text_size(12).text_color(t.blocked).child(this.dirError),
                   ))
@@ -1096,7 +1100,7 @@ export class NewAgentDialog {
                       .child(svg("mods/workspace-chrome/clock.svg").size(12).flex_none().text_color(t.dim))
                       .child(div().flex_none().text_size(12).font_medium().text_color(t.foreground).child(d.name))
                       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(d.display)),
-                  ))))))
+                  )))))))
             // Permission mode
             .when(modes.length > 0, mEl => mEl.child(v_flex().gap(6)
               .child(div().text_size(11.5).text_color(t.muted).child("权限模式"))

@@ -9,8 +9,8 @@ const STATUS_CHROME_RE = /^(?:⏵⏵|▶▶|>>)\s*(?:bypass|accept|auto-accept|p
 const CURSOR_RE = /^([❯›▸▶>])\s+(.*)$/;
 const NUMBERED_OPT_RE = /^(?:([❯›▸▶>])\s+)?(\d{1,2})[.)]\s+(.*)$/;
 const CHECKBOX_RE = /^(\[[ xX✓✔]\]|[☐☑☒◯◉○●])\s+(.*)$/;
-const FOOTER_HINT_RE = /(?:esc(?:ape)?\s+to\s+cancel|enter\s+to\s+(?:confirm|select|submit)|tab\s+to\s+amend|space\s+to\s+(?:select|toggle)|↑\/↓|up\/down|shift\+tab)/i;
-const PROMPT_QUESTION_RE = /(?:\?\s*$|do you want to proceed|do you trust|would you like to|ready to code|allow\b.*\?|approve\b|confirm\b|select an? option|choose an? option|what should|how would you like)/i;
+const FOOTER_HINT_RE = /(?:esc(?:ape)?\s+to\s+cancel|enter\s+to\s+(?:confirm|select|submit)|tab\s+to\s+amend|space\s+to\s+(?:select|toggle)|ctrl\+c\s+to\s+(?:exit|cancel)|↑\/↓|↑↓|up\/down|arrow\s+keys|shift\+tab)/i;
+const PROMPT_QUESTION_RE = /(?:\?\s*$|do you want to proceed|do you trust|quick safety check|is this a project you created|would you like to|ready to code|allow\b.*\?|approve\b|confirm\b|select an? option|choose an? option|what should|how would you like)/i;
 
 function stripBoxEdges(line) {
   return line
@@ -103,7 +103,7 @@ export function extractTerminalScreenError(rawScreen) {
 }
 
 function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}) {
-  // Strip trailing status chrome / border lines from bottom
+  // Strip trailing status chrome / border / footer hint lines from bottom
   const effective = [...tailLines];
   let footerHint = "";
   while (effective.length) {
@@ -121,12 +121,15 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
   }
   if (!effective.length) return null;
 
-  // Scan bottom-up for an option block (numbered or cursor-driven).
+  // Scan bottom-up for the lowest option block (numbered or cursor-driven).
+  // Allow skipping up to 6 unrecognized trailing lines (e.g. disclaimers, tips, or
+  // wrapped footer chrome) before finding the bottom of the option list.
   const rawOptions = [];
   let blockStart = effective.length;
   let sawCursor = false;
   let sawCheckbox = false;
   let pendingDescriptions = [];
+  let skippedTrailing = 0;
 
   for (let i = effective.length - 1; i >= 0; i--) {
     const line = effective[i];
@@ -168,7 +171,11 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
       // Unnumbered cursor option (e.g., `❯ Yes` / `  No`)
       const text = curMatch[2].trim();
       // Don't treat a bare shell prompt `❯ ` or `$ ` with nothing else as an option.
-      if (!text || text.length > 140) break;
+      if (!text || text.length > 140) {
+        if (rawOptions.length > 0) break;
+        if (++skippedTrailing > 6) break;
+        continue;
+      }
       sawCursor = true;
       let label = text;
       let checked = false;
@@ -227,14 +234,24 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
       }
     }
 
-    // Handle trailing description beneath the very last option when scanning bottom-up
-    if (rawOptions.length === 0 && indentMatch && pendingDescriptions.length < 2 && indentMatch[2].trim().length <= 140) {
-      pendingDescriptions.push(indentMatch[2].trim());
-      continue;
+    // Handle trailing description or footer lines beneath the very last option when scanning bottom-up
+    if (rawOptions.length === 0) {
+      if (indentMatch && pendingDescriptions.length < 2 && indentMatch[2].trim().length <= 140) {
+        pendingDescriptions.push(indentMatch[2].trim());
+        continue;
+      }
+      if (FOOTER_HINT_RE.test(trimmed)) {
+        footerHint = footerHint ? `${trimmed} · ${footerHint}` : trimmed;
+        pendingDescriptions = [];
+        continue;
+      }
+      if (++skippedTrailing <= 6) {
+        pendingDescriptions = [];
+        continue;
+      }
+      break;
     }
 
-    if (rawOptions.length > 0) break;
-    // Nothing matched near the bottom
     break;
   }
 
@@ -451,7 +468,7 @@ function parseSingleLinePrompt(tailLines, { provider = null } = {}) {
 export function parseTerminalScreenPrompt(rawScreen, { isBlocked = false, provider = null } = {}) {
   const lines = normalizeScreenLines(rawScreen);
   if (!lines.length) return null;
-  const tail = lines.slice(-30);
+  const tail = lines.slice(-40);
 
   const optionPrompt = parseOptionBlock(tail, { isBlocked, provider });
   if (optionPrompt) return optionPrompt;
@@ -465,8 +482,8 @@ export function parseTerminalScreenPrompt(rawScreen, { isBlocked = false, provid
 export function buildBlockedFallbackPrompt(rawScreen, pendingTool = null, provider = null) {
   const lines = normalizeScreenLines(rawScreen);
   const excerpt = lines
-    .filter(l => !STATUS_CHROME_RE.test(l.trim()))
-    .slice(-18)
+    .filter(l => !STATUS_CHROME_RE.test(l.trim()) && !BOX_BORDER_RE.test(l.trim()))
+    .slice(-14)
     .join("\n")
     .trim();
   const title = pendingTool?.title

@@ -1075,21 +1075,88 @@ if [ -z "$file" ] || [ ! -f "$file" ]; then
   exit 0
 fi
 
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$file" "$provider" "$session_id" "$hint" "$offset" <<'PY'
+import os, sys
+file, provider, sid, hint, offset_s = sys.argv[1:6]
+offset = int(offset_s) if offset_s.isdigit() else 0
+max_chunk = 2000000
+max_catchup = 20000000
+full_tail = 2500000
+size = os.path.getsize(file)
+if file == hint and size == offset:
+    sys.stdout.write("UNCHANGED\\n")
+    sys.exit(0)
+if file == hint and 0 < offset < size and (size - offset) <= max_catchup:
+    with open(file, "rb") as f:
+        f.seek(offset)
+        buf = f.read(max_chunk)
+        if offset + len(buf) >= size:
+            sys.stdout.write(f"DELTA\\t{provider}\\t{sid}\\t{size}\\t{file}\\n")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(buf)
+            sys.exit(0)
+        nl = buf.rfind(b"\\n")
+        if nl >= 0:
+            chunk = buf[:nl + 1]
+            next_off = offset + len(chunk)
+            more = "\\t1" if next_off < size else ""
+            sys.stdout.write(f"DELTA\\t{provider}\\t{sid}\\t{next_off}\\t{file}{more}\\n")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(chunk)
+            sys.exit(0)
+        # Single record exceeds max_chunk: advance past its terminating newline so polling never stalls.
+        while True:
+            skip = f.read(65536)
+            if not skip:
+                next_off = size
+                break
+            snl = skip.find(b"\\n")
+            if snl >= 0:
+                next_off = f.tell() - len(skip) + snl + 1
+                break
+        more = "\\t1" if next_off < size else ""
+        sys.stdout.write(f"DELTA\\t{provider}\\t{sid}\\t{next_off}\\t{file}{more}\\n")
+        sys.exit(0)
+with open(file, "rb") as f:
+    if size > full_tail:
+        f.seek(size - full_tail)
+        f.readline()
+    data = f.read()
+sys.stdout.write(f"FULL\\t{provider}\\t{sid}\\t{size}\\t{file}\\n")
+sys.stdout.flush()
+sys.stdout.buffer.write(data)
+PY
+  exit 0
+fi
+
 size=$(wc -c < "$file" | tr -d '[:space:]')
 if [ "$file" = "$hint" ] && [ "$size" = "$offset" ]; then
   printf 'UNCHANGED\\n'
   exit 0
 fi
 
+max_chunk=2000000
+max_catchup=20000000
+
 if [ "$file" = "$hint" ] && [ "$offset" -gt 0 ] && [ "$size" -gt "$offset" ]; then
-  printf 'DELTA\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
-  tail -c +$((offset + 1)) "$file"
-else
-  printf 'FULL\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
-  if [ "$size" -gt 2500000 ]; then
-    tail -c 2500000 "$file" | sed '1d'
-  else
-    cat "$file"
+  delta=$((size - offset))
+  if [ "$delta" -le "$max_chunk" ]; then
+    printf 'DELTA\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
+    tail -c +$((offset + 1)) "$file"
+    exit 0
+  elif [ "$delta" -le "$max_catchup" ]; then
+    next_offset=$((offset + max_chunk))
+    printf 'DELTA\\t%s\\t%s\\t%s\\t%s\\t1\\n' "$provider" "$session_id" "$next_offset" "$file"
+    tail -c +$((offset + 1)) "$file" | head -c "$max_chunk"
+    exit 0
   fi
+fi
+
+printf 'FULL\\t%s\\t%s\\t%s\\t%s\\n' "$provider" "$session_id" "$size" "$file"
+if [ "$size" -gt 2500000 ]; then
+  tail -c 2500000 "$file" | sed '1d'
+else
+  cat "$file"
 fi
 `;
