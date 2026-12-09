@@ -4,37 +4,15 @@
       <rect x="100" y="100" width="824" height="824" rx="186"/>
     </clipPath>
 
-    <linearGradient id="base" x1="150" y1="130" x2="890" y2="930" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#251A27"/>
-      <stop offset="45%" stop-color="#170F16"/>
-      <stop offset="100%" stop-color="#0C090C"/>
+    <linearGradient id="base" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A0A0C"/>
+      <stop offset="100%" stop-color="#000000"/>
     </linearGradient>
 
-    <radialGradient id="warm" cx="0" cy="0" r="1" gradientTransform="translate(700 200) rotate(90) scale(580)" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#8C5408" stop-opacity="0.7"/>
-      <stop offset="55%" stop-color="#472804" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#472804" stop-opacity="0"/>
-    </radialGradient>
-
-    <radialGradient id="cool" cx="0" cy="0" r="1" gradientTransform="translate(200 800) rotate(-35) scale(540)" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2A3070" stop-opacity="0.4"/>
-      <stop offset="100%" stop-color="#2A3070" stop-opacity="0"/>
-    </radialGradient>
-
-    <radialGradient id="magenta" cx="0" cy="0" r="1" gradientTransform="translate(640 730) scale(330)" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7E2060" stop-opacity="0.4"/>
-      <stop offset="100%" stop-color="#7E2060" stop-opacity="0"/>
-    </radialGradient>
-
-    <radialGradient id="blue" cx="0" cy="0" r="1" gradientTransform="translate(280 760) scale(260)" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1D5FA0" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#1D5FA0" stop-opacity="0"/>
-    </radialGradient>
-
     <linearGradient id="rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFD9A0" stop-opacity="0.5"/>
-      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
     </linearGradient>
 
     <linearGradient id="chev" x1="300" y1="315" x2="285" y2="745" gradientUnits="userSpaceOnUse">
@@ -61,12 +39,8 @@
   </defs>
 
   <g clip-path="url(#tile)">
-    <!-- macOS squircle base (824x824 centered inside 1024x1024) -->
+    <!-- Black macOS squircle (824x824 centered inside 1024x1024) -->
     <rect x="100" y="100" width="824" height="824" fill="url(#base)"/>
-    <rect x="100" y="100" width="824" height="824" fill="url(#warm)"/>
-    <rect x="100" y="100" width="824" height="824" fill="url(#cool)"/>
-    <rect x="100" y="100" width="824" height="824" fill="url(#magenta)"/>
-    <rect x="100" y="100" width="824" height="824" fill="url(#blue)"/>
 
     <!-- Bloom behind the prompt chevron and cursor bar -->
     <path d="M285 321L494 537L277 739" stroke="url(#chev)" stroke-width="62" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" filter="url(#glow)"/>
@@ -76,7 +50,7 @@
     <path d="M285 321L494 537L277 739" stroke="url(#chev)" stroke-width="62" stroke-linecap="round" stroke-linejoin="round"/>
     <rect x="450" y="711" width="289" height="79" rx="39.5" fill="url(#bar)"/>
 
-    <!-- Top-lit rim so the tile still reads as a squircle at small sizes -->
+    <!-- Faint rim so the tile still reads as a squircle on dark backgrounds -->
     <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" stroke="url(#rim)" stroke-width="3"/>
   </g>
 </svg>
