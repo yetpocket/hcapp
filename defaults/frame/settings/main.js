@@ -341,15 +341,19 @@ export default class Settings extends View {
     const others = names.filter((name) => name !== current);
     const title = layout()?.title?.trim() || this.layoutTitle(current);
     const options = this.layoutOptionRows(t);
+    const customOptions = this.customLayoutOptionRows(t);
     const active = h_flex().w_full().px(16).py(14).gap(16).items_center().flex_wrap()
       .child(this.layoutTile(t, current, true, title).w(162).max_w_full().child(this.layoutThumbnail(t, current, 86)))
       .child(v_flex().flex_grow(1).flex_basis(125).min_w(0).gap(5)
         .child(h_flex().items_center().flex_wrap().gap(8)
           .child(div().text_size(15).font_semibold().text_color(t.foreground).child(title))
           .child(div().px(7).py(2).rounded(6).bg(t.hover).text_size(11).font_medium().text_color(t.accent).child("In use")))
-        .when(!options, (el) => el.child(div().text_size(12).text_color(t.muted).child("This layout has no options."))));
+        .when(!options && !customOptions.length, (el) => el.child(div().text_size(12).text_color(t.muted).child("This layout has no options."))));
     return v_flex().w_full().gap(26)
       .child(this.group(t, "Layout", options ? [active, options] : [active]))
+      .when(customOptions.length > 0, (el) => el.child(v_flex().id("st-custom-section").w_full()
+        .child(this.heading(t, "Custom", customOptions.length))
+        .child(this.card(t, customOptions))))
       .when(others.length > 0, (el) => el.child(v_flex().w_full()
         .child(this.heading(t, "Other layouts", others.length))
         .child(h_flex().w_full().flex_wrap().gap(6)
@@ -363,14 +367,10 @@ export default class Settings extends View {
           })))));
   }
 
-  layoutOptionRows(t) {
-    const shown = layout();
+  buildOptionRowList(t, entries) {
+    if (!entries.length) return [];
     const unavailable = unavailableLayoutOptions();
-    const entries = Object.entries(shown?.options ?? {}).filter(([, option]) => option.kind === "switch" || option.kind === "choice");
-    if (!entries.length) return null;
-
     const name = shared("layout");
-    const title = shown.title?.trim() || this.layoutTitle(name);
     const active = layoutOptions();
     const change = (key, edit, cx) => this.change((p) => {
       const layouts = p.layouts;
@@ -385,28 +385,48 @@ export default class Settings extends View {
       p.layouts = { ...layouts, [name]: { ...previous, [key]: edit(saved) } };
     }, cx);
 
+    return entries.map(([key, option]) => {
+      const id = `st-opt-${key}`;
+      const value = Object.hasOwn(active, key) ? active[key] : option.default;
+      const availability = Object.hasOwn(unavailable, key) ? unavailable[key] : null;
+      const blocked = availability?.blocked ?? {};
+      const missing = [...new Set(Object.values(blocked).flat())].join(", ");
+      const description = [option.description, missing && `Requires mod: ${missing}.`].filter(Boolean).join(" ");
+      const isSwitch = option.kind === "switch";
+      const choose = (value, cx) => change(key, () => isSwitch ? value === "on" : value, cx);
+      if (isSwitch && !availability) {
+        const control = this.toggle(t, id, value, (_e, cx) => change(key, (saved) => !(typeof saved === "boolean" ? saved : option.default), cx));
+        return this.row(t, option.label, description, control);
+      }
+      const choices = isSwitch ? [{ value: "off", label: "Off" }, { value: "on", label: "On" }] : option.choices;
+      const control = this.layoutOptionPicker(t, id, choices, availability ? availability.active : value, choose, blocked);
+      return this.row(t, option.label, description, control);
+    });
+  }
+
+  layoutOptionRows(t) {
+    const shown = layout();
+    const entries = Object.entries(shown?.options ?? {}).filter(
+      ([, option]) => (option.kind === "switch" || option.kind === "choice") && option.group !== "custom",
+    );
+    if (!entries.length) return null;
+
+    const name = shared("layout");
+    const title = shown.title?.trim() || this.layoutTitle(name);
     return v_flex()
       .w_full()
       .child(h_flex().px(16).pt(10).gap(8).flex_wrap().items_center()
         .child(div().text_size(12).font_medium().text_color(t.muted).child(`${title} options`))
         .child(div().text_size(12).text_color(t.muted).child("Only affects this layout.")))
-      .child(this.rows(t, entries.map(([key, option]) => {
-        const id = `st-opt-${key}`;
-        const value = Object.hasOwn(active, key) ? active[key] : option.default;
-        const availability = Object.hasOwn(unavailable, key) ? unavailable[key] : null;
-        const blocked = availability?.blocked ?? {};
-        const missing = [...new Set(Object.values(blocked).flat())].join(", ");
-        const description = [option.description, missing && `Requires mod: ${missing}.`].filter(Boolean).join(" ");
-        const isSwitch = option.kind === "switch";
-        const choose = (value, cx) => change(key, () => isSwitch ? value === "on" : value, cx);
-        if (isSwitch && !availability) {
-          const control = this.toggle(t, id, value, (_e, cx) => change(key, (saved) => !(typeof saved === "boolean" ? saved : option.default), cx));
-          return this.row(t, option.label, description, control);
-        }
-        const choices = isSwitch ? [{ value: "off", label: "Off" }, { value: "on", label: "On" }] : option.choices;
-        const control = this.layoutOptionPicker(t, id, choices, availability ? availability.active : value, choose, blocked);
-        return this.row(t, option.label, description, control);
-      })));
+      .child(this.rows(t, this.buildOptionRowList(t, entries)));
+  }
+
+  customLayoutOptionRows(t) {
+    const shown = layout();
+    const entries = Object.entries(shown?.options ?? {}).filter(
+      ([, option]) => (option.kind === "switch" || option.kind === "choice") && option.group === "custom",
+    );
+    return this.buildOptionRowList(t, entries);
   }
 
   layoutOptionPicker(t, id, choices, selected, choose, blocked) {

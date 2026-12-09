@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, setShared, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { TakeoverDialog } from "./external-agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
@@ -181,7 +181,14 @@ export default class SheetSide extends View {
   }
 
   agentList(t, narrow, mac, width, cx) {
-    const agentsOnly = layoutOptions().hide_spaces === true;
+    const opts = layoutOptions();
+    const agentsOnly = opts.hide_spaces === true;
+    const optDockIdle = opts.dock_idle === true;
+    // Sync Settings > Look changes into the quick-toggle shared state so both stay aligned.
+    if (this.lastOptDockIdle !== undefined && this.lastOptDockIdle !== optDockIdle && !checking()) {
+      setShared("agents.dockIdle", optDockIdle);
+    }
+    this.lastOptDockIdle = optDockIdle;
     const collapsedPx = 34;
     const folded = !agentsOnly && !narrow && sectionCollapsed("agents");
     // The option overrides the Agents size without touching its usual saved fold or split.
@@ -189,11 +196,14 @@ export default class SheetSide extends View {
     const grouped = groupedBySpace();
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
-      () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
-    const rows = folded ? [] : this.agents.rows(t, narrow, cx, width);
+      () => openOverlay({ mod: "agents", kind: "popup", width: 210, height: 185, props: { sortMenu: true } }));
+    const { main: rows, dockedIdle } = folded
+      ? { main: [], dockedIdle: null }
+      : this.agents.splitRows(t, narrow, cx, width);
     const hasAny = agents().length > 0 || this.agents.externalCount() > 0;
+    const idleRowCount = dockedIdle ? 1 + (dockedIdle.open ? dockedIdle.rows.length : 0) : 0;
     // Fit content: the rows it shows, plus the heading (or the empty note).
-    if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + (!hasAny ? 3 : 1));
+    if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + idleRowCount + (!hasAny ? 3 : 1));
     return v_flex().size_full().min_h(0).text_size(13)
       // On macOS these controls normally live at the top of Spaces, below the traffic lights.
       .when(agentsOnly && mac && !narrow && !window()?.fullscreen, el => el.child(this.searchRow(t, mac, width)))
@@ -207,8 +217,23 @@ export default class SheetSide extends View {
       .when(!narrow && !folded && !hasAny, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
-      .when(!folded, el => el.child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
+      .when(!folded && (narrow || dockedIdle === null), el => el.child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").children(rows)))
+      .when(!folded && !narrow && dockedIdle !== null, el => {
+        const activeMinH = rows.length === 0 ? 0 : Math.min(240, rows.length * 44 + 8);
+        return el
+          .child(v_flex().id("sheet-agents").flex_1().min_h(activeMinH).px(8)
+            .overflow_y_scrollbar().mode("hover").children(rows))
+          .child(v_flex().id("sheet-agents-idle-dock").flex_shrink_1().min_h(0)
+            .border_t(1).border_color(t.border).px(8).pt(4).pb(4)
+            .child(dockedIdle.header)
+            .when(dockedIdle.open && dockedIdle.rows.length > 0, listEl => listEl.child(
+              v_flex().id("sheet-agents-idle-list").flex_shrink_1().min_h(0).overflow_hidden()
+                .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+                .overflow_y_scrollbar().mode("hover")
+                .children(dockedIdle.rows),
+            )));
+      })
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

@@ -125,6 +125,11 @@ const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
 const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
+export const idleDocked = () => {
+  const v = shared("agents.dockIdle");
+  if (typeof v === "boolean") return v;
+  return layoutOptions()?.dock_idle === true;
+};
 
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -552,6 +557,12 @@ export class AgentList {
   }
 
   rows(t, rail, cx = null, sidebarWidth = 268) {
+    const { main, dockedIdle } = this.splitRows(t, rail, cx, sidebarWidth);
+    if (!dockedIdle) return main;
+    return [...main, dockedIdle.header, ...(dockedIdle.open ? dockedIdle.rows : [])];
+  }
+
+  splitRows(t, rail, cx = null, sidebarWidth = 268) {
     const maxPathChars = pathCharBudget(sidebarWidth);
     const refreshToken = refreshTokenOf();
     const machinesKey = this.connectedMachineNames().join(",");
@@ -632,19 +643,22 @@ export class AgentList {
     const ordered = [...pinned, ...rest];
     setAgentOrder(ordered.map(({ agent }) => agent.address));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
-    if (rail) return [
-      ...ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
-        .rounded(6).flex_none().items_center().when(a.focused && !selectedExtKey, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-        .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => { clearExternalSelection(); run("pane.focus", { pane: a.pane }); })
-        .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
-        .child(mark(t, shownStatus(a), true)))),
-      ...external.map(a => h_flex().flex_none().justify_center().child(h_flex().id(`external-agent-${a.key}`).w(36).h(26).px(1).gap(3)
-        .rounded(6).flex_none().items_center().when(selectedExtKey === a.key, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-        .tooltip(`${a.title} · ${a.machine ?? "This computer"} · 点击查看`)
-        .on_click(() => this.previewExternal(a))
-        .child(h_flex().flex_1().min_w(0).justify_end().child(extIcon(a.provider, 15)))
-        .child(mark(t, a.status, true)))),
-    ];
+    if (rail) return {
+      dockedIdle: null,
+      main: [
+        ...ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
+          .rounded(6).flex_none().items_center().when(a.focused && !selectedExtKey, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+          .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => { clearExternalSelection(); run("pane.focus", { pane: a.pane }); })
+          .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
+          .child(mark(t, shownStatus(a), true)))),
+        ...external.map(a => h_flex().flex_none().justify_center().child(h_flex().id(`external-agent-${a.key}`).w(36).h(26).px(1).gap(3)
+          .rounded(6).flex_none().items_center().when(selectedExtKey === a.key, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+          .tooltip(`${a.title} · ${a.machine ?? "This computer"} · 点击查看`)
+          .on_click(() => this.previewExternal(a))
+          .child(h_flex().flex_1().min_w(0).justify_end().child(extIcon(a.provider, 15)))
+          .child(mark(t, a.status, true)))),
+      ],
+    };
 
     const titles = labelsFor(ordered.map(({ agent }) => agent), panes(), spaces());
     const shown = focused()?.agent;
@@ -662,11 +676,15 @@ export class AgentList {
         groups.push(group);
       }
     }
-    const managedRows = groups.flatMap(({ id, label, members, state }) => {
+    const dockIdle = byPriority && idleDocked();
+    let dockedIdle = null;
+    const managedRows = [];
+    const choices = helperChoices();
+    for (const { id, label, members, state } of groups) {
       const isIdle = state === "idle";
       const open = isIdle ? this.idleOpen : !this.folded.has(id);
       const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
-      const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
+      const header = h_flex().id(`agent-section-${id}`).mt(dockIdle && isIdle ? 0 : 4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(isIdle ? t.foreground : t[state] ?? t.dim)
         .child(div().when(isIdle, el => el.font_semibold()).when(!isIdle, el => el.font_medium()).truncate().child(label))
         .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
@@ -682,8 +700,7 @@ export class AgentList {
         .child(div().flex_1())
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || isIdle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
-      const choices = helperChoices();
-      return [header, ...(open ? members.flatMap(({ agent: a }) => {
+      const sectionRows = open ? members.flatMap(({ agent: a }) => {
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
@@ -692,9 +709,14 @@ export class AgentList {
         const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection, shownStatus(a), maxPathChars);
         return [row,
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
-      }) : [])];
-    });
-    if (!external.length) return managedRows;
+      }) : [];
+      if (dockIdle && isIdle) {
+        dockedIdle = { header, rows: sectionRows, open, count: members.length };
+      } else {
+        managedRows.push(header, ...sectionRows);
+      }
+    }
+    if (!external.length) return { main: managedRows, dockedIdle };
     const extHeader = h_flex().id("agent-section-external").mt(6).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
       .text_color(t.foreground)
       .child(div().font_semibold().truncate().child("终端 Agent"))
@@ -707,6 +729,9 @@ export class AgentList {
       })
       .child(div().flex_1())
       .child(svg(`mods/workspace-chrome/chevron-${this.externalOpen ? "down" : "right"}.svg`).size(13).text_color(t.dim));
-    return [...managedRows, extHeader, ...(this.externalOpen ? external.map(a => this.externalRow(t, a, selectedExtKey === a.key, maxPathChars)) : [])];
+    return {
+      main: [...managedRows, extHeader, ...(this.externalOpen ? external.map(a => this.externalRow(t, a, selectedExtKey === a.key, maxPathChars)) : [])],
+      dockedIdle,
+    };
   }
 }

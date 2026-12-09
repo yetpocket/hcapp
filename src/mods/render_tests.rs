@@ -700,6 +700,124 @@ fn chat_shows_a_sent_turn_as_working_in_the_agents_list_before_the_agent_reports
 }
 
 #[gpui::test]
+fn sheet_side_docks_idle_agents_at_bottom_when_toggle_enabled(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    let mut values = fixture(true, json!({"part":"agents"}), updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    values.get_mut("agents").unwrap()[0]["status"] = json!("working");
+    values.get_mut("agents").unwrap()[1]["status"] = json!("idle");
+
+    // Off by default: no bottom dock.
+    let plain = describe_with_values(cx, &staged, "mods/sheet-side", values.clone(), None).unwrap();
+    assert!(!plain.contains("sheet-agents-idle-dock"), "{plain}");
+
+    // Enabled via layoutOptions().dock_idle: Idle docks at the bottom and expands to show ALL
+    // idle agents using available vertical space (no artificial 220px cap; scrolls only on overflow).
+    let mut docked_vals = values.clone();
+    docked_vals.insert("layoutOptions".into(), json!({"dock_idle": true}));
+    let docked = describe_with_values(
+        cx, &staged, "mods/sheet-side", docked_vals,
+        Some("this.agents.idleOpen = true;"),
+    ).unwrap();
+    assert!(docked.contains("sheet-agents-idle-dock"), "{docked}");
+    assert!(docked.contains("sheet-agents-idle-list"), "{docked}");
+    assert!(!docked.contains(".max_h[Number(220.0)]"), "docked Idle must not cap at 220px: {docked}");
+    assert!(docked.find("sheet-agents").unwrap() < docked.find("sheet-agents-idle-dock").unwrap(), "{docked}");
+    assert!(docked.find("agent-section-status-working").unwrap() < docked.find("sheet-agents-idle-dock").unwrap(), "{docked}");
+    assert!(docked.find("sheet-agents-idle-dock").unwrap() < docked.find("agent-section-status-idle").unwrap(), "{docked}");
+
+    // Real VisualTestContext layout check: 1 Done agent + 6 Idle agents in a 700px sidebar ->
+    // #sheet-agents-idle-dock must expand to full ~286px (showing all 6 rows, NOT clipped or capped!).
+    let mut geom_agents = vec![json!({
+        "address": "t-done", "pane": "p-done", "space": "s1", "space_name": "safe", "tab": "tb-done",
+        "tab_index": 1, "tab_name": "done", "status": "done", "program": {"key": "claude", "name": "Claude", "agent": true},
+        "title": "Done task", "seq": 10, "pinned": false, "focused": false, "labels": {}
+    })];
+    let mut geom_panes = vec![json!({"pane": "p-done", "tab": "tb-done", "terminal": "t-done", "cwd": "/repo", "title": "Done task", "program": {"key": "claude", "name": "Claude", "agent": true}, "labels": {}})];
+    let mut geom_terms = vec![json!({"address": "t-done", "state": "live", "status": "done", "labels": {}})];
+    for i in 1..=6 {
+        geom_agents.push(json!({
+            "address": format!("t-i{i}"), "pane": format!("p-i{i}"), "space": "s1", "space_name": "app",
+            "tab": format!("tb-i{i}"), "tab_index": i + 1, "tab_name": format!("idle-{i}"), "status": "idle",
+            "program": {"key": "claude", "name": "Claude", "agent": true}, "title": format!("Idle {i}"),
+            "seq": i, "pinned": false, "focused": false, "labels": {}
+        }));
+        geom_panes.push(json!({"pane": format!("p-i{i}"), "tab": format!("tb-i{i}"), "terminal": format!("t-i{i}"), "cwd": "/repo", "title": format!("Idle {i}"), "program": {"key": "claude", "name": "Claude", "agent": true}, "labels": {}}));
+        geom_terms.push(json!({"address": format!("t-i{i}"), "state": "live", "status": "idle", "labels": {}}));
+    }
+    let staged_geom = Staged::new();
+    std::fs::write(staged_geom.0.join("main.js"), r#"
+import { View, div } from "gpui-kit";
+import { v_flex } from "gpui-base";
+import SheetSide from "./mods/sheet-side/main.js";
+export default class extends View {
+  init(p, cx) {
+    this.side = new SheetSide();
+    this.side.init(p, cx);
+    this.side.agents.idleOpen = true;
+    this.dockH = 0;
+    this.listH = 0;
+  }
+  render(cx) {
+    const rendered = this.side.render(cx);
+    // Wrap in exact 280x700 sidebar box and also measure the idle dock via a sibling probe
+    return v_flex().w(280).h(700).child(rendered);
+  }
+}
+"#).unwrap();
+    let mut gvals = fixture(true, json!({"part":"agents"}), updates("current", "current"));
+    gvals.insert("checking".into(), json!(true));
+    gvals.insert("layoutOptions".into(), json!({"dock_idle": true}));
+    gvals.insert("agents".into(), Value::Array(geom_agents));
+    gvals.insert("panes".into(), Value::Array(geom_panes));
+    gvals.insert("terminals".into(), Value::Array(geom_terms));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let policy = Policy::new()
+        .with_storage_path(staged_geom.0.join("store.json"))
+        .with_capabilities(capabilities_at(staged_geom.0.clone(), staged_geom.0.clone(), false))
+        .with_host_module(module(gvals, calls.clone())).unwrap();
+    herdr_shell::policy::set_default(policy);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged_geom.0, window, cx).unwrap()));
+    let mut vctx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vctx.update(|window, cx| window.draw(cx).clear(cx));
+    // In a 700px sidebar with 1 Done + 6 Idle rows (each 42px), Idle 6 sits at ~y=414..696:
+    // clicking near the top idle row (y=460) and the bottom 6th idle row (y=675) must hit DIFFERENT idle panes!
+    vctx.simulate_click(gpui::point(gpui::px(120.), gpui::px(460.)), gpui::Modifiers::default());
+    vctx.simulate_click(gpui::point(gpui::px(120.), gpui::px(675.)), gpui::Modifiers::default());
+    vctx.update(|window, cx| window.draw(cx).clear(cx));
+    let focused_panes: Vec<String> = calls.borrow().effects.iter()
+        .filter(|(name, args)| name == "run" && args.first().and_then(|v| v.as_str()) == Some("pane.focus"))
+        .filter_map(|(_, args)| args.get(1).and_then(|v| v.get("pane")).and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    assert_eq!(focused_panes.len(), 2, "expected both top and bottom idle rows to be visible & clickable inside 700px sidebar, got {focused_panes:?}");
+    assert_ne!(focused_panes[0], focused_panes[1], "expected distinct top & 6th idle rows, got {focused_panes:?}");
+
+    // Settings > Look separates custom switches (hide_spaces, dock_idle) into their own Custom section.
+    let mut look_vals = fixture(true, json!({"section": "look"}), updates("current", "current"));
+    look_vals.insert("checking".into(), json!(true));
+    let main_layout: Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    look_vals.insert("layout".into(), main_layout);
+    let look_tree = describe_with_values(cx, &staged, "frame/settings", look_vals, None).unwrap();
+    assert!(look_tree.contains("st-custom-section") && look_tree.contains("Custom"), "{look_tree}");
+    let custom_pos = look_tree.find("st-custom-section").unwrap();
+    let other_pos = look_tree.find("Other layouts").unwrap();
+    assert!(custom_pos < other_pos, "Custom should sit between Layout and Other layouts: {look_tree}");
+    let custom_slice = &look_tree[custom_pos..other_pos];
+    assert!(custom_slice.contains("st-opt-hide_spaces") && custom_slice.contains("st-opt-dock_idle"), "{custom_slice}");
+    assert!(!custom_slice.contains("st-opt-pane_gaps"), "built-in options must stay in Layout: {custom_slice}");
+
+    // Sort menu exposes the quick toggle (`sort-dock-idle`).
+    let mut menu_vals = fixture(true, json!({"sortMenu": true}), updates("current", "current"));
+    menu_vals.insert("checking".into(), json!(true));
+    menu_vals.insert("sharedState".into(), json!({"agents.dockIdle": true}));
+    let menu_tree = describe_with_values(cx, &staged, "mods/agents", menu_vals, None).unwrap();
+    assert!(menu_tree.contains("sort-dock-idle") && menu_tree.contains("Dock Idle at bottom"), "{menu_tree}");
+}
+
+#[gpui::test]
 fn agents_only_sidebar_keeps_new_agent_available_on_macos(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

@@ -2,7 +2,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -138,6 +138,10 @@ export default class Agents extends View {
 
   sortMenu(t) {
     const on = sortOf().id;
+    const rawDock = shared("agents.dockIdle");
+    const dockIdle = typeof rawDock === "boolean"
+      ? rawDock
+      : (typeof layoutOptions === "function" && layoutOptions()?.dock_idle === true);
     return v_flex()
       .w_full()
       .p(5)
@@ -159,7 +163,25 @@ export default class Agents extends View {
         })
         .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().child(s.label))
-        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
+        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))))
+      .child(div().mx(7).my(4).h(1).bg(t.border))
+      .child(h_flex()
+        .id("sort-dock-idle")
+        .h(31)
+        .px(8)
+        .gap(9)
+        .rounded(7)
+        .items_center()
+        .cursor_pointer()
+        .text_color(t.foreground)
+        .hover((el) => el.bg(t.hover))
+        .on_click(() => {
+          setShared("agents.dockIdle", !dockIdle);
+          closeOverlay(props().overlay);
+        })
+        .child(svg("mods/workspace-chrome/panel-bottom.svg").size(14).flex_none().text_color(t.muted))
+        .child(div().flex_1().child("Dock Idle at bottom"))
+        .when(dockIdle, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground))));
   }
 
   peek(addr) {

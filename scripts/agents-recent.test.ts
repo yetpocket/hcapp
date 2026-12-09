@@ -302,6 +302,38 @@ test("stale or superseded chat.working hints do not trap idle or done agents in 
   expect(ids).toContain("agent-working-x-t-fresh");
 });
 
+test("dock Idle switch separates Idle into dockedIdle while keeping active sections in main", () => {
+  const now = Date.now();
+  const list = [
+    agent("t-working", "working"),
+    agent("t-idle-1", "idle"),
+    agent("t-idle-2", "idle"),
+  ];
+  const changed = {
+    "t-working": { s: "working", at: now - 10_000 },
+    "t-idle-1": { s: "idle", at: now - 60_000 },
+    "t-idle-2": { s: "idle", at: now - 120_000 },
+  };
+
+  // Default (off): Idle stays inline in main and dockedIdle is null.
+  const plain = harness({ list, changed });
+  const off = plain.agents.splitRows({}, false);
+  expect(off.dockedIdle).toBeNull();
+  expect(idsOf(off.main)).toContain("agent-section-status-working");
+  expect(idsOf(off.main)).toContain("agent-section-status-idle");
+
+  // Enabled via shared("agents.dockIdle"): Idle moves into dockedIdle, active stays in main.
+  const docked = harness({ list, changed, sharedState: { "agents.dockIdle": true } });
+  const on = docked.agents.splitRows({}, false);
+  expect(idsOf(on.main)).toContain("agent-section-status-working");
+  expect(idsOf(on.main)).not.toContain("agent-section-status-idle");
+  expect(on.dockedIdle).not.toBeNull();
+  expect(on.dockedIdle.count).toBe(2);
+  expect(idsOf(on.dockedIdle.header)).toContain("agent-section-status-idle");
+  expect(idsOf(on.dockedIdle.rows)).toContain("agent-t-idle-1");
+  expect(idsOf(on.dockedIdle.rows)).toContain("agent-t-idle-2");
+});
+
 test("focusing a Done agent keeps it in Done until focus moves elsewhere", () => {
   const now = Date.now();
   const list = [

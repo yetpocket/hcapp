@@ -172,6 +172,7 @@
     },
     "hide_spaces": {
       "kind": "switch",
+      "group": "custom",
       "label": "Hide Spaces",
       "description": "Show only the Agents list in the sidebar, including when folded to the rail.",
       "default": false,
@@ -245,6 +246,13 @@
           "label": "Fit content"
         }
       ]
+    },
+    "dock_idle": {
+      "kind": "switch",
+      "group": "custom",
+      "label": "Dock Idle at bottom",
+      "description": "Pin the Idle agents section to the bottom of the Agents list.",
+      "default": false
     }
   },
   "preview": "mods/sheet-tabs/preview.svg",
