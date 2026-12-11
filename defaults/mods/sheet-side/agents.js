@@ -522,16 +522,7 @@ export class AgentList {
             .on_click(toggle).tooltip(folded ? "Show helpers" : "Hide helpers"))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))
           .when(folded, btn => btn.child(String(members.length)))))
-        .when(this.hovered === a.address, el => el.child(
-          div().id(`pin-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
-            .hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(a.pinned ? "Unpin" : "Pin to the top")
-            .on_click((_e, cx) => {
-              cx.stop_propagation();
-              this.togglePin(a, cx);
-            })
-            .child(svg(`mods/workspace-chrome/${a.pinned ? "pin-off" : "pin"}.svg`).size(13))))
-        .when(this.hovered !== a.address, el => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration)))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration))
         .child(mark(t, status, byPriority && !a.pinned))
         .when(Boolean(removableSection), el => el.child(div().id(`agent-${removableSection}-x-${a.address}`)
           .flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))

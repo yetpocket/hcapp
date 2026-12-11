@@ -190,6 +190,8 @@ test("agent row aligns identically with tab bar label, shows machine on the same
   expect(textOf(tree, "agent-machine-devbox/t2")).toEqual(["devbox"]);
   expect(textOf(tree, "agent-path-devbox/t2")).toEqual(["/data00/codes/gateway"]);
   expect(idsOf(tree)).not.toContain("note-t1");
+  agents.hovered = "t1";
+  expect(idsOf(agents.rows({}, false))).not.toContain("pin-t1");
 
   // Renaming the tab updates the agent row's name immediately.
   tabs[0].name = "Renamed tab";
