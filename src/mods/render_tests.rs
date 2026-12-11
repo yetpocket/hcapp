@@ -2210,9 +2210,11 @@ fn chat_renders_voice_tts_selection_bar_markdown_artifacts_and_rewind_dialog(cx:
     "##;
 
     let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
-    // Mermaid, Table, HTML artifact cards
+    // Mermaid and HTML artifact cards; the table stays native, with its own
+    // Copy/Export actions hung off `table_actions` rather than a second card.
     assert!(tree.contains("artifact-mermaid-a1-0") && tree.contains("Mermaid · Flowchart") && tree.contains("Browser") && tree.contains("Server"), "{tree}");
-    assert!(tree.contains("artifact-table-a1-0") && tree.contains("Export PNG") && tree.contains("Alpha") && tree.contains("42"), "{tree}");
+    assert!(tree.contains("md-a1") && tree.contains(":table_actions(fn)"), "{tree}");
+    assert!(!tree.contains("artifact-table-a1-0"), "{tree}");
     assert!(tree.contains("artifact-html-a1-0") && tree.contains("Open in Browser") && tree.contains("Widget"), "{tree}");
     // Voice dictation bar + Mic button + Read Aloud bar + Selection floating bar
     assert!(tree.contains("chat-voice-btn"), "{tree}");

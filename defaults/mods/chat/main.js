@@ -3653,10 +3653,27 @@ export default class Chat extends View {
       .child(div().flex_1().h(1).bg(t.border));
   }
 
+  // Actions drawn under each table the message's Markdown renders, so a table
+  // keeps its native selection, alignment and horizontal scrolling instead of
+  // being repeated as a static card below the message.
+  tableActions(t, msg) {
+    return (table, cx) => {
+      const tbl = { headers: table.headers || [], rows: table.rows || [] };
+      const key = `${msg.id}-${table.span?.start ?? 0}`;
+      return h_flex().w_full().justify_end().gap(4)
+        .child(this.copyButton(t, `tbl-csv-${key}`, tableToCsv(tbl), "Copy table as CSV"))
+        .child(h_flex().id(`tbl-png-${key}`).px(7).h(20).gap(4).items_center().rounded(5).cursor_pointer()
+          .bg(t.raised).text_size(11).text_color(t.foreground).hover(s => s.bg(t.selected))
+          .tooltip("Export table as PNG image")
+          .on_click((_e, cx) => this.exportTablePng(tbl, t, cx))
+          .child("Export PNG"));
+    };
+  }
+
   renderMessageArtifacts(t, msg) {
     if (!msg?.text) return null;
-    const { mermaid, html, tables } = extractMarkdownArtifacts(msg.text);
-    if (!mermaid.length && !html.length && !tables.length) return null;
+    const { mermaid, html } = extractMarkdownArtifacts(msg.text);
+    if (!mermaid.length && !html.length) return null;
 
     return v_flex().id(`artifacts-${msg.id}`).w_full().mt(4).gap(8)
       // 1. Mermaid Diagram Cards
@@ -3724,41 +3741,7 @@ export default class Chat extends View {
               .child(TextView.html(`mmd-src-${msg.id}-${i}`, preTextHtml(m.source)).selectable(true).on_selection_change(s => this.trackSelection(s)))
           ));
       }))
-      // 2. Interactive GFM Table Cards (with Copy CSV & Export PNG)
-      .children(tables.map((tbl, i) =>
-        v_flex().id(`artifact-table-${msg.id}-${i}`).w_full().p(10).gap(8)
-          .rounded(12).bg(t.surface).border(1).border_color(t.border)
-          .child(h_flex().items_center().justify_between().gap(8)
-            .child(h_flex().gap(6).items_center().text_size(11).text_color(t.muted)
-              .child(svg("mods/chat/table.svg").size(12).text_color(t.accent))
-              .child(div().font_medium().text_color(t.foreground).child("Table"))
-              .child(div().text_color(t.dim).child(`${tbl.rows.length} rows × ${tbl.headers.length} cols`)))
-            .child(h_flex().gap(4).items_center()
-              .child(this.copyButton(t, `tbl-csv-${msg.id}-${i}`, tableToCsv(tbl), "Copy table as CSV"))
-              .child(h_flex().id(`tbl-png-${msg.id}-${i}`).px(7).h(20).gap(4).items_center().rounded(5).cursor_pointer()
-                .bg(t.raised).text_size(11).text_color(t.foreground).hover(s => s.bg(t.selected))
-                .tooltip("Export table as PNG image")
-                .on_click((_e, cx) => this.exportTablePng(tbl, t, cx))
-                .child("Export PNG"))))
-          .child(v_flex().w_full().rounded(8).overflow_hidden().border(1).border_color(t.border).bg(t.background)
-            // Table header row
-            .child(h_flex().w_full().bg(t.raised).border_b(1).border_color(t.border)
-              .children(tbl.headers.map((h, ci) =>
-                div().id(`tbl-h-${msg.id}-${i}-${ci}`).flex_1().min_w(0).px(8).py(6).truncate()
-                  .text_size(11.5).font_semibold().text_color(t.foreground).child(h)
-              )))
-            // Table body rows (cap preview at 20 rows)
-            .children(tbl.rows.slice(0, 20).map((row, ri) =>
-              h_flex().id(`tbl-r-${msg.id}-${i}-${ri}`).w_full()
-                .when(ri % 2 === 1, el => el.bg(alpha(t.surface, "88")))
-                .when(ri > 0, el => el.border_t(1).border_color(alpha(t.border, "66")))
-                .children(row.map((cell, ci) =>
-                  div().id(`tbl-c-${msg.id}-${i}-${ri}-${ci}`).flex_1().min_w(0).px(8).py(5).truncate()
-                    .text_size(11.5).text_color(t.muted).child(cell)
-                ))
-            )))
-      ))
-      // 3. HTML / SVG Preview Cards
+      // 2. HTML / SVG Preview Cards
       .children(html.map((item, i) => {
         const key = `${msg.id}:html:${i}`;
         const showSource = this.artifactSourceView.has(key);
@@ -3883,7 +3866,10 @@ export default class Chat extends View {
       .when(planCard !== null, el => el.child(planCard))
       .when(Boolean(msg.text), el => el.child(
         div().w_full().text_size(13.5).text_color(t.foreground)
-          .child(TextView.markdown(`md-${msg.id}`, msg.text).selectable(true).on_selection_change(s => this.trackSelection(s)))
+          .child(TextView.markdown(`md-${msg.id}`, msg.text)
+            .selectable(true)
+            .table_actions(this.tableActions(t, msg))
+            .on_selection_change(s => this.trackSelection(s)))
       ))
       .when(artifacts !== null, el => el.child(artifacts))
       .when(msg.streaming && !msg.text, el => el.child(

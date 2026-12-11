@@ -2483,6 +2483,17 @@ const BASE: &str = r#"  /** A row. */
     /** Where the selection ended, in logical window pixels. Absent for select-all. */
     position?: import("gpui-kit").Point;
   }
+  /** HERDR: one Markdown table, as `table_actions` hands it over. */
+  export interface TableActionData {
+    /** The header row's cells, as plain text. */
+    headers: string[];
+    /** The body rows, one cell array each. */
+    rows: string[][];
+    /** The table serialized back to GFM pipe-table Markdown, alignments kept. */
+    markdown: string;
+    /** Byte range of the table in the Markdown source. */
+    span?: { start: number; end: number };
+  }
   /** Rich HTML or Markdown text. CSS in HTML is not supported. */
   export interface TextViewElement extends NativeElement {
     /** Overrides TextView's default URL opening and reports the resolved URL. */
@@ -2493,6 +2504,13 @@ const BASE: &str = r#"  /** A row. */
      * selection is cleared. Whitespace alone reports as `null`.
      */
     on_selection_change(handler: (selection: TextViewSelection | null, cx: Context) => void): this;
+    /**
+     * HERDR: renders the element shown below every table this view draws —
+     * the place for a table's own Copy and Export actions. The handler runs
+     * once per table and receives that table's data; return `null` for none.
+     * Markdown only.
+     */
+    table_actions(render: (table: TableActionData, cx: Context) => Element | null): this;
     /**
      * HERDR: paints `color` behind the text rendered from `[start, end)`,
      * UTF-16 offsets into the Markdown source, like `selection.range`. Chain once

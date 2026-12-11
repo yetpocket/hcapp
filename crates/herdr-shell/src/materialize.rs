@@ -126,8 +126,8 @@ use gpui::{
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
 };
 use gpui_base::{
-    Button, Checkbox, CheckboxState, ElementExt as _, Link, ScrollbarAxis, Switch, TextView,
-    TextViewSelection, TextViewStyle, Theme,
+    Button, Checkbox, CheckboxState, ElementExt as _, Link, ScrollbarAxis, Switch, TableData,
+    TextView, TextViewSelection, TextViewStyle, Theme,
     animation::{ease_in_cubic, ease_in_out_cubic, ease_out_cubic},
     h_flex,
     input::{Input, InputBase},
@@ -321,6 +321,10 @@ struct Behavior {
     on_link_click: Option<CallbackId>,
     /// HERDR: `on_selection_change(handler)` on a TextView.
     on_selection_change: Option<CallbackId>,
+    /// HERDR: `table_actions(render)` on a Markdown TextView. The handler
+    /// returns the element drawn below every table, and receives that table's
+    /// headers, rows and GFM Markdown.
+    on_table_actions: Option<CallbackId>,
     /// HERDR: `highlight_range(start, end, color)` on a TextView, in UTF-16
     /// offsets of its Markdown source.
     text_highlights: Vec<(usize, usize, gpui::Hsla)>,
@@ -1262,6 +1266,17 @@ fn materialize_text_view(
                 selection_value(&source_text, selection)
             });
             route.emit(value, window, cx);
+        });
+    }
+    if let Some(callback) = behavior.on_table_actions {
+        let route = crate::script_callback::ScriptCallbackRoute::new(
+            Rc::downgrade(runtime),
+            callback,
+        );
+        view = view.table_actions(move |table, window, cx| {
+            route
+                .emit_interactive_element(table_actions_value(table), window, cx)
+                .unwrap_or_else(|| gpui::div().into_any_element())
         });
     }
     if let Some(callback) = behavior.on_link_click {
@@ -3180,6 +3195,7 @@ pub(in crate::materialize) fn resolve_ops(
                 "on_click" => behavior.on_click = Some(*id),
                 "on_link_click" => behavior.on_link_click = Some(*id),
                 "on_selection_change" => behavior.on_selection_change = Some(*id),
+                "table_actions" => behavior.on_table_actions = Some(*id),
                 "on_mouse_move" => behavior.on_mouse_move = Some(*id),
                 "on_window_mouse_move" => behavior.on_window_mouse_move = Some(*id),
                 "on_window_mouse_up_left" => {
@@ -4443,6 +4459,36 @@ fn selection_value(source: &str, selection: &TextViewSelection) -> crate::HostVa
                 ("y".into(), Number(f32::from(position.y) as f64)),
             ]),
         ));
+    }
+    Object(fields)
+}
+
+/// HERDR: what `table_actions` hands a script, per table.
+///
+/// `markdown` is the table serialized back to GFM pipe-table Markdown, so a
+/// script can copy it as-is; `headers` and `rows` are plain cell text for a
+/// CSV or PNG export. `span` is a byte range into the Markdown source.
+fn table_actions_value(table: &TableData) -> crate::ComponentDataValue {
+    use crate::ComponentDataValue::{Array, Null, Number, Object, String as Text};
+    let cells = |row: &[String]| Array(row.iter().cloned().map(Text).collect());
+    let mut fields = vec![
+        ("headers".to_string(), cells(&table.headers)),
+        (
+            "rows".into(),
+            Array(table.rows.iter().map(|row| cells(row)).collect()),
+        ),
+        ("markdown".into(), Text(table.markdown.clone())),
+    ];
+    if let Some(span) = &table.span {
+        fields.push((
+            "span".into(),
+            Object(vec![
+                ("start".into(), Number(span.start as f64)),
+                ("end".into(), Number(span.end as f64)),
+            ]),
+        ));
+    } else {
+        fields.push(("span".into(), Null));
     }
     Object(fields)
 }

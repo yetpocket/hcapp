@@ -241,6 +241,109 @@ export default class RichText extends View {
     assert!(tree.contains(":on_link_click(fn)"), "{tree}");
 }
 
+/// `table_actions` runs the script's element below each Markdown table and
+/// hands it that table's data, which is what lets a mod put a table's Copy and
+/// Export actions on the table itself instead of a second card. The element is
+/// interactive: handlers it registers fire like any other.
+#[gpui::test]
+fn text_view_table_actions_render_below_each_table_with_its_data(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let clicked = Rc::new(Cell::new(0));
+    let received_by_builder = received.clone();
+    let clicked_by_body = clicked.clone();
+    let module = HostModule::new("audit")
+        .component("TableMeta", move |mut args, _, _| {
+            received_by_builder.borrow_mut().push(args.props().clone());
+            use gpui::{InteractiveElement as _, Styled as _};
+            gpui::div()
+                .debug_selector(|| "table-action".into())
+                .w_full()
+                .h(gpui::px(20.))
+                .children(args.take_children())
+                .into_any_element()
+        })
+        .function("clicked", move |_| {
+            clicked_by_body.set(clicked_by_body.get() + 1);
+            Ok(HostValue::from(true))
+        });
+    crate::policy::set_default(
+        Policy::new()
+            .with_host_module(module)
+            .expect("audit module"),
+    );
+
+    let source = r#"
+import { div, View } from "gpui-kit";
+import { TextView } from "gpui-base";
+import { TableMeta, clicked } from "audit";
+export default class Tables extends View {
+  render() {
+    return TextView.markdown(
+      "doc",
+      "| Name | Age |\n|:--|--:|\n| Alice | 30 |\n| Bob | 41 |\n",
+    ).table_actions((table, _cx) =>
+      TableMeta.new("table-meta", {
+        headers: table.headers.join(","),
+        rows: table.rows.length,
+        markdown: table.markdown.includes("Alice"),
+      }).child(
+        div().w_full().h(20).child("Export PNG").on_click((_e, _cx) => clicked())
+      )
+    );
+  }
+}
+"#;
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let view_type = runtime
+        .load_source("table-actions.js", source)
+        .expect("load");
+    let runtime_for_view = Rc::clone(&runtime);
+    let window = cx.add_window(move |window, cx| {
+        let object = runtime_for_view
+            .instantiate(&view_type, window, cx)
+            .expect("instantiate");
+        ScriptView::new(runtime_for_view, object)
+    });
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    context.run_until_parked();
+    context.update(|window, cx| window.draw(cx).clear(cx));
+
+    let props = received.borrow();
+    let first = props.first().expect("table_actions must run once per table");
+    assert_eq!(
+        first.get("headers").and_then(|v| v.as_str()),
+        Some("Name,Age"),
+        "{props:?}"
+    );
+    assert_eq!(
+        first.get("rows").and_then(|v| v.as_number()),
+        Some(2.0),
+        "{props:?}"
+    );
+    assert_eq!(
+        first.get("markdown").and_then(|v| v.as_bool()),
+        Some(true),
+        "{props:?}"
+    );
+    drop(props);
+
+    let bounds = context
+        .debug_bounds("table-action")
+        .expect("the actions element must be laid out below the table");
+    context.simulate_click(bounds.center(), gpui::Modifiers::default());
+    context.run_until_parked();
+    assert_eq!(
+        clicked.get(),
+        1,
+        "a handler registered inside table_actions must fire"
+    );
+
+    crate::policy::set_default(Policy::new());
+}
+
 fn mount_text_view_link(
     cx: &mut TestAppContext,
     source: &str,

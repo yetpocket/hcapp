@@ -1434,6 +1434,10 @@ text in that view gives you. When `s.range` is present, use
 Markdown source range, including offsets found with `markdown.indexOf(query)`.
 When `s.position` is present, place a popup with
 `openOverlay({ mod: "selection-actions", kind: "popup", at: s.position })`.
+`.table_actions((table, cx) => …)` draws an element under every Markdown table
+this view renders — where a table's own Copy and export buttons belong. It runs
+once per table with `{ headers, rows, markdown, span }`, so `markdown` is the
+table's GFM source and `rows` its cell text; return `null` for no actions.
 `EditorState.new({
 language, value, readonly, font_family: settings().font_family, syntax: {
 keyword: theme().ansi5, ... } })` + `Editor.new(state)` is a code view (readonly)

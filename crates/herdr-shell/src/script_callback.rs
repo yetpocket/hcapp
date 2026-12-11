@@ -63,4 +63,31 @@ impl ScriptCallbackRoute {
             runtime.dispatch_host_event(callback, payload, window, cx);
         }
     }
+
+    /// Runs a handler that returns an interactive element — the shape
+    /// `table_actions` needs, where GPUI asks for a `Send + Sync` closure but
+    /// the script side lives on the main thread. The returned subtree may
+    /// register its own handlers (`on_click` and friends), which is why this
+    /// takes the interactive path that holds a snapshot lease. `None` when
+    /// the handler returned null or its runtime has gone away.
+    pub(crate) fn emit_interactive_element(
+        &self,
+        payload: crate::ComponentDataValue,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        let target = ROUTES.with_borrow(|routes| {
+            routes
+                .get(&self.0.0)
+                .map(|target| (target.runtime.clone(), target.callback))
+        });
+        let (runtime, callback) = target?;
+        let runtime = runtime.upgrade()?;
+        runtime
+            .dispatch_inline_element_data(callback, &[payload], true, window, cx)
+            .unwrap_or_else(|error| {
+                tracing::error!("element renderer failed: {error:#}");
+                None
+            })
+    }
 }

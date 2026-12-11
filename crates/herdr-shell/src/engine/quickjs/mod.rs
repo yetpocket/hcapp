@@ -7487,6 +7487,7 @@ impl ShellRuntime {
                 "on_click",
                 "on_link_click",
                 "on_selection_change",
+                "table_actions",
                 "on_mouse_move",
                 "on_window_mouse_move",
                 "on_hover",
@@ -8495,6 +8496,7 @@ impl ShellRuntime {
             "on_click"
             | "on_link_click"
             | "on_selection_change"
+            | "table_actions"
             | "on_resize"
             | "on_size_change"
             | "on_change"
@@ -10516,6 +10518,7 @@ fn callback_op_name(method: &str) -> Option<&'static str> {
         "on_click" => "on_click",
         "on_link_click" => "on_link_click",
         "on_selection_change" => "on_selection_change",
+        "table_actions" => "table_actions",
         "on_mouse_move" => "on_mouse_move",
         "on_window_mouse_move" => "on_window_mouse_move",
         "on_hover" => "on_hover",
