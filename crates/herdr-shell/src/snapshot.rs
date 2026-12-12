@@ -107,6 +107,10 @@ impl RenderSnapshot {
         Some((self.inner.application.clone()?, self.inner.view.clone()?))
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.generation
+    }
+
     pub(crate) fn root(&self) -> SpecId {
         self.inner.root
     }

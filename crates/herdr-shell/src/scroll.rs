@@ -27,6 +27,7 @@ pub(crate) struct Scrollable<E: InteractiveElement + Styled + ParentElement + El
     // HERDR: `mode(...)` on an `overflow_*_scrollbar` element.
     mode: Option<gpui_base::ScrollbarMode>,
     owned_scroll: Option<crate::entities::PlainScrollHandle>,
+    snapshot_gen: Option<u64>,
 }
 
 impl<E> Scrollable<E>
@@ -41,11 +42,17 @@ where
             axis: axis.into(),
             mode: None,
             owned_scroll: None,
+            snapshot_gen: None,
         }
     }
 
-    pub(crate) fn track_scroll(mut self, handle: Option<crate::entities::PlainScrollHandle>) -> Self {
+    pub(crate) fn track_scroll(
+        mut self,
+        handle: Option<crate::entities::PlainScrollHandle>,
+        snapshot_gen: Option<u64>,
+    ) -> Self {
         self.owned_scroll = handle;
+        self.snapshot_gen = snapshot_gen;
         self
     }
 
@@ -98,7 +105,10 @@ where
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let scroll_handle = self.owned_scroll.as_ref().map(|owned| owned.handle.clone())
             .unwrap_or_else(|| scroll_handle_for(&self.id, window, cx));
-        let requested = self.owned_scroll.as_ref().and_then(|owned| owned.pending.take());
+        let requested = self
+            .owned_scroll
+            .as_ref()
+            .and_then(|owned| owned.prepare_for_draw(self.snapshot_gen));
 
         // Preserve the caller-requested size on the wrapper, while keeping the
         // caller's element as the actual scroll-tracked layout container.

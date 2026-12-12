@@ -177,11 +177,63 @@ enum Record {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingScroll {
+    Item(usize),
+    Bottom,
+}
+
 /// A plain scroll area's position and a request consumed during its next layout.
 #[derive(Clone, Default)]
 pub(crate) struct PlainScrollHandle {
     pub(crate) handle: gpui::ScrollHandle,
-    pub(crate) pending: Rc<Cell<Option<usize>>>,
+    pub(crate) pending: Rc<Cell<Option<PendingScroll>>>,
+    /// Snapshot generation whose `scroll_to_bottom()` stays armed across async
+    /// child layouts (e.g. background-parsed `TextView` blocks or loading images)
+    /// until the user scrolls away, a newer snapshot renders without requesting
+    /// bottom, or `scroll_to_item` is called.
+    pub(crate) bottom_generation: Rc<Cell<Option<u64>>>,
+}
+
+impl PlainScrollHandle {
+    pub(crate) fn request_item(&self, index: usize) {
+        self.bottom_generation.set(None);
+        self.pending.set(Some(PendingScroll::Item(index)));
+    }
+
+    pub(crate) fn request_bottom(&self) {
+        self.pending.set(Some(PendingScroll::Bottom));
+    }
+
+    /// Consumes any pending scroll request for this draw of `snapshot_gen`.
+    /// Returns `Some(index)` when an item reveal must be scheduled after layout;
+    /// bottom scrolling is armed directly on the underlying `gpui::ScrollHandle`
+    /// so it lands in this frame's prepaint (including tall children and padding).
+    pub(crate) fn prepare_for_draw(&self, snapshot_gen: Option<u64>) -> Option<usize> {
+        match self.pending.take() {
+            Some(PendingScroll::Item(index)) => {
+                self.bottom_generation.set(None);
+                Some(index)
+            }
+            Some(PendingScroll::Bottom) => {
+                self.bottom_generation.set(snapshot_gen);
+                self.handle.scroll_to_bottom();
+                None
+            }
+            None => {
+                if let Some(pinned) = self.bottom_generation.get() {
+                    if snapshot_gen == Some(pinned)
+                        && self.handle.offset().y <= -self.handle.max_offset().y + gpui::px(0.01)
+                    {
+                        self.handle.scroll_to_bottom();
+                    } else {
+                        self.bottom_generation.set(None);
+                    }
+                }
+                None
+            }
+        }
+    }
 }
 
 // HERDR: script editor construction options, decoded before retaining any state.

@@ -3139,6 +3139,8 @@ const BASE: &str = r#"  /** A row. */
      * Requests are consumed once, after layout; already visible children stay put.
      */
     scroll_to_item(index: number): void;
+    /** Scroll to the bottom of the area on the next layout, including bottom padding and tall children. */
+    scroll_to_bottom(): void;
     /** Releases the handle. Using it afterwards throws. */
     release(): boolean;
   }

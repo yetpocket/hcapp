@@ -1307,7 +1307,18 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
             let scroll = alive(&ctx, &scroll_to_item)?
                 .entities().scroll(handle)
                 .ok_or_else(|| Exception::throw_type(&ctx, "this scroll handle has been released"))?;
-            scroll.pending.set(Some(index));
+            scroll.request_item(index);
+            Ok(())
+        }),
+    )?;
+    let scroll_to_bottom = runtime.clone();
+    globals.set(
+        "__scroll_to_bottom",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle| -> JsResult<()> {
+            let scroll = alive(&ctx, &scroll_to_bottom)?
+                .entities().scroll(handle)
+                .ok_or_else(|| Exception::throw_type(&ctx, "this scroll handle has been released"))?;
+            scroll.request_bottom();
             Ok(())
         }),
     )?;

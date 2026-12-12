@@ -1380,7 +1380,9 @@ in init, `.track_focus(this.h).on_key_down((e, cx) => …)`, `this.h.focus()`.
 `overflow_*_scrollbar()` area from code. Create `this.scroll = ScrollHandle.new()`
 in `init`, attach `.track_scroll(this.scroll)`, then call
 `this.scroll.scroll_to_item(index)` to reveal a zero-based direct child with
-only the movement needed. Requests run once after layout; visible children stay put.
+only the movement needed, or `this.scroll.scroll_to_bottom()` to land at the
+end of the area (including bottom padding and tall children) on the next layout.
+Item requests run once after layout; visible children stay put.
 It also says where the area is, as does a virtual list's `VirtualListScrollHandle`:
 `offset()` (`{x, y}`, counted up from 0 at the start), `content_size()` and
 `viewport_size()` (`{width, height}`). They are in the px you write, whatever the

@@ -6804,6 +6804,7 @@ globalThis.__gpui = (() => {
       }
       __scroll_to_item(handle, index);
     },
+    scroll_to_bottom: () => __scroll_to_bottom(handle),
     ...scrollPosition(handle),
     release: () => __scroll_release(handle),
   });

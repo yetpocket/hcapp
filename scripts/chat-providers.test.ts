@@ -420,7 +420,7 @@ test("chat threads are isolated per terminal even within the same space", async 
     },
     Textarea: { new: noopProxy },
     TextView: { markdown: noopProxy, html: noopProxy },
-    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    ScrollHandle: { new: () => ({ scroll_to_item() {}, scroll_to_bottom() {} }) },
     Scrollbar: { vertical: noopProxy },
     spaces: () => [{
       id: "sp1", name: "hcapp", active: true, folder: "/repo", machine: null,
@@ -952,7 +952,7 @@ test("chat supports image paste, staged previews, remote hc put upload, and tran
     },
     Textarea: { new: noopProxy },
     TextView: { markdown: noopProxy, html: noopProxy },
-    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    ScrollHandle: { new: () => ({ scroll_to_item() {}, scroll_to_bottom() {} }) },
     Scrollbar: { vertical: noopProxy },
     spaces: () => [{ id: "sp1", name: "remote", active: true, folder: "/data00/repo", machine: "devbox", tabs: [{ id: "tab1", name: "1", active: true }] }],
     panes: () => [{ pane: "p1", tab: "tab1", terminal: "devbox/t7", cwd: "/data00/repo", focused: true }],

@@ -1094,7 +1094,15 @@ fn materialize_component(
         }
         Component::ChildView(child) => child.view().clone().into_any_element(),
         Component::Div | Component::HFlex | Component::VFlex => {
-            materialize_flex_component(runtime, id, component, parts, window, cx)
+            materialize_flex_component(
+                runtime,
+                snapshot.map(RenderSnapshot::generation),
+                id,
+                component,
+                parts,
+                window,
+                cx,
+            )
         }
         Component::Module(spec) => materialize_module_component(spec, parts, window, cx),
         Component::TextView(spec) => materialize_text_view(runtime, spec, parts, cx),
@@ -1168,6 +1176,7 @@ fn materialize_component(
 #[inline(never)]
 fn materialize_flex_component(
     runtime: &Rc<ShellRuntime>,
+    snapshot_gen: Option<u64>,
     id: SpecId,
     component: Component,
     parts: Box<MaterializeParts>,
@@ -1187,7 +1196,7 @@ fn materialize_flex_component(
         Component::VFlex => v_flex(),
         _ => unreachable!(),
     };
-    flex_element(runtime, base, id, refinement, behavior, states, children, window, cx)
+    flex_element(runtime, snapshot_gen, base, id, refinement, behavior, states, children, window, cx)
 }
 
 #[inline(never)]
@@ -2614,6 +2623,7 @@ fn warn_unhonoured_a11y(behavior: &Behavior, component: &str, honoured: &[&str])
 #[allow(clippy::too_many_arguments)]
 fn flex_element(
     runtime: &Rc<ShellRuntime>,
+    snapshot_gen: Option<u64>,
     element: gpui::Div,
     id: SpecId,
     refinement: StyleRefinement,
@@ -2706,17 +2716,17 @@ fn flex_element(
             (true, true) => Scrollable::new(stateful, ScrollbarAxis::Both)
                 .id(identity.clone())
                 .mode(behavior.scrollbar_mode)
-                .track_scroll(scroll_handle.clone())
+                .track_scroll(scroll_handle.clone(), snapshot_gen)
                 .into_any_element(),
             (true, false) => Scrollable::new(stateful, ScrollbarAxis::Horizontal)
                 .id(identity.clone())
                 .mode(behavior.scrollbar_mode)
-                .track_scroll(scroll_handle.clone())
+                .track_scroll(scroll_handle.clone(), snapshot_gen)
                 .into_any_element(),
             (false, true) => Scrollable::new(stateful, ScrollbarAxis::Vertical)
                 .id(identity.clone())
                 .mode(behavior.scrollbar_mode)
-                .track_scroll(scroll_handle.clone())
+                .track_scroll(scroll_handle.clone(), snapshot_gen)
                 .into_any_element(),
             (false, false) => stateful.into_any_element(),
         };
@@ -2729,15 +2739,15 @@ fn flex_element(
     // `Scrollable` owns a position of its own, on the inner area it builds.
     let stateful = match (scroll_x, scroll_y) {
         (true, true) => {
-            components::scrollbar::track_scroll_position(stateful, &identity, scroll_handle.clone(), window, cx)
+            components::scrollbar::track_scroll_position(stateful, &identity, scroll_handle.clone(), snapshot_gen, window, cx)
                 .overflow_scroll()
         }
         (true, false) => {
-            components::scrollbar::track_scroll_position(stateful, &identity, scroll_handle.clone(), window, cx)
+            components::scrollbar::track_scroll_position(stateful, &identity, scroll_handle.clone(), snapshot_gen, window, cx)
                 .overflow_x_scroll()
         }
         (false, true) => {
-            components::scrollbar::track_scroll_position(stateful, &identity, scroll_handle.clone(), window, cx)
+            components::scrollbar::track_scroll_position(stateful, &identity, scroll_handle.clone(), snapshot_gen, window, cx)
                 .overflow_y_scroll()
         }
         (false, false) => stateful,

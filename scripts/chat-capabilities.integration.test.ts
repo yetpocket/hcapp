@@ -119,8 +119,14 @@ function createChatHarness(overrides: Record<string, any> = {}) {
     promptAnswers: {},
     promptLastId: null,
     secretValue: "",
-    timeline: { following: true, lastOffset: null },
-    timelineScroll: { scroll_to_item() {} },
+    timeline: { following: true, lastOffset: null, expectBottom: false },
+    timelineScroll: {
+      scroll_to_item() {},
+      scroll_to_bottom() {},
+      offset: () => ({ x: 0, y: 0 }),
+      content_size: () => ({ width: 0, height: 0 }),
+      viewport_size: () => ({ width: 0, height: 0 }),
+    },
     input: {
       value: () => inputVal,
       set_value: (v: string) => { inputVal = v; },
@@ -494,8 +500,15 @@ test("composer power-ups: prompt history recall, stash, queued edit, citations, 
 
 test("timeline minimap jumps to selected turns, supports Alt+Up/Alt+Down navigation, and Escape dismisses hover preview", () => {
   const scrolledTo: number[] = [];
+  let scrolledBottom = 0;
   const h = createChatHarness();
-  h.chat.timelineScroll = { scroll_to_item: (idx: number) => scrolledTo.push(idx) };
+  h.chat.timelineScroll = {
+    scroll_to_item: (idx: number) => scrolledTo.push(idx),
+    scroll_to_bottom: () => { scrolledBottom += 1; },
+    offset: () => ({ x: 0, y: 1400 }),
+    content_size: () => ({ width: 780, height: 2000 }),
+    viewport_size: () => ({ width: 780, height: 600 }),
+  };
   h.chat.minimapHoverIndex = null;
   h.chat.minimapPinnedIndex = null;
   h.chat.minimapPinnedOffset = null;
@@ -508,10 +521,13 @@ test("timeline minimap jumps to selected turns, supports Alt+Up/Alt+Down navigat
     { id: "a3", role: "assistant", text: "Reply 3", at: 6 },
   ];
 
-  // Jump directly to turn 1 (rowIndex 2)
+  // Jump directly to turn 1 (rowIndex 2) while currently at the bottom: the
+  // immediate render must not overwrite the pending item jump with scroll_to_bottom.
   const items = minimap.deriveMinimapItems(h.threads[0].messages);
   h.chat.jumpToMinimapItem(items[1], h.cx, 0);
+  h.chat.syncTimelineScroll(h.threads[0].messages.length);
   expect(scrolledTo).toEqual([2]);
+  expect(scrolledBottom).toBe(0);
   expect(h.chat.timeline.following).toBe(false);
   expect(h.chat.minimapPinnedIndex).toBe(1);
 

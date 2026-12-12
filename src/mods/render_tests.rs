@@ -2640,6 +2640,149 @@ fn status_bar_shows_the_real_palette_key(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn chat_tab_switch_returns_to_exact_bottom_with_large_async_markdown(cx: &mut TestAppContext) {
+    use gpui::{VisualTestContext, point, px};
+    use std::cell::RefCell;
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View, div } from "gpui-kit";
+import Chat from "./mods/chat/main.js";
+import { report } from "probe";
+
+const LONG_MD = Array.from({ length: 120 }, (_, i) => `- Line ${i}: ${"detail ".repeat(12)}`).join("\n");
+
+export default class extends View {
+  init(props, cx) {
+    this.activeTab = "t1";
+    this.focus = cx.focus_handle();
+    this.focus.focus();
+    this.chat = new Chat();
+    this.chat.init(props, cx);
+    this.chat.currentContext = () => ({
+      scopeKey: `terminal:${this.activeTab}`,
+      terminalId: this.activeTab,
+      tabId: this.activeTab,
+      spaceId: "s1",
+      spaceName: "Local",
+      terminalName: this.activeTab,
+      branch: "main",
+      cwd: "/fixture/project",
+      machine: null,
+    });
+    const seed = (id, messages) => {
+      const sync = this.chat.ensureTermSync(id);
+      sync.hasLoaded = true;
+      sync.provider = "claude";
+      sync.sessionId = `sess-${id}`;
+      sync.transcript = { messages, pendingTool: null, pendingQuestion: null, pendingPlan: null, todos: [], usage: null };
+    };
+    seed("t1", [
+      { id: "m1", role: "user", text: "First prompt", at: 1 },
+      { id: "m2", role: "assistant", text: LONG_MD, work: [], at: 2 },
+      { id: "m3", role: "user", text: "Second prompt", at: 3 },
+      { id: "m4", role: "assistant", text: LONG_MD, work: [], at: 4 },
+    ]);
+    seed("t2", [
+      { id: "b1", role: "user", text: "Quick tab B question", at: 5 },
+      { id: "b2", role: "assistant", text: "Short answer in tab B.", work: [], at: 6 },
+    ]);
+  }
+  render(cx) {
+    return div().w(720).h(480).track_focus(this.focus)
+      .on_key_down((e, cx) => {
+        if (e.key === "1") { this.activeTab = "t1"; cx.notify(); return; }
+        if (e.key === "2") { this.activeTab = "t2"; cx.notify(); return; }
+        if (e.key === "n") { cx.notify(); return; }
+        if (e.key === "r") {
+          const offset = this.chat.timelineScroll.offset();
+          const content = this.chat.timelineScroll.content_size();
+          const viewport = this.chat.timelineScroll.viewport_size();
+          report(offset.y, content.height, viewport.height, this.chat.timeline.following ? 1 : 0);
+        }
+      })
+      .child(this.chat.render(cx));
+  }
+}
+"#).unwrap();
+
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    values.insert("terminals".into(), json!([
+        {"address": "t1", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}},
+        {"address": "t2", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}}
+    ]));
+    let reports = Rc::new(RefCell::new(Vec::<[f64; 4]>::new()));
+    let sink = reports.clone();
+    let policy = Policy::new()
+        .with_host_module(module(values, Default::default())).unwrap()
+        .with_host_module(HostModule::new("probe").function("report", move |a| {
+            sink.borrow_mut().push([a.number(0)?, a.number(1)?, a.number(2)?, a.number(3)?]);
+            Ok(herdr_shell::HostValue::Null)
+        }))
+        .unwrap();
+    herdr_shell::policy::set_default(policy);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let settle = |context: &mut VisualTestContext| {
+        for _ in 0..6 {
+            context.run_until_parked();
+            context.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            context.run_until_parked();
+        }
+    };
+    let read = |context: &mut VisualTestContext| -> [f64; 4] {
+        reports.borrow_mut().clear();
+        context.simulate_keystrokes("r");
+        context.run_until_parked();
+        *reports.borrow().last().expect("probe report")
+    };
+
+    // 1. Initial load of tab 1 (two >4 KiB async markdown messages + py(12)): must settle at exact bottom.
+    settle(&mut context);
+    let [off1, content1, vp1, follow1] = read(&mut context);
+    assert!(content1 > vp1 * 3., "tab 1 async markdown must expand past 3x viewport: content={content1}, vp={vp1}");
+    assert!((off1 + vp1 - content1).abs() <= 1., "tab 1 initial load must land at bottom: off={off1}, vp={vp1}, content={content1}");
+    assert_eq!(follow1, 1.);
+
+    // 2. Switch to short tab 2 (at its own bottom), then switch back to tall tab 1.
+    context.simulate_keystrokes("2");
+    settle(&mut context);
+    context.simulate_keystrokes("1");
+    settle(&mut context);
+    let [off_back, content_back, vp_back, follow_back] = read(&mut context);
+    assert!(content_back > vp_back * 3., "tab 1 async markdown must re-expand after returning: content={content_back}, vp={vp_back}");
+    assert!(
+        (off_back + vp_back - content_back).abs() <= 1.,
+        "switching tab 1 -> tab 2 -> tab 1 must return to the very bottom, not the middle: off={off_back}, vp={vp_back}, content={content_back}"
+    );
+    assert_eq!(follow_back, 1.);
+
+    // 3. Scroll up manually with the mouse wheel, then trigger a re-render: must stay scrolled up and pause following.
+    let pt = point(px(360.), px(200.));
+    context.simulate_mouse_move(pt, None, Default::default());
+    context.simulate_event(gpui::ScrollEvent {
+        position: pt,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(300.))),
+        ..Default::default()
+    });
+    settle(&mut context);
+    context.simulate_keystrokes("n");
+    settle(&mut context);
+    let [off_up, content_up, vp_up, follow_up] = read(&mut context);
+    assert!(
+        off_up + vp_up < content_up - 150.,
+        "scrolling up after tab switch must not yank back to bottom: off={off_up}, vp={vp_up}, content={content_up}"
+    );
+    assert_eq!(follow_up, 0., "following must pause after reader scrolls up");
+}
+
+#[gpui::test]
 fn settings_machines_shows_wsl_distros_on_windows(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

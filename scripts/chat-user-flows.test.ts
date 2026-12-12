@@ -309,4 +309,18 @@ test("Chat keeps its place at the end through growth, and a reader's place after
   // Sending a message always shows it.
   expect(timelineScrollStep({ following: false, lastOffset: 900 },
     { force: true, measurable: true, offset: 900, contentHeight: 2600, viewportHeight: 600 })).toMatchObject({ follow: true });
+  // Switching from a shorter/empty tab that was already at its own bottom still
+  // requests a bottom scroll for the upcoming switched-to tab's layout.
+  expect(timelineScrollStep({ following: true, lastOffset: null, expectBottom: false },
+    { force: true, measurable: true, offset: 700, contentHeight: 1500, viewportHeight: 800 }))
+    .toMatchObject({ follow: true, following: true, expectBottom: true });
+  // Scrolling up immediately after a synchronous scroll_to_bottom() landed pauses
+  // following even when lastOffset is null.
+  expect(timelineScrollStep({ following: true, lastOffset: null, expectBottom: true },
+    { force: false, measurable: true, offset: 3000, contentHeight: 5000, viewportHeight: 800 }))
+    .toMatchObject({ follow: false, following: false, lastOffset: 3000, expectBottom: false });
+  // Staying at the bottom after a synchronous scroll_to_bottom() keeps following.
+  expect(timelineScrollStep({ following: true, lastOffset: null, expectBottom: true },
+    { force: false, measurable: true, offset: 4200, contentHeight: 5000, viewportHeight: 800 }))
+    .toMatchObject({ follow: false, following: true, lastOffset: 4200, expectBottom: false });
 });

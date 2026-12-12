@@ -111,6 +111,7 @@ pub(in crate::materialize) fn track_scroll_position<E: StatefulInteractiveElemen
     element: E,
     identity: &ElementId,
     owned: Option<crate::entities::PlainScrollHandle>,
+    snapshot_gen: Option<u64>,
     window: &mut Window,
     cx: &mut App,
 ) -> E {
@@ -120,7 +121,7 @@ pub(in crate::materialize) fn track_scroll_position<E: StatefulInteractiveElemen
     }
     let mut element = element;
     let handle = if let Some(owned) = owned {
-        if let Some(index) = owned.pending.take() {
+        if let Some(index) = owned.prepare_for_draw(snapshot_gen) {
             let requested = owned.handle.clone();
             // Native scrolling needs the viewport and overflow from a completed layout.
             element = element.on_prepaint(move |_, window, _| {

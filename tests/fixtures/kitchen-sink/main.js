@@ -243,6 +243,7 @@ export default class KitchenSink extends View {
     this.vListHandle = VirtualListScrollHandle.new();
     this.vListHandle.scroll_to_item(1, "top");
     this.vListHandle.scroll_to_bottom();
+    this.scrollHandle.scroll_to_bottom();
     this.scrollHandle.scroll_to_item(0);
 
     // Retained input states
