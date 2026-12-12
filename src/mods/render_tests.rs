@@ -2090,7 +2090,7 @@ fn chat_renders_proposed_plan_diff_stats_context_meter_and_find_bar(cx: &mut Tes
     assert!(tree.contains("plan-card-a1") && tree.contains("Auth Plan") && tree.contains("Expand full plan"), "{tree}");
     assert!(tree.contains("+3") && tree.contains("-1"), "{tree}");
     assert!(tree.contains("Context compacted"), "{tree}");
-    assert!(tree.contains("cite-a1") && tree.contains("fork-a1") && tree.contains("rewind-u1"), "{tree}");
+    assert!(tree.contains("cite-a1") && tree.contains("fork-a1"), "{tree}");
 
     // When a large transcript has earlier unloaded pages, render the lazy "Load earlier messages" bar at top.
     let mut lazy_values = fixture(true, props(), updates("current", "current"));
@@ -2169,7 +2169,7 @@ fn chat_renders_left_gutter_timeline_minimap_with_fisheye_and_hover_preview(cx: 
 }
 
 #[gpui::test]
-fn chat_renders_voice_tts_selection_bar_markdown_artifacts_and_rewind_dialog(cx: &mut TestAppContext) {
+fn chat_renders_voice_tts_selection_bar_markdown_artifacts(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let mut values = fixture(true, props(), updates("current", "current"));
@@ -2180,7 +2180,7 @@ fn chat_renders_voice_tts_selection_bar_markdown_artifacts_and_rewind_dialog(cx:
     let setup = r##"
         const thread = this.activeThread(this.currentContext());
         thread.messages = [
-          { id: "u1", role: "user", text: "Show diagram, table and html", attachments: [], checkpoint: { head: "abc1234", stashRef: "def5678", cwd: "/repo", at: 1 }, at: 1700000000000 },
+          { id: "u1", role: "user", text: "Show diagram, table and html", attachments: [], at: 1700000000000 },
           {
             id: "a1", role: "assistant", at: 1700000002000, model: "claude-opus-4-6", work: [],
             text: [
@@ -2206,7 +2206,6 @@ fn chat_renders_voice_tts_selection_bar_markdown_artifacts_and_rewind_dialog(cx:
         this.ttsStreamId = "tts-1";
         this.ttsMsgId = "a1";
         this.ttsText = "Reading aloud sample";
-        this.pendingRewind = { msgIndex: 0, msg: thread.messages[0], checkpoint: thread.messages[0].checkpoint };
     "##;
 
     let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
@@ -2221,8 +2220,8 @@ fn chat_renders_voice_tts_selection_bar_markdown_artifacts_and_rewind_dialog(cx:
     assert!(tree.contains("chat-voice-bar") && tree.contains("Listening") && tree.contains("listening text"), "{tree}");
     assert!(tree.contains("chat-read-aloud-bar") && tree.contains("chat-tts-rate") && tree.contains("chat-tts-stop"), "{tree}");
     assert!(tree.contains("chat-selection-bar") && tree.contains("sel-cite-btn") && tree.contains("sel-tts-btn"), "{tree}");
-    // Git Checkpoint Rewind confirmation dialog
-    assert!(tree.contains("chat-rewind-dialog") && tree.contains("rewind-chat-only") && tree.contains("rewind-with-files"), "{tree}");
+    // Rewind is gone: no rewind button on a user turn and no rewind dialog.
+    assert!(!tree.contains("rewind-u1") && !tree.contains("chat-rewind-dialog"), "{tree}");
 }
 
 #[gpui::test]

@@ -8,7 +8,6 @@ import * as terminalPrompt from "../defaults/mods/chat/terminal-prompt.js";
 import * as minimap from "../defaults/mods/chat/minimap.js";
 import * as voice from "../defaults/mods/chat/voice.js";
 import * as artifacts from "../defaults/mods/chat/artifacts.js";
-import * as checkpoint from "../defaults/mods/chat/checkpoint.js";
 import * as commands from "../defaults/mods/chat/commands.js";
 import * as storage from "../defaults/mods/chat/storage.js";
 
@@ -31,7 +30,7 @@ function harness(overrides: Record<string, any> = {}) {
   const tasks: Promise<void>[] = [];
   const terminalInfo = new Map(threads.map(t => [t.terminalId, { address: t.terminalId, state: "live", status: "idle", program: { key: "claude", agent: true } }]));
   const bindings = {
-    ...providers, ...terminalSync, ...terminalPrompt, ...minimap, ...voice, ...artifacts, ...checkpoint, ...commands, ...storage,
+    ...providers, ...terminalSync, ...terminalPrompt, ...minimap, ...voice, ...artifacts, ...commands, ...storage,
     View: class {}, checking: () => false, home: () => "/home/test", appHome: () => "/home/test/.config/herdr-app",
     exec: async () => ({ code: 0, stdout: "NONE\n", stderr: "" }),
     hc: async (args: string[]) => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; },

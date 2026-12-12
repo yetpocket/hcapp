@@ -8,7 +8,6 @@ import * as terminalPrompt from "../defaults/mods/chat/terminal-prompt.js";
 import * as minimap from "../defaults/mods/chat/minimap.js";
 import * as voice from "../defaults/mods/chat/voice.js";
 import * as artifacts from "../defaults/mods/chat/artifacts.js";
-import * as checkpoint from "../defaults/mods/chat/checkpoint.js";
 import * as commands from "../defaults/mods/chat/commands.js";
 import * as storage from "../defaults/mods/chat/storage.js";
 
@@ -40,7 +39,6 @@ function createChatHarness(overrides: Record<string, any> = {}) {
     ...minimap,
     ...voice,
     ...artifacts,
-    ...checkpoint,
     ...commands,
     ...storage,
     View: class {},
@@ -374,7 +372,7 @@ test.skipIf(process.platform === "win32")("real fake hc subprocess round-trips t
   }
 });
 
-test("composer power-ups: prompt history recall, stash, queued edit, citations, terminal snapshot, rename, find, fork, rewind, plan save, live /model", async () => {
+test("composer power-ups: prompt history recall, stash, queued edit, citations, terminal snapshot, rename, find, fork, plan save, live /model", async () => {
   const h = createChatHarness();
   const thread = h.threads[0];
   thread.messages = [
@@ -589,65 +587,6 @@ test("voice dictation streams levels/partial/final into composer and Read Aloud 
   hTts.chat.stopReadAloud(hTts.cx);
   expect(hTts.chat.ttsStreamId).toBeNull();
   expect(stopped.length).toBeGreaterThanOrEqual(2);
-});
-
-test.skipIf(process.platform === "win32")("git checkpoint captures dirty state and safely restores files on rewind in a real git repo", async () => {
-  const repo = await mkdtemp(join(tmpdir(), "hcapp-chat-ckpt-"));
-  const runReal = async (cmd: string, args: string[], opts: any = {}) => {
-    const p = Bun.spawn([cmd, ...args], {
-      cwd: opts.cwd || repo,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(p.stdout).text(),
-      new Response(p.stderr).text(),
-      p.exited,
-    ]);
-    return { code, stdout, stderr };
-  };
-
-  try {
-    await runReal("git", ["init", "-q"]);
-    await runReal("git", ["config", "user.email", "test@example.com"]);
-    await runReal("git", ["config", "user.name", "Test"]);
-    await writeFile(join(repo, "app.txt"), "v1-committed\n");
-    await runReal("git", ["add", "app.txt"]);
-    await runReal("git", ["commit", "-q", "-m", "init"]);
-    // Simulate uncommitted working-tree state before Turn 1
-    await writeFile(join(repo, "app.txt"), "v2-before-turn\n");
-
-    const h = createChatHarness({
-      exec: (cmd: string, args: string[], opts: any) => runReal(cmd, args, opts),
-    });
-    h.setContext({ scopeKey: "space:sp1", terminalId: null, spaceId: "sp1", spaceName: "repo", cwd: repo, machine: null });
-    const thread = h.chat.activeThread(h.chat.currentContext());
-    const userMsg: any = { id: "u-ckpt", role: "user", text: "edit app.txt", at: 1 };
-    thread.messages = [userMsg, { id: "a-ckpt", role: "assistant", text: "Edited.", at: 2 }];
-
-    h.chat.captureGitCheckpoint(h.cx, h.chat.currentContext(), userMsg.id, userMsg);
-    await h.drain();
-    expect(userMsg.checkpoint?.head).toBeTruthy();
-    expect(userMsg.checkpoint?.stashRef).toBeTruthy();
-
-    // Agent edits the file to v3
-    await writeFile(join(repo, "app.txt"), "v3-agent-edited\n");
-    expect(await readFile(join(repo, "app.txt"), "utf8")).toBe("v3-agent-edited\n");
-
-    // Rewind with file restore -> restores exact v2-before-turn content and trims messages!
-    h.chat.openRewindDialog(0, h.cx);
-    expect(h.chat.pendingRewind?.checkpoint?.stashRef).toBe(userMsg.checkpoint.stashRef);
-    h.chat.confirmRewind(true, h.cx);
-    await h.drain();
-
-    expect(await readFile(join(repo, "app.txt"), "utf8")).toBe("v2-before-turn\n");
-    expect(thread.messages).toHaveLength(0);
-    expect(h.chat.draft).toBe("edit app.txt");
-    expect(h.chat.pendingRewind).toBeNull();
-    expect(h.notices.some(n => n.title === "Workspace restored")).toBe(true);
-  } finally {
-    await rm(repo, { recursive: true, force: true });
-  }
 });
 
 test.skipIf(process.platform === "win32")("chunked DELTA streams >2MB transcript growth without exceeding exec output cap and recovers from repeated poll errors", async () => {

@@ -44,10 +44,6 @@ import {
   extractMarkdownArtifacts, tableToCsv, tableToSvg, EXPORT_SVG_TO_PNG_SCRIPT,
 } from "./artifacts.js";
 import {
-  CAPTURE_CHECKPOINT_SCRIPT, RESTORE_CHECKPOINT_SCRIPT,
-  parseCheckpointCapture, parseCheckpointRestore,
-} from "./checkpoint.js";
-import {
   makeId, loadPrefs, savePrefs, loadThreads, saveThreads,
   loadActiveMap, saveActiveMap, loadStash, saveStash,
   createThread, deriveThreadTitle, threadScopeKey,
@@ -243,12 +239,9 @@ export default class Chat extends View {
     this.ttsText = "";
     this.ttsRate = 1;
 
-    // Rich markdown artifacts & git checkpoint rewind state.
+    // Rich markdown artifact source views.
     this.artifactSourceView = new Set(); // key -> show raw source
     this.mermaidPngCache = new Map(); // key -> staged preview path
-    this.checkpointsByMsg = new Map(); // msgId -> { head, stashRef, cwd, at }
-    this.pendingRewind = null; // { msgIndex, msg, checkpoint }
-    this.rewindingFiles = false;
 
     this.input = TextareaState.new({
       placeholder: "Ask anything. @ files, $ skills, / commands, # git",
@@ -509,7 +502,6 @@ export default class Chat extends View {
       this.minimapHoverIndex = null;
       this.minimapPinnedIndex = null;
       this.minimapPinnedOffset = null;
-      this.pendingRewind = null;
       this.selectedText = "";
       try { this.input.set_value(this.draft); } catch {}
     }
@@ -979,11 +971,6 @@ export default class Chat extends View {
               m => m.role === "user" && m.text.trim() === p.text.trim() && (m.at ?? 0) >= p.at - 10000
             );
             if (matchedMsg) {
-              const cp = this.checkpointsByMsg?.get(p.id);
-              if (cp) {
-                matchedMsg.checkpoint = cp;
-                this.checkpointsByMsg.set(matchedMsg.id, cp);
-              }
               sync.pendingPrompt = null;
               this.setWorkingHint(ctx.terminalId, false);
               changed = true;
@@ -1740,100 +1727,6 @@ export default class Chat extends View {
     this.persist();
     try { this.input.focus(); } catch {}
     cx.notify();
-  }
-
-  openRewindDialog(msgIndex, cx) {
-    const ctx = this.currentContext();
-    const thread = this.activeThread(ctx);
-    const messages = this.displayedMessages(ctx, thread, this.getTerminalInfo(ctx.terminalId));
-    const target = messages[msgIndex];
-    if (!target || target.role !== "user") return;
-    const checkpoint = target.checkpoint || this.checkpointsByMsg?.get(target.id) || null;
-    this.pendingRewind = { msgIndex, msg: target, checkpoint };
-    cx?.notify();
-  }
-
-  captureGitCheckpoint(cx, ctx, msgId, userMsgRef = null) {
-    if (checking() || !ctx?.cwd || typeof exec !== "function") return;
-    cx.spawn(async cx => {
-      try {
-        const r = await exec("sh", ["-c", CAPTURE_CHECKPOINT_SCRIPT, "chat-checkpoint"], {
-          cwd: ctx.cwd,
-          on: ctx.machine,
-          timeout: 4000,
-        });
-        if (r.code !== 0) return;
-        const cp = parseCheckpointCapture(r.stdout, ctx.cwd);
-        if (!cp) return;
-        if (!this.checkpointsByMsg) this.checkpointsByMsg = new Map();
-        this.checkpointsByMsg.set(msgId, cp);
-        if (userMsgRef) {
-          userMsgRef.checkpoint = cp;
-          this.persist();
-        }
-        cx.notify();
-      } catch {}
-    });
-  }
-
-  confirmRewind(restoreFiles, cx) {
-    const pending = this.pendingRewind;
-    if (!pending) return;
-    const { msgIndex, msg, checkpoint } = pending;
-    const ctx = this.currentContext();
-    const thread = this.activeThread(ctx);
-
-    const applyChatRewind = () => {
-      this.draft = msg.text || "";
-      this.attachments = Array.isArray(msg.attachments)
-        ? msg.attachments.map(normalizeAttachment).filter(Boolean)
-        : [];
-      try { this.input.set_value(this.draft); } catch {}
-      if (!ctx.terminalId && Array.isArray(thread.messages)) {
-        thread.messages = thread.messages.slice(0, msgIndex);
-        thread.updatedAt = Date.now();
-        this.persist();
-      }
-      this.pendingRewind = null;
-      try { this.input.focus(); } catch {}
-      cx?.notify();
-    };
-
-    if (!restoreFiles || !checkpoint?.head) {
-      applyChatRewind();
-      return;
-    }
-
-    this.rewindingFiles = true;
-    cx?.notify();
-    cx.spawn(async cx => {
-      try {
-        const r = await exec(
-          "sh",
-          ["-c", RESTORE_CHECKPOINT_SCRIPT, "chat-rewind", checkpoint.head, checkpoint.stashRef || ""],
-          { cwd: checkpoint.cwd || ctx.cwd, on: ctx.machine, timeout: 10000 },
-        );
-        const res = parseCheckpointRestore(r.stdout || r.stderr);
-        if (!res.ok) {
-          notify({ title: "Checkpoint restore failed", body: res.error, level: "warning" });
-        } else {
-          const note = res.backupRef
-            ? `Files restored to ${res.target.slice(0, 7)} (backup ref: ${res.backupRef.slice(0, 7)}).`
-            : `Files restored to ${res.target.slice(0, 7)}.`;
-          notify({ title: "Workspace restored", body: note, level: "info" });
-          applyChatRewind();
-        }
-      } catch (err) {
-        notify({ title: "Checkpoint restore failed", body: String(err?.message ?? err), level: "warning" });
-      } finally {
-        this.rewindingFiles = false;
-        cx.notify();
-      }
-    });
-  }
-
-  rewindToMessage(msgIndex, cx) {
-    this.openRewindDialog(msgIndex, cx);
   }
 
   // ---- Voice Input (Dictation) & Read Aloud (TTS) ----
@@ -2617,7 +2510,6 @@ export default class Chat extends View {
         sentTurn: typeof termInfo?.turn === "number" ? termInfo.turn : null,
         sawCoreWorking: termInfo?.status === "working",
       };
-      this.captureGitCheckpoint(cx, ctx, pending.id, null);
       const ownsPending = !sync.pendingPrompt;
       if (ownsPending) sync.pendingPrompt = pending;
       this.setWorkingHint(terminalId, true);
@@ -2678,7 +2570,6 @@ export default class Chat extends View {
       at: now,
     };
     thread.messages.push(userMsg);
-    this.captureGitCheckpoint(cx, ctx, userMsg.id, userMsg);
 
     const assistantMsg = {
       id: makeId("a"),
@@ -3046,12 +2937,6 @@ export default class Chat extends View {
 
     // 5. Layered Escape dismissal
     if (e.key === "escape") {
-      if (this.pendingRewind) {
-        this.pendingRewind = null;
-        cx.stop_propagation();
-        cx.notify();
-        return;
-      }
       if (this.voiceActive) {
         this.stopVoiceDictation(cx, false);
         cx.stop_propagation();
@@ -3821,14 +3706,6 @@ export default class Chat extends View {
           .when(Boolean(msg.text), el => el.child(
             h_flex().gap(4).items_center()
               .child(this.copyButton(t, `u-${msg.id}`, msg.text, "Copy message"))
-              .child(h_flex().id(`rewind-${msg.id}`).px(5).h(20).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
-                .text_size(11).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-                .tooltip(msg.checkpoint || this.checkpointsByMsg?.has(msg.id)
-                  ? "Rewind to here (with optional workspace file restore)"
-                  : "Rewind / edit prompt")
-                .on_click((_e, cx) => this.openRewindDialog(idx, cx))
-                .child(svg("mods/chat/rotate-ccw.svg").size(11))
-                .child("Rewind"))
           )));
     }
 
@@ -4721,47 +4598,6 @@ export default class Chat extends View {
       ));
   }
 
-  renderRewindDialog(t) {
-    const pending = this.pendingRewind;
-    if (!pending) return null;
-    const { msg, checkpoint } = pending;
-    const preview = String(msg?.text ?? "").replace(/\s+/g, " ").slice(0, 140);
-    const hasCheckpoint = Boolean(checkpoint?.head);
-
-    return v_flex().id("chat-rewind-dialog").absolute().top(0).bottom(0).left(0).right(0)
-      .bg("#00000099").p(24).items_center().justify_center()
-      .on_click((_e, cx) => { if (!this.rewindingFiles) { this.pendingRewind = null; cx.notify(); } })
-      .child(v_flex().w(440).p(16).gap(12).rounded(14).bg(t.popover).border(1).border_color(t.border).shadow_md()
-        .on_click((_e, cx) => cx.stop_propagation())
-        .child(h_flex().items_center().justify_between().gap(8)
-          .child(h_flex().gap(8).items_center()
-            .child(svg("mods/chat/rotate-ccw.svg").size(15).text_color(t.accent))
-            .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Rewind to this turn")))
-          .child(div().id("rewind-cancel").p(4).rounded(6).text_color(t.dim).cursor_pointer()
-            .hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { if (!this.rewindingFiles) { this.pendingRewind = null; cx.notify(); } })
-            .child(svg("mods/workspace-chrome/x.svg").size(12))))
-        .child(div().p(10).rounded(8).bg(t.surface).border(1).border_color(t.border)
-          .text_size(12.5).text_color(t.muted).child(preview || "(attachment prompt)"))
-        .when(hasCheckpoint, el => el.child(
-          div().text_size(12).text_color(t.dim)
-            .child(`Git checkpoint captured at ${(checkpoint.stashRef || checkpoint.head).slice(0, 7)}. Restoring files creates a safety backup stash first.`)
-        ))
-        .child(h_flex().pt(4).gap(8).justify_end().items_center()
-          .child(h_flex().id("rewind-chat-only").h(30).px(12).items_center().rounded(8).cursor_pointer()
-            .bg(t.raised).border(1).border_color(t.input).text_size(12).font_medium().text_color(t.foreground)
-            .hover(s => s.bg(t.selected))
-            .on_click((_e, cx) => { if (!this.rewindingFiles) this.confirmRewind(false, cx); })
-            .child("Rewind chat only"))
-          .when(hasCheckpoint, el => el.child(
-            h_flex().id("rewind-with-files").h(30).px(12).gap(6).items_center().rounded(8).cursor_pointer()
-              .bg(t.solid).text_size(12).font_medium().text_color(t.solid_foreground).hover(s => s.opacity(0.9))
-              .on_click((_e, cx) => { if (!this.rewindingFiles) this.confirmRewind(true, cx); })
-              .when(this.rewindingFiles, b => b.child(svg("mods/workspace-chrome/spinner.svg").size(12).spin(900)))
-              .child("Restore files & rewind")
-          ))));
-  }
-
   renderImageLightbox(t) {
     const img = this.lightboxImage;
     if (!img) return null;
@@ -5507,7 +5343,6 @@ export default class Chat extends View {
     const banner = this.renderBannerLane(t, ctx, thread, model.info?.provider);
     const scrollPill = this.renderScrollToEndPill(t, messages.length > 0, activePrompt, running, minimap !== null);
     const lightbox = this.renderImageLightbox(t);
-    const rewindDialog = this.renderRewindDialog(t);
 
     return v_flex().id("chat-root").relative().size_full().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
@@ -5539,7 +5374,6 @@ export default class Chat extends View {
         .when(scrollPill !== null, el => el.child(scrollPill)))
       // Bottom composer + interactive terminal prompt dock
       .child(this.renderComposer(t, ctx, thread, model, permission, running, activePrompt))
-      .when(rewindDialog !== null, el => el.child(rewindDialog))
       .when(lightbox !== null, el => el.child(lightbox));
   }
 }

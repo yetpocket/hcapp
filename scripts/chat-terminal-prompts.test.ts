@@ -40,10 +40,6 @@ import {
   extractMarkdownArtifacts,
 } from "../defaults/mods/chat/artifacts.js";
 import {
-  parseCheckpointCapture,
-  parseCheckpointRestore,
-} from "../defaults/mods/chat/checkpoint.js";
-import {
   TIMELINE_MINIMAP_MIN_ITEMS,
   markdownToPlainSnippet,
   deriveMinimapItems,
@@ -567,28 +563,6 @@ test("markdown artifact extractors parse Mermaid flowcharts/sequences, GFM table
 
   expect(extracted.html).toHaveLength(1);
   expect(extracted.html[0].title).toBe("Demo Widget");
-});
-
-test("git checkpoint capture and restore output parsers handle clean and dirty states", () => {
-  expect(parseCheckpointCapture("OK\tabc1234\tdef5678\n", "/repo")).toMatchObject({
-    head: "abc1234",
-    stashRef: "def5678",
-    cwd: "/repo",
-  });
-  expect(parseCheckpointCapture("OK\tabc1234\t\n", "/repo")).toMatchObject({
-    head: "abc1234",
-    stashRef: null,
-  });
-  expect(parseCheckpointCapture("NONE\n", "/repo")).toBeNull();
-  expect(parseCheckpointRestore("OK\tdef5678\t999aaaa\n")).toEqual({
-    ok: true,
-    target: "def5678",
-    backupRef: "999aaaa",
-  });
-  expect(parseCheckpointRestore("ERR\tNot a git repository\n")).toEqual({
-    ok: false,
-    error: "Not a git repository",
-  });
 });
 
 test("context meter handles context-1m api-request betas, inclusive gateway input_tokens, and CLAUDE_CODE_MAX_CONTEXT_TOKENS", () => {

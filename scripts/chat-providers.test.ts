@@ -21,7 +21,6 @@ import * as terminalPrompt from "../defaults/mods/chat/terminal-prompt.js";
 import * as minimap from "../defaults/mods/chat/minimap.js";
 import * as voice from "../defaults/mods/chat/voice.js";
 import * as artifacts from "../defaults/mods/chat/artifacts.js";
-import * as checkpoint from "../defaults/mods/chat/checkpoint.js";
 import {
   detectTrigger,
   applyCompletion,
@@ -486,7 +485,6 @@ test("chat threads are isolated per terminal even within the same space", async 
     ...minimap,
     ...voice,
     ...artifacts,
-    ...checkpoint,
     appHome: () => "/Users/dev/.config/herdr-app",
     terminalRows: () => null, writeTextFile: async () => null, agents: () => [],
     shared: () => null, setShared: () => {},
@@ -1014,7 +1012,6 @@ test("chat supports image paste, staged previews, remote hc put upload, and tran
     ...minimap,
     ...voice,
     ...artifacts,
-    ...checkpoint,
     appHome: () => "/Users/dev/.config/herdr-app",
     terminalRows: () => null, writeTextFile: async () => null, agents: () => [],
     shared: () => null, setShared: () => {},

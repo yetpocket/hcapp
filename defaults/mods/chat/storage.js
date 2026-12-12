@@ -91,7 +91,6 @@ export function saveThreads(threads) {
               }))
             : undefined,
           ...(m.proposedPlan ? { proposedPlan: { title: String(m.proposedPlan.title ?? "").slice(0, 120), markdown: String(m.proposedPlan.markdown ?? "").slice(0, 12000) } } : {}),
-          ...(m.checkpoint && m.checkpoint.head ? { checkpoint: { head: m.checkpoint.head, stashRef: m.checkpoint.stashRef ?? null, cwd: m.checkpoint.cwd ?? "", at: m.checkpoint.at ?? 0 } } : {}),
         })),
       });
     }
