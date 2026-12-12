@@ -78,11 +78,12 @@ function harness({
   };
   const values = {
     div: element, svg: element, image: element, h_flex: element, v_flex: element,
+    Scrollbar: { horizontal: () => element(), vertical: () => element(), new: () => element() },
     InputState: { new: (opts?: { value?: string }) => makeState(opts?.value ?? "") },
     Input: { new: () => element() },
     TextareaState: { new: (opts?: { value?: string }) => makeState(opts?.value ?? "") },
     Textarea: { new: () => element() },
-    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    ScrollHandle: { new: () => ({ scroll_to_item() {}, content_size: () => ({ width: 0, height: 0 }), viewport_size: () => ({ width: 0, height: 0 }) }) },
     appHome: () => "/Users/dev/.config/herdr-app",
     checking: () => false,
     closeOverlay: (id: unknown) => closed.push(id),

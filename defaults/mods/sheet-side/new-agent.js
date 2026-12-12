@@ -4,7 +4,7 @@
 // permission modes, effort, and optional git worktree).
 
 import { div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, Scrollbar, ScrollHandle } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, home, knownAgents, machines, panes, pickFiles, pickFolder, props, readTextFile, recentSpaces, run, shared, setShared, spaces, window } from "herdr";
 import { coreMachines, formatPath, place } from "./spaces.js";
 import { expandHome, filterDirs, joinPath, listDirectories, parentDir } from "./new-space.js";
@@ -14,7 +14,8 @@ const RECENTS_KEY = "new-agent.recents";
 const DRAFT_KEY = "new-agent.draft";
 const LAST_MODE_KEY = "new-agent.mode";
 const MAX_RECENTS = 20;
-const MAX_RECENT_CARDS = 3;
+const MAX_RECENT_CARDS = 5;
+const RECENT_CARD_WIDTH = 172;
 const AGENT_DEBOUNCE_MS = 120;
 
 export const CLAUDE_MODES = [
@@ -247,6 +248,7 @@ export class NewAgentDialog {
     this.bodyScroll = ScrollHandle.new();
     this.dirScroll = ScrollHandle.new();
     this.modelScroll = ScrollHandle.new();
+    this.recentsScroll = ScrollHandle.new();
 
     const mac = window()?.platform === "macos";
     this.promptInput = TextareaState.new({
@@ -945,39 +947,47 @@ export class NewAgentDialog {
               .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
               .on_click((_e, cx) => { this.saveRecents([]); this.pickedRecent = ""; cx.notify(); })
               .child("清除")))
-          .child(h_flex().gap(8).children(cards.map(({ setup, online }, idx) => {
-            const key = JSON.stringify(SETUP_FIELDS.map(k => setup[k] ?? ""));
-            const picked = this.pickedRecent === key;
-            const bypass = setup.mode === "bypassPermissions";
-            const machineLabel = setup.machine || "This computer";
-            const secondLine = [
-              setup.agentName || setup.agent || "Claude Code",
-              setup.modelLabel || setup.model || "跟随模型配置",
-            ].filter(Boolean).join(" · ");
-            return v_flex().id(`na-recent-${idx}`).flex_1().min_w(0).p(9).gap(3).rounded(9)
-              .border_1().border_color(picked ? t.accent : t.border)
-              .bg(picked ? t.selected : t.surface)
-              .when(!online, c => c.opacity(0.45))
-              .when(online, c => c.hover(s => s.bg(t.hover)).cursor_pointer()
-                .on_click((_e, cx) => this.applyRecent(setup, cx)))
-              .on_mouse_down("right", (_e, cx) => {
-                cx.stop_propagation();
-                this.saveRecents(removeSetup(this.recents, setup));
-                if (picked) this.pickedRecent = "";
-                cx.notify();
+          // Cards keep one width and scroll sideways, so five fit without
+          // squeezing the text; a wide dialog still shows the extra room.
+          .child(div().relative().flex_none().min_w(0).pb(7)
+            .child(h_flex().id("na-recents-scroll").gap(8).overflow_x_scroll().track_scroll(this.recentsScroll)
+              .on_scroll_wheel((_e, cx) => {
+                if (this.recentsScroll.content_size().width > this.recentsScroll.viewport_size().width) cx.stop_propagation();
               })
-              .tooltip(`${setup.cwd}\n右键移除此最近配置`)
-              .child(h_flex().gap(4).items_center().min_w(0)
-                .child(div().flex_initial().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(folderBaseName(setup.cwd) || "~"))
-                .child(div().flex_none().text_size(11).text_color(t.dim).child("·"))
-                .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(machineLabel)))
-              .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(secondLine))
-              .when(bypass || Boolean(setup.mode) || Boolean(setup.effort), c => c.child(
-                div().min_w(0).truncate().text_size(11)
-                  .text_color(bypass ? t.blocked : t.dim)
-                  .child([bypass ? "⚠ 完全访问" : (setup.mode ? modeLabel(setup.mode, { key: setup.agent }) : ""), setup.effort].filter(Boolean).join(" · ")),
-              ));
-          })))))
+              .children(cards.map(({ setup, online }, idx) => {
+                const key = JSON.stringify(SETUP_FIELDS.map(k => setup[k] ?? ""));
+                const picked = this.pickedRecent === key;
+                const bypass = setup.mode === "bypassPermissions";
+                const machineLabel = setup.machine || "This computer";
+                const secondLine = [
+                  setup.agentName || setup.agent || "Claude Code",
+                  setup.modelLabel || setup.model || "跟随模型配置",
+                ].filter(Boolean).join(" · ");
+                return v_flex().id(`na-recent-${idx}`).flex_none().w(RECENT_CARD_WIDTH).min_w(RECENT_CARD_WIDTH).p(9).gap(3).rounded(9)
+                  .border_1().border_color(picked ? t.accent : t.border)
+                  .bg(picked ? t.selected : t.surface)
+                  .when(!online, c => c.opacity(0.45))
+                  .when(online, c => c.hover(s => s.bg(t.hover)).cursor_pointer()
+                    .on_click((_e, cx) => this.applyRecent(setup, cx)))
+                  .on_mouse_down("right", (_e, cx) => {
+                    cx.stop_propagation();
+                    this.saveRecents(removeSetup(this.recents, setup));
+                    if (picked) this.pickedRecent = "";
+                    cx.notify();
+                  })
+                  .tooltip(`${setup.cwd}\n右键移除此最近配置`)
+                  .child(h_flex().gap(4).items_center().min_w(0)
+                    .child(div().flex_initial().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(folderBaseName(setup.cwd) || "~"))
+                    .child(div().flex_none().text_size(11).text_color(t.dim).child("·"))
+                    .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(machineLabel)))
+                  .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(secondLine))
+                  .when(bypass || Boolean(setup.mode) || Boolean(setup.effort), c => c.child(
+                    div().min_w(0).truncate().text_size(11)
+                      .text_color(bypass ? t.blocked : t.dim)
+                      .child([bypass ? "⚠ 完全访问" : (setup.mode ? modeLabel(setup.mode, { key: setup.agent }) : ""), setup.effort].filter(Boolean).join(" · ")),
+                  ));
+              })))
+            .child(Scrollbar.horizontal("na-recents-scroll").absolute().left(0).right(0).bottom(0).h(6)))))
         // 3. Computer switcher
         .child(v_flex().flex_none().gap(7)
           .child(div().text_size(12).text_color(t.muted).child("电脑"))
