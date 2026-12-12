@@ -950,7 +950,7 @@ export class NewAgentDialog {
           // Cards keep one width and scroll sideways, so five fit without
           // squeezing the text; a wide dialog still shows the extra room.
           .child(div().relative().flex_none().min_w(0).pb(7)
-            .child(h_flex().id("na-recents-scroll").gap(8).overflow_x_scroll().track_scroll(this.recentsScroll)
+            .child(h_flex().id("na-recents-scroll").gap(8).items_stretch().overflow_x_scroll().track_scroll(this.recentsScroll)
               .on_scroll_wheel((_e, cx) => {
                 if (this.recentsScroll.content_size().width > this.recentsScroll.viewport_size().width) cx.stop_propagation();
               })
