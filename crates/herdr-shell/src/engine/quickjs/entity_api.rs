@@ -1322,6 +1322,17 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
             Ok(())
         }),
     )?;
+    let scroll_set_offset = runtime.clone();
+    globals.set(
+        "__scroll_set_offset",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle, x: f64, y: f64| -> JsResult<()> {
+            let scroll = alive(&ctx, &scroll_set_offset)?
+                .entities().scroll(handle)
+                .ok_or_else(|| Exception::throw_type(&ctx, "this scroll handle has been released"))?;
+            scroll.request_offset(x, y);
+            Ok(())
+        }),
+    )?;
     let discard_scroll = runtime.clone();
     globals.set(
         "__scroll_release",

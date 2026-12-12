@@ -9,6 +9,7 @@ import * as minimap from "../defaults/mods/chat/minimap.js";
 import * as voice from "../defaults/mods/chat/voice.js";
 import * as artifacts from "../defaults/mods/chat/artifacts.js";
 import * as commands from "../defaults/mods/chat/commands.js";
+import * as scroll from "../defaults/mods/chat/scroll.js";
 import * as storage from "../defaults/mods/chat/storage.js";
 
 const source = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
@@ -40,6 +41,7 @@ function createChatHarness(overrides: Record<string, any> = {}) {
     ...voice,
     ...artifacts,
     ...commands,
+    ...scroll,
     ...storage,
     View: class {},
     checking: () => false,
@@ -120,9 +122,14 @@ function createChatHarness(overrides: Record<string, any> = {}) {
     promptLastId: null,
     secretValue: "",
     timeline: { following: true, lastOffset: null, expectBottom: false },
+    scrollByScope: new Map(),
+    activeScrollKey: context.scopeKey,
+    pendingScrollOffset: null,
+    restoringOffset: null,
     timelineScroll: {
       scroll_to_item() {},
       scroll_to_bottom() {},
+      set_offset() {},
       offset: () => ({ x: 0, y: 0 }),
       content_size: () => ({ width: 0, height: 0 }),
       viewport_size: () => ({ width: 0, height: 0 }),
@@ -505,6 +512,7 @@ test("timeline minimap jumps to selected turns, supports Alt+Up/Alt+Down navigat
   h.chat.timelineScroll = {
     scroll_to_item: (idx: number) => scrolledTo.push(idx),
     scroll_to_bottom: () => { scrolledBottom += 1; },
+    set_offset() {},
     offset: () => ({ x: 0, y: 1400 }),
     content_size: () => ({ width: 780, height: 2000 }),
     viewport_size: () => ({ width: 780, height: 600 }),
@@ -543,6 +551,71 @@ test("timeline minimap jumps to selected turns, supports Alt+Up/Alt+Down navigat
   h.chat.minimapHoverIndex = 1;
   h.chat.onKeyDown({ key: "escape", modifiers: {} }, h.cx);
   expect(h.chat.minimapHoverIndex).toBeNull();
+});
+
+test("switching tabs preserves each tab's scrolled offset and bottom-following state", () => {
+  const h = createChatHarness();
+  let curOffset = 4200;
+  let curContent = 5000;
+  const curViewport = 800;
+  const calls: Array<string> = [];
+  h.chat.timelineScroll = {
+    scroll_to_item: (idx: number) => calls.push(`item:${idx}`),
+    scroll_to_bottom: () => {
+      calls.push("bottom");
+      curOffset = Math.max(0, curContent - curViewport);
+    },
+    set_offset: (x: number, y: number) => {
+      calls.push(`offset:${x},${y}`);
+      curOffset = Math.min(y, Math.max(0, curContent - curViewport));
+    },
+    offset: () => ({ x: 0, y: curOffset }),
+    content_size: () => ({ width: 780, height: curContent }),
+    viewport_size: () => ({ width: 780, height: curViewport }),
+  };
+  h.chat.lastScopeKey = "terminal:t1";
+  h.chat.activeScrollKey = "terminal:t1";
+  h.chat.timeline = { following: true, lastOffset: null, expectBottom: true };
+
+  // User wheels up to 1850 on tab 1 without triggering a Chat render, then switches to tab 2.
+  curOffset = 1850;
+  h.chat.syncScope({ scopeKey: "terminal:t2" });
+  curContent = 1600;
+  h.chat.syncTimelineScroll(4);
+  expect(calls.at(-1)).toBe("bottom"); // First visit to tab 2 starts at bottom.
+  expect(curOffset).toBe(800);
+
+  // Switch back to tab 1: must restore exact saved offset 1850, not jump to bottom.
+  h.chat.syncScope({ scopeKey: "terminal:t1" });
+  curContent = 5000;
+  h.chat.syncTimelineScroll(12);
+  expect(calls.at(-1)).toBe("offset:0,1850");
+  expect(h.chat.timeline.following).toBe(false);
+  expect(curOffset).toBe(1850);
+
+  // Switch back to tab 2: tab 2 was at bottom, so it stays at bottom.
+  h.chat.syncScope({ scopeKey: "terminal:t2" });
+  curContent = 2400; // Grew while away.
+  h.chat.syncTimelineScroll(6);
+  expect(calls.at(-1)).toBe("bottom");
+  expect(h.chat.timeline.following).toBe(true);
+  expect(curOffset).toBe(1600);
+
+  // Return to tab 1, scroll all the way down to bottom, switch away and back -> stays at bottom.
+  h.chat.syncScope({ scopeKey: "terminal:t1" });
+  curContent = 5000;
+  h.chat.syncTimelineScroll(12);
+  expect(curOffset).toBe(1850);
+  curOffset = 4200; // Wheeled down to bottom without an extra render.
+  h.chat.syncScope({ scopeKey: "terminal:t2" });
+  curContent = 2400;
+  h.chat.syncTimelineScroll(6);
+  h.chat.syncScope({ scopeKey: "terminal:t1" });
+  curContent = 5400;
+  h.chat.syncTimelineScroll(14);
+  expect(calls.at(-1)).toBe("bottom");
+  expect(h.chat.timeline.following).toBe(true);
+  expect(curOffset).toBe(4600);
 });
 
 test("voice dictation streams levels/partial/final into composer and Read Aloud supports rate cycling and stop", async () => {

@@ -6805,6 +6805,12 @@ globalThis.__gpui = (() => {
       __scroll_to_item(handle, index);
     },
     scroll_to_bottom: () => __scroll_to_bottom(handle),
+    set_offset: (x, y) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) {
+        throw new TypeError("set_offset(x, y) needs non-negative finite numbers");
+      }
+      __scroll_set_offset(handle, x, y);
+    },
     ...scrollPosition(handle),
     release: () => __scroll_release(handle),
   });

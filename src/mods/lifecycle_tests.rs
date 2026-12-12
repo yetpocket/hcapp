@@ -459,6 +459,134 @@ export default class extends View {
     visual.run_until_parked();
 }
 
+/// `ScrollHandle.set_offset(x, y)` restores a saved pixel offset on both plain
+/// scroll modes, including when async `>4 KiB` `TextView` children clamp the
+/// first frame's height before expanding on a subsequent draw, and yields as
+/// soon as the reader scrolls manually.
+#[gpui::test]
+fn plain_mod_scroll_set_offset_restores_position_through_async_text_view_parsing(
+    cx: &mut TestAppContext,
+) {
+    cx.update(herdr_shell::init);
+    for overflow in ["overflow_y_scroll", "overflow_y_scrollbar"] {
+        let source = r#"
+import { View, div } from "gpui-kit";
+import { v_flex, TextView, ScrollHandle } from "gpui-base";
+import { note } from "fixture";
+const LONG_MD = Array.from({ length: 120 }, (_, i) => `- Paragraph line ${i}: ${"word ".repeat(12)}`).join("\n");
+export default class extends View {
+  init(_, cx) {
+    this.tab = "a";
+    this.scroll = ScrollHandle.new();
+    this.scroll.set_offset(0, 640);
+    this.focus = cx.focus_handle();
+    this.focus.focus();
+  }
+  render() {
+    const msgs = this.tab === "a"
+      ? [
+          { id: "a1", text: LONG_MD },
+          { id: "a2", text: LONG_MD },
+        ]
+      : [{ id: "b1", text: "Short tab B" }];
+    return div().size_full().track_focus(this.focus)
+      .on_key_down((e, cx) => {
+        if (e.key === "b") {
+          this.tab = "b";
+          this.scroll.set_offset(0, 0);
+          cx.notify();
+          return;
+        }
+        if (e.key === "a") {
+          this.tab = "a";
+          this.scroll.set_offset(0, 640);
+          cx.notify();
+          return;
+        }
+        if (e.key === "r") {
+          const offset = this.scroll.offset();
+          const content = this.scroll.content_size();
+          const viewport = this.scroll.viewport_size();
+          note(offset.y, content.height, viewport.height);
+        }
+      })
+      .child(v_flex().id("chat-timeline").w(360).h(220).py(12).OVERFLOW().track_scroll(this.scroll)
+        .children(msgs.map(m =>
+          div().id(`row-${m.id}`).w_full().child(TextView.markdown(`md-${m.id}`, m.text))
+        )));
+  }
+}"#
+        .replace("OVERFLOW", overflow);
+        let fixture = Fixture::new(&source);
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let calls = notes.clone();
+        herdr_shell::policy::set_default(Policy::new().with_host_module(
+            HostModule::new("fixture").function("note", move |a| {
+                calls.borrow_mut().push([a.number(0)?, a.number(1)?, a.number(2)?]);
+                Ok(HostValue::Null)
+            })
+        ).unwrap());
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+        let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+        let settle = |visual: &mut VisualTestContext| {
+            for _ in 0..6 {
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                visual.run_until_parked();
+            }
+        };
+        let read = |visual: &mut VisualTestContext| -> [f64; 3] {
+            notes.borrow_mut().clear();
+            visual.simulate_keystrokes("r");
+            visual.run_until_parked();
+            *notes.borrow().last().expect("read note")
+        };
+
+        // Initial load: both >4 KiB TextViews start at 0px on frame 1 (clamping 640 to 0)
+        // and must settle right onto 640 once async parsing expands them.
+        settle(&mut visual);
+        let [off0, content0, vp0] = read(&mut visual);
+        assert!(content0 > 1200., "{overflow}: expected >4 KiB markdown to expand: {content0}");
+        assert!(
+            (off0 - 640.).abs() <= 1.,
+            "{overflow}: set_offset(0, 640) must survive initial async TextView clamp: off={off0}, content={content0}, vp={vp0}"
+        );
+
+        // Switch to short tab B and back to tab A -> must restore 640 again.
+        visual.simulate_keystrokes("b");
+        settle(&mut visual);
+        visual.simulate_keystrokes("a");
+        settle(&mut visual);
+        let [off1, content1, _] = read(&mut visual);
+        assert!(
+            (off1 - 640.).abs() <= 1.,
+            "{overflow}: set_offset(0, 640) must restore across tab switch + async re-parse: off={off1}, content={content1}"
+        );
+
+        // Manual wheel scroll must immediately move away from 640 and stay put.
+        let pt = gpui::point(gpui::px(180.), gpui::px(110.));
+        visual.simulate_mouse_move(pt, None, Default::default());
+        visual.simulate_event(gpui::ScrollEvent {
+            position: pt,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(200.))),
+            ..Default::default()
+        });
+        settle(&mut visual);
+        let [off2, _, _] = read(&mut visual);
+        assert!(
+            off2 < 500.,
+            "{overflow}: manual wheel after set_offset must not snap back to 640: off={off2}"
+        );
+
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+    }
+}
+
 /// `scroll_to_bottom` means the end of the list as it is drawn next: asked
 /// before the first frame, or in the handler that adds rows, it still lands on
 /// the last row.

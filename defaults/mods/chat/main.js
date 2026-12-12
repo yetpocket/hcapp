@@ -219,6 +219,10 @@ export default class Chat extends View {
     // A request to show the newest message; `timeline` below keeps following it.
     this.shouldScrollBottom = false;
     this.pendingItemJump = false;
+    this.pendingScrollOffset = null;
+    this.restoringOffset = null;
+    this.activeScrollKey = null;
+    this.scrollByScope = new Map(); // scrollKey -> { following: boolean, offset: number }
     // Where the reader is in the timeline, and the offset last seen (see scroll.js).
     this.timeline = { following: true, lastOffset: null, expectBottom: false };
     // Right-gutter timeline minimap state (t3code TimelineMinimap parity).
@@ -466,8 +470,12 @@ export default class Chat extends View {
   }
 
   syncScope(ctx) {
-    if (this.lastScopeKey === ctx.scopeKey) return;
+    if (this.lastScopeKey === ctx.scopeKey) {
+      if (this.activeScrollKey === null) this.activeScrollKey = ctx.scopeKey;
+      return;
+    }
     if (this.lastScopeKey !== null) {
+      this.saveScrollState();
       this.draftsByScope.set(this.lastScopeKey, {
         draft: this.draft,
         attachments: [...this.attachments],
@@ -495,9 +503,9 @@ export default class Chat extends View {
       this.promptAnswers = {};
       this.promptLastId = null;
       this.dismissedScreenError = null;
-      // A switched-to thread starts at its newest message; a reader who
-      // scrolled up in the previous one keeps that choice for it.
-      this.requestScrollBottom(true);
+      // Restore where the reader left this tab (or start at the newest message
+      // on first visit / when they left it following the bottom).
+      this.restoreScrollState(ctx.scopeKey);
       this.minimapHovered = false;
       this.minimapHoverIndex = null;
       this.minimapPinnedIndex = null;
@@ -506,6 +514,7 @@ export default class Chat extends View {
       try { this.input.set_value(this.draft); } catch {}
     }
     this.lastScopeKey = ctx.scopeKey;
+    this.activeScrollKey = ctx.scopeKey;
   }
 
   activeThread(ctx) {
@@ -1571,6 +1580,8 @@ export default class Chat extends View {
     if (hit.inWorkLog) this.expandedWork.add(hit.messageId);
     if (hit.inPlan) this.expandedPlans.add(hit.messageId);
     this.shouldScrollBottom = false;
+    this.pendingScrollOffset = null;
+    this.restoringOffset = null;
     this.pendingItemJump = true;
     this.timeline = { following: false, lastOffset: null, expectBottom: false };
     try { this.timelineScroll?.scroll_to_item(hit.messageIndex); } catch {}
@@ -4392,9 +4403,71 @@ export default class Chat extends View {
 
   requestScrollBottom(resetFollowing = false) {
     this.pendingItemJump = false;
+    this.pendingScrollOffset = null;
+    this.restoringOffset = null;
     this.shouldScrollBottom = true;
     if (resetFollowing) {
       this.timeline = { following: true, lastOffset: null, expectBottom: false };
+    }
+  }
+
+  requestScrollOffset(offset) {
+    this.pendingItemJump = false;
+    this.shouldScrollBottom = false;
+    this.restoringOffset = null;
+    this.pendingScrollOffset = Math.max(0, Number(offset) || 0);
+    this.timeline = { following: false, lastOffset: null, expectBottom: false };
+  }
+
+  saveScrollState(key = this.activeScrollKey) {
+    if (!key) return;
+    if (!this.scrollByScope) this.scrollByScope = new Map();
+    if (this.pendingScrollOffset !== null && this.pendingScrollOffset !== undefined) {
+      this.scrollByScope.set(key, { following: false, offset: this.pendingScrollOffset });
+      return;
+    }
+    if (this.shouldScrollBottom) {
+      this.scrollByScope.set(key, { following: true, offset: 0 });
+      return;
+    }
+    const content = this.timelineScroll?.content_size?.() ?? { width: 0, height: 0 };
+    const viewport = this.timelineScroll?.viewport_size?.() ?? { width: 0, height: 0 };
+    const offsetY = this.timelineScroll?.offset?.().y ?? 0;
+    const measurable = content.height > 0 && viewport.height > 0;
+    if (this.restoringOffset !== null && this.restoringOffset !== undefined) {
+      const maxOffset = Math.max(0, content.height - viewport.height);
+      if (!measurable || (maxOffset < this.restoringOffset - 0.5 && Math.abs(offsetY - maxOffset) <= 1)) {
+        this.scrollByScope.set(key, { following: false, offset: this.restoringOffset });
+        return;
+      }
+    }
+    if (!measurable) {
+      const prev = this.scrollByScope.get(key);
+      this.scrollByScope.set(key, {
+        following: Boolean(this.timeline?.following ?? true),
+        offset: prev?.offset ?? 0,
+      });
+      return;
+    }
+    const step = timelineScrollStep(this.timeline, {
+      force: false,
+      measurable: true,
+      offset: offsetY,
+      contentHeight: content.height,
+      viewportHeight: viewport.height,
+    });
+    this.scrollByScope.set(key, {
+      following: step.following,
+      offset: offsetY,
+    });
+  }
+
+  restoreScrollState(key) {
+    const saved = key && this.scrollByScope ? this.scrollByScope.get(key) : null;
+    if (saved && !saved.following) {
+      this.requestScrollOffset(saved.offset);
+    } else {
+      this.requestScrollBottom(true);
     }
   }
 
@@ -4402,15 +4475,47 @@ export default class Chat extends View {
     const content = this.timelineScroll.content_size();
     const viewport = this.timelineScroll.viewport_size();
     const offsetY = this.timelineScroll.offset().y;
+    if (this.pendingScrollOffset !== null && this.pendingScrollOffset !== undefined && !this.shouldScrollBottom) {
+      const targetY = this.pendingScrollOffset;
+      this.pendingItemJump = false;
+      if (messagesLength > 0) {
+        this.pendingScrollOffset = null;
+        this.restoringOffset = targetY;
+        this.timeline = { following: false, lastOffset: targetY, expectBottom: false };
+        this.timelineScroll.set_offset(0, targetY);
+      } else {
+        this.timeline = { following: false, lastOffset: null, expectBottom: false };
+      }
+      return { content, viewport, offsetY, restored: true };
+    }
     if (this.pendingItemJump && !this.shouldScrollBottom) {
       this.pendingItemJump = false;
+      this.restoringOffset = null;
       this.timeline = { following: false, lastOffset: null, expectBottom: false };
-      return { content, viewport, offsetY };
+      return { content, viewport, offsetY, restored: false };
     }
     this.pendingItemJump = false;
+    this.pendingScrollOffset = null;
+    const measurable = content.height > 0 && viewport.height > 0;
+    if (this.restoringOffset !== null && this.restoringOffset !== undefined && !this.shouldScrollBottom) {
+      const targetY = this.restoringOffset;
+      const maxOffset = Math.max(0, content.height - viewport.height);
+      // Keep re-applying targetY if a render arrived while async children
+      // (>4 KiB TextViews) were still expanding and clamping the previous frame.
+      if (!measurable || (maxOffset < targetY - 0.5 && Math.abs(offsetY - maxOffset) <= 1)) {
+        this.timeline = { following: false, lastOffset: targetY, expectBottom: false };
+        if (messagesLength > 0) {
+          this.timelineScroll.set_offset(0, targetY);
+        }
+        return { content, viewport, offsetY, restored: true };
+      }
+      this.restoringOffset = null;
+    } else if (this.shouldScrollBottom) {
+      this.restoringOffset = null;
+    }
     const step = timelineScrollStep(this.timeline, {
       force: this.shouldScrollBottom,
-      measurable: content.height > 0 && viewport.height > 0,
+      measurable,
       offset: offsetY,
       contentHeight: content.height,
       viewportHeight: viewport.height,
@@ -4424,13 +4529,19 @@ export default class Chat extends View {
     this.shouldScrollBottom = false;
     if (pinBottom) {
       this.timelineScroll.scroll_to_bottom();
+    } else if (measurable && messagesLength > 0) {
+      // Hold the reader's current offset across transient layout shrinks
+      // (e.g. Chat -> Terminal -> Chat while >4 KiB TextViews re-parse).
+      this.timelineScroll.set_offset(0, offsetY);
     }
-    return { content, viewport, offsetY };
+    return { content, viewport, offsetY, restored: false };
   }
 
   jumpToMinimapItem(item, cx, rowOffset = 0) {
     if (!item) return;
     this.shouldScrollBottom = false;
+    this.pendingScrollOffset = null;
+    this.restoringOffset = null;
     this.pendingItemJump = true;
     this.timeline = { following: false, lastOffset: null, expectBottom: false };
     this.minimapPinnedIndex = item.turnIndex;
@@ -4927,23 +5038,29 @@ export default class Chat extends View {
     const ext = shared("chat.externalAgent");
     if (!ext || typeof ext !== "object" || !ext.key || !ext.sessionId) {
       if (this.lastExternalKey !== null) {
+        this.saveScrollState();
         this.lastExternalKey = null;
         this.externalScopeAnchor = null;
-        this.requestScrollBottom(true);
+        const nextKey = ctx?.scopeKey ?? this.lastScopeKey;
+        this.activeScrollKey = nextKey;
+        this.restoreScrollState(nextKey);
       } else {
         this.externalScopeAnchor = null;
       }
       return null;
     }
     if (this.lastExternalKey !== ext.key) {
+      this.saveScrollState();
       this.lastExternalKey = ext.key;
       this.externalScopeAnchor = ctx?.scopeKey ?? null;
-      this.requestScrollBottom(true);
+      this.activeScrollKey = `ext:${ext.key}`;
+      this.restoreScrollState(this.activeScrollKey);
     } else if (ctx && this.externalScopeAnchor && ctx.scopeKey !== this.externalScopeAnchor) {
       // User switched to a different hc tab/space: exit external preview.
+      this.saveScrollState();
       this.lastExternalKey = null;
       this.externalScopeAnchor = null;
-      this.requestScrollBottom(true);
+      this.activeScrollKey = null;
       setShared("chat.externalAgent", null);
       return null;
     }
@@ -5180,7 +5297,7 @@ export default class Chat extends View {
       title: ext.title,
     };
 
-    const { content, viewport, offsetY: extOffsetY } = this.syncTimelineScroll(messages.length);
+    const { content, viewport, offsetY: extOffsetY, restored: extRestored } = this.syncTimelineScroll(messages.length);
 
     const startLabel = `在 ${this.formatExternalPath(ext.cwd, ext.machine) || ext.cwd} 开始`;
     if (this.timeline.following) {
@@ -5195,6 +5312,7 @@ export default class Chat extends View {
     }
     if (
       !checking() &&
+      !extRestored &&
       sync?.hasEarlier &&
       !sync.loadingEarlier &&
       !this.timeline.following &&
@@ -5318,8 +5436,8 @@ export default class Chat extends View {
       : null;
 
     // Follow the newest message while the reader is at the end; keep their
-    // place when they scrolled up, including across Terminal and back.
-    const { content, viewport, offsetY } = this.syncTimelineScroll(messages.length);
+    // place when they scrolled up, including across tabs or Terminal and back.
+    const { content, viewport, offsetY, restored } = this.syncTimelineScroll(messages.length);
     if (this.timeline.following) {
       this.minimapPinnedIndex = null;
       this.minimapPinnedOffset = null;
@@ -5333,6 +5451,7 @@ export default class Chat extends View {
     // Auto lazy-load the previous history page when the user scrolls near the top.
     if (
       !checking() &&
+      !restored &&
       sync?.hasEarlier &&
       !sync.loadingEarlier &&
       !this.timeline.following &&

@@ -2783,6 +2783,173 @@ export default class extends View {
 }
 
 #[gpui::test]
+fn chat_tab_switch_preserves_each_tabs_scroll_position(cx: &mut TestAppContext) {
+    use gpui::{VisualTestContext, point, px};
+    use std::cell::RefCell;
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View, div } from "gpui-kit";
+import Chat from "./mods/chat/main.js";
+import { report } from "probe";
+
+const LONG_A = Array.from({ length: 120 }, (_, i) => `- Tab A line ${i}: ${"alpha ".repeat(12)}`).join("\n");
+const LONG_B = Array.from({ length: 100 }, (_, i) => `- Tab B line ${i}: ${"beta ".repeat(12)}`).join("\n");
+
+export default class extends View {
+  init(props, cx) {
+    this.activeTab = "t1";
+    this.focus = cx.focus_handle();
+    this.focus.focus();
+    this.chat = new Chat();
+    this.chat.init(props, cx);
+    this.chat.currentContext = () => ({
+      scopeKey: `terminal:${this.activeTab}`,
+      terminalId: this.activeTab,
+      tabId: this.activeTab,
+      spaceId: "s1",
+      spaceName: "Local",
+      terminalName: this.activeTab,
+      branch: "main",
+      cwd: "/fixture/project",
+      machine: null,
+    });
+    const seed = (id, messages) => {
+      const sync = this.chat.ensureTermSync(id);
+      sync.hasLoaded = true;
+      sync.provider = "claude";
+      sync.sessionId = `sess-${id}`;
+      sync.transcript = { messages, pendingTool: null, pendingQuestion: null, pendingPlan: null, todos: [], usage: null };
+    };
+    seed("t1", [
+      { id: "a1", role: "user", text: "Tab 1 first", at: 1 },
+      { id: "a2", role: "assistant", text: LONG_A, work: [], at: 2 },
+      { id: "a3", role: "user", text: "Tab 1 second", at: 3 },
+      { id: "a4", role: "assistant", text: LONG_A, work: [], at: 4 },
+    ]);
+    seed("t2", [
+      { id: "b1", role: "user", text: "Tab 2 first", at: 5 },
+      { id: "b2", role: "assistant", text: LONG_B, work: [], at: 6 },
+      { id: "b3", role: "user", text: "Tab 2 second", at: 7 },
+      { id: "b4", role: "assistant", text: LONG_B, work: [], at: 8 },
+    ]);
+  }
+  render(cx) {
+    return div().w(720).h(480).track_focus(this.focus)
+      .on_key_down((e, cx) => {
+        if (e.key === "1") { this.activeTab = "t1"; cx.notify(); return; }
+        if (e.key === "2") { this.activeTab = "t2"; cx.notify(); return; }
+        if (e.key === "r") {
+          const offset = this.chat.timelineScroll.offset();
+          const content = this.chat.timelineScroll.content_size();
+          const viewport = this.chat.timelineScroll.viewport_size();
+          report(offset.y, content.height, viewport.height, this.chat.timeline.following ? 1 : 0);
+        }
+      })
+      .child(this.chat.render(cx));
+  }
+}
+"#).unwrap();
+
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    values.insert("terminals".into(), json!([
+        {"address": "t1", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}},
+        {"address": "t2", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}}
+    ]));
+    let reports = Rc::new(RefCell::new(Vec::<[f64; 4]>::new()));
+    let sink = reports.clone();
+    let policy = Policy::new()
+        .with_host_module(module(values, Default::default())).unwrap()
+        .with_host_module(HostModule::new("probe").function("report", move |a| {
+            sink.borrow_mut().push([a.number(0)?, a.number(1)?, a.number(2)?, a.number(3)?]);
+            Ok(herdr_shell::HostValue::Null)
+        }))
+        .unwrap();
+    herdr_shell::policy::set_default(policy);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let settle = |context: &mut VisualTestContext| {
+        for _ in 0..6 {
+            context.run_until_parked();
+            context.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            context.run_until_parked();
+        }
+    };
+    let read = |context: &mut VisualTestContext| -> [f64; 4] {
+        reports.borrow_mut().clear();
+        context.simulate_keystrokes("r");
+        context.run_until_parked();
+        *reports.borrow().last().expect("probe report")
+    };
+    let wheel = |context: &mut VisualTestContext, dy: f32| {
+        let pt = point(px(360.), px(200.));
+        context.simulate_mouse_move(pt, None, Default::default());
+        context.simulate_event(gpui::ScrollEvent {
+            position: pt,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+        settle(context);
+    };
+
+    // 1. Tab 1 starts at bottom, then user scrolls up 900px and immediately switches to Tab 2.
+    settle(&mut context);
+    wheel(&mut context, 900.);
+    let [tab1_saved, tab1_content, tab1_vp, _] = read(&mut context);
+    assert!(tab1_saved + tab1_vp < tab1_content - 400., "tab 1 should be scrolled mid-history: off={tab1_saved}");
+
+    // 2. Tab 2 starts at bottom, then user scrolls up 450px and switches back to Tab 1.
+    context.simulate_keystrokes("2");
+    settle(&mut context);
+    let [tab2_init, tab2_content, tab2_vp, tab2_init_follow] = read(&mut context);
+    assert!((tab2_init + tab2_vp - tab2_content).abs() <= 1., "first visit to tab 2 must start at bottom");
+    assert_eq!(tab2_init_follow, 1.);
+    wheel(&mut context, 450.);
+    let [tab2_saved, _, _, _] = read(&mut context);
+
+    // 3. Returning to Tab 1 must restore Tab 1's exact saved offset (even across >4 KiB async re-parse).
+    context.simulate_keystrokes("1");
+    settle(&mut context);
+    let [tab1_restored, _, _, tab1_follow] = read(&mut context);
+    assert!(
+        (tab1_restored - tab1_saved).abs() <= 1.,
+        "tab 1 must restore its original scroll offset: expected {tab1_saved}, got {tab1_restored}"
+    );
+    assert_eq!(tab1_follow, 0.);
+
+    // 4. Returning to Tab 2 must restore Tab 2's exact saved offset too.
+    context.simulate_keystrokes("2");
+    settle(&mut context);
+    let [tab2_restored, _, _, tab2_follow] = read(&mut context);
+    assert!(
+        (tab2_restored - tab2_saved).abs() <= 1.,
+        "tab 2 must restore its original scroll offset: expected {tab2_saved}, got {tab2_restored}"
+    );
+    assert_eq!(tab2_follow, 0.);
+
+    // 5. Scrolling Tab 1 all the way back to the bottom, then switching away and back, keeps Tab 1 at the bottom.
+    context.simulate_keystrokes("1");
+    settle(&mut context);
+    wheel(&mut context, -20000.);
+    context.simulate_keystrokes("2");
+    settle(&mut context);
+    context.simulate_keystrokes("1");
+    settle(&mut context);
+    let [tab1_bottom, tab1_c2, tab1_v2, tab1_bottom_follow] = read(&mut context);
+    assert!(
+        (tab1_bottom + tab1_v2 - tab1_c2).abs() <= 1.,
+        "tab 1 scrolled back to bottom must stay at bottom after switching away and back: off={tab1_bottom}, vp={tab1_v2}, content={tab1_c2}"
+    );
+    assert_eq!(tab1_bottom_follow, 1.);
+}
+
+#[gpui::test]
 fn settings_machines_shows_wsl_distros_on_windows(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

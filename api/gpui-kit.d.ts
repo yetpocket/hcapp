@@ -21429,6 +21429,8 @@ declare module "gpui-base" {
     scroll_to_item(index: number): void;
     /** Scroll to the bottom of the area on the next layout, including bottom padding and tall children. */
     scroll_to_bottom(): void;
+    /** Scroll to `(x, y)` from the start (in script px, matching `offset()`) on the next layout. */
+    set_offset(x: number, y: number): void;
     /** Releases the handle. Using it afterwards throws. */
     release(): boolean;
   }
