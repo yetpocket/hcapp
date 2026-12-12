@@ -423,6 +423,9 @@ struct Overlay {
     modal: bool,
     /// `frame: "none"`: no border, corners, shadow or background; the mod draws its own.
     bare: bool,
+    /// A dialog with a px width and height that can be dragged bigger from its
+    /// bottom-right corner (its `key` remembers the size).
+    resizable: bool,
     /// A window: where its top left is (None: centered) and its name (`key`).
     place: Option<Point<Pixels>>,
     key: Option<String>,
@@ -475,6 +478,8 @@ pub struct AppWindow {
     pane_grip_rows: RefCell<HashMap<String, f32>>,
     /// A window (`kind: "window"` overlay) being pressed or dragged.
     win_drag: Option<movable::WinDrag>,
+    /// An overlay being resized from its bottom-right corner.
+    overlay_drag: Option<movable::OverlayDrag>,
     float_anims: HashMap<String, floats::FloatAnim>,
     float_reveal: HashMap<String, floats::Reveal>,
     float_hover: HashSet<String>,
@@ -623,6 +628,7 @@ impl AppWindow {
             pane_grip_hover: None,
             pane_grip_rows: RefCell::default(),
             win_drag: None,
+            overlay_drag: None,
             float_anims: HashMap::new(),
             float_reveal: HashMap::new(),
             float_hover: HashSet::new(),
@@ -4483,8 +4489,8 @@ impl AppWindow {
             Some("window") => OverlayKind::Window,
             _ => OverlayKind::Dialog,
         };
-        let key = spec.get("key").and_then(Value::as_str).filter(|k| !k.is_empty() && kind == OverlayKind::Window).map(str::to_owned);
-        // One window per name: opening it again replaces it, in its place.
+        let key = spec.get("key").and_then(Value::as_str).filter(|k| !k.is_empty() && matches!(kind, OverlayKind::Window | OverlayKind::Dialog)).map(str::to_owned);
+        // One overlay per name: opening it again replaces it, in its place.
         let mut place = key.as_deref().and_then(movable::place_of);
         if let Some(k) = &key
             && let Some(old) = self.overlays.iter().find(|o| o.key.as_ref() == Some(k)).map(|o| (o.id.clone(), o.place))
@@ -4514,13 +4520,26 @@ impl AppWindow {
         if bundled_toast {
             props["fitHeight"] = json!(fit_toast);
         }
-        let size = match kind {
+        // A dialog that says `resizable` is dragged bigger from its corner (a
+        // px width and height give the corner something to start from).
+        let resizable = kind == OverlayKind::Dialog
+            && spec.get("resizable").and_then(Value::as_bool) == Some(true)
+            && num("width", 420.0) > 1.0
+            && num("height", 0.85) > 1.0;
+        let mut size = match kind {
             OverlayKind::Toast => size(340.0, if fit_toast { 0.85 } else { num("height", 72.0) }),
             // No size: as big as its content (0 = unset).
             OverlayKind::Window => size(num("width", 0.0), num("height", 0.0)),
             // No height: as tall as the content, up to most of the window.
             _ => size(num("width", 420.0), num("height", 0.85)),
         };
+        // A resizable dialog with a name opens at the size it was dragged to,
+        // still inside the window (it may have been resized since).
+        if resizable && let Some(s) = key.as_deref().and_then(movable::size_of) {
+            let viewport = window.viewport_size();
+            let room = |full: Pixels| f32::from(full) / settings::zoom() - 16.0;
+            size = gpui::size(s.width.min(room(viewport.width)), s.height.min(room(viewport.height)));
+        }
         let at = match spec.get("at") {
             Some(v) if v.get("x").is_some() => point(px(num_in(v, "x")), px(num_in(v, "y"))),
             _ => self.pointer,
@@ -4565,11 +4584,14 @@ impl AppWindow {
             fit,
             modal: spec.get("modal").and_then(Value::as_bool).unwrap_or(false),
             bare: spec.get("frame").and_then(Value::as_str) == Some("none"),
+            resizable,
             place,
             key: key.clone(),
             frame: spec.get("mod").and_then(Value::as_str).is_some_and(|m| m.starts_with("frame-")),
         });
-        if let Some(k) = &key {
+        if let Some(k) = &key
+            && kind == OverlayKind::Window
+        {
             if spec.get("keep").and_then(Value::as_bool) == Some(true) {
                 movable::keep(&self.layout_name, k, &spec);
             } else {
@@ -4621,7 +4643,7 @@ impl AppWindow {
             cx.notify();
             return;
         }
-        if let Some(k) = self.overlays.iter().find(|o| o.id == id).and_then(|o| o.key.clone()) {
+        if let Some(k) = self.overlays.iter().find(|o| o.id == id && o.kind == OverlayKind::Window).and_then(|o| o.key.clone()) {
             movable::forget(&self.layout_name, &k);
         }
         self.remove_overlay(id, window, cx);
@@ -4632,6 +4654,9 @@ impl AppWindow {
             let o = self.overlays.remove(i);
             if self.win_drag.as_ref().is_some_and(|d| d.id == o.id) {
                 self.win_drag = None;
+            }
+            if self.overlay_drag.as_ref().is_some_and(|d| d.id == o.id) {
+                self.overlay_drag = None;
             }
             self.bounds.borrow_mut().remove(&o.slot);
             self.remove_copy(&o.slot, window, cx);
@@ -5698,7 +5723,9 @@ impl AppWindow {
                     cx.stop_propagation();
                 })))
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
-                .child(content);
+                .when(o.resizable, |d| d.relative())
+                .child(content)
+                .when(o.resizable, |d| d.child(self.resize_grip(o, cx)));
             match o.kind {
                 OverlayKind::Window => windows.push(self.render_window(o, body, viewport, cx)),
                 OverlayKind::Dialog => overlays.push(
@@ -6533,6 +6560,7 @@ impl Render for AppWindow {
         self.divider_hover.retain(|key| rendered_dividers.contains(key));
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
+        let resize_tracker = self.resize_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
         div()
             .id("herdr")
@@ -6620,6 +6648,7 @@ impl Render for AppWindow {
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
+            .children(resize_tracker)
             .child(pane_drag)
             .child(crate::bench::frame_end())
     }

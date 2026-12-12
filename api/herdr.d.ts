@@ -512,9 +512,13 @@ export interface OverlaySpec {
   modal?: boolean;
   /** "none": no border, rounded corners, shadow or background around it; the mod draws its own. */
   frame?: "none";
-  /** A window's name: it remembers where it was dropped and opens there next time; opening the
-   *  same key again replaces the open one, in its place. */
+  /** A dialog's or window's name: a window remembers where it was dropped and opens there next
+   *  time, and opening the same key again replaces the open one, in its place; a resizable
+   *  dialog remembers the size it was dragged to. */
   key?: string;
+  /** A dialog dragged bigger from its bottom-right corner (needs a px `width` and `height`);
+   *  with a `key` it opens at the size it was last dragged to. */
+  resizable?: boolean;
   /** With `key`: the window also reopens on the next start (and when its layout shows again),
    *  until it's closed. Only the window comes back: a mod keeps its own state (`shared`). */
   keep?: boolean;

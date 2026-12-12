@@ -77,6 +77,69 @@ fn divider_interaction(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
+fn resizable_dialogs_remember_the_size_they_were_dragged_to() {
+    in_own_process("dialog_resize");
+}
+
+#[gpui::test]
+fn dialog_resize(cx: &mut gpui::TestAppContext) {
+    use gpui::{point, px, size, Modifiers, MouseButton};
+    use serde_json::json;
+    if !running_alone("dialog_resize") { return; }
+
+    let (view, cx) = open_window(cx, "resize-probe", "export default () => null;", json!({
+        "id": "root", "type": "block", "content": { "tab": "active" }
+    }));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    let spec = |resizable: bool| json!({
+        "kind": "dialog", "mod": "resize-probe", "key": "resize-probe",
+        "resizable": resizable, "width": 540, "height": 620
+    });
+    view.update_in(cx, |this, window, cx| {
+        let overlay_size = |this: &super::AppWindow| this.overlays.iter().find(|o| o.id == "resize").unwrap().size;
+        let resizable = |this: &super::AppWindow| this.overlays.iter().find(|o| o.id == "resize").unwrap().resizable;
+        let viewport = window.viewport_size();
+        this.open_overlay("resize".into(), spec(true), window, cx);
+        assert!(resizable(this));
+        assert_eq!(overlay_size(this), size(540.0, 620.0));
+        // A resizable dialog grows both ways, so its corner stays under the pointer.
+        this.resize_press("resize", point(px(100.0), px(100.0)), cx);
+        this.resize_move(point(px(150.0), px(140.0)), true, viewport, cx);
+        assert_eq!(overlay_size(this), size(640.0, 700.0));
+        assert!(this.resize_release(cx));
+        assert_eq!(super::movable::size_of("resize-probe"), Some(size(640.0, 700.0)));
+        this.close_overlay("resize", window, cx);
+        this.open_overlay("resize".into(), spec(true), window, cx);
+        assert_eq!(overlay_size(this), size(640.0, 700.0), "it opens at the size it was last dragged to");
+        this.close_overlay("resize", window, cx);
+
+        // Without `resizable` it keeps the size the mod asked for.
+        this.open_overlay("resize".into(), spec(false), window, cx);
+        assert!(!resizable(this));
+        assert_eq!(overlay_size(this), size(540.0, 620.0));
+        this.resize_press("resize", point(px(100.0), px(100.0)), cx);
+        assert!(this.overlay_drag.is_none(), "a fixed dialog has no corner to drag");
+        this.close_overlay("resize", window, cx);
+    });
+
+    // The corner is a real hit target: pressed and dragged with the mouse, the
+    // dialog follows it.
+    view.update_in(cx, |this, window, cx| this.open_overlay("resize".into(), spec(true), window, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    let grip = cx.debug_bounds("ov-grip-resize").expect("the resizable dialog draws a corner grip");
+    let start = grip.center();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    let end = start + point(px(40.0), px(30.0));
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let zoom = super::settings::zoom();
+    let expected = size(640.0 + 80.0 / zoom, 700.0 + 60.0 / zoom);
+    assert_eq!(view.read_with(cx, |this, _| this.overlays.iter().find(|o| o.id == "resize").unwrap().size), expected);
+}
+
+#[test]
 fn dragging_squeezed_layout_blocks_never_crashes() {
     in_own_process("squeezed_layout_drag");
 }

@@ -50,7 +50,7 @@ export default class SheetSide extends View {
       .hover(s => s.bg(t.selected)).cursor_pointer()
       .tooltip("新建 Agent")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click(() => openOverlay({ mod: "sheet-side", kind: "dialog", width: 540, height: 620, props: { dialog: "new-agent" } }))
+      .on_click(() => openOverlay({ mod: "sheet-side", kind: "dialog", key: "new-agent", resizable: true, width: 540, height: 620, props: { dialog: "new-agent" } }))
       .child(icon("plus", 13))
       .when(!compact, el => el.child("新增 Agent"));
   }

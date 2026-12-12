@@ -4,6 +4,9 @@
 //! window remembers its spot, and opening that key again replaces it; with
 //! `keep` it also reopens on the next start, in the layout that opened it.
 //! A layout switch closes them (they belong to their layout, like its mods).
+//! A resizable dialog (`resizable: true`) is dragged bigger from its
+//! bottom-right corner, and with a `key` opens at the size it was last
+//! dragged to; sizes live next to spots in windows.json.
 
 use super::*;
 
@@ -11,6 +14,19 @@ use super::*;
 const DRAG_START: f32 = 4.0;
 /// How much of a window stays on screen however far it's dragged, px.
 const KEEP_SHOWN: f32 = 48.0;
+/// The smallest a dialog dragged from its corner gets, in script px.
+const MIN_DIALOG: Size<f32> = Size { width: 300.0, height: 220.0 };
+/// How far the resize grip reaches into a dialog's corner, px.
+const GRIP: f32 = 16.0;
+
+/// A press on an overlay's resize corner: its size when the press began and
+/// where the pointer was, so the corner follows the pointer.
+pub(super) struct OverlayDrag {
+    pub(super) id: String,
+    /// The overlay's size (script px) when the press began.
+    start: Size<f32>,
+    down: Point<Pixels>,
+}
 
 pub struct WinDrag {
     pub id: String,
@@ -46,6 +62,19 @@ pub fn place_of(key: &str) -> Option<Point<Pixels>> {
 
 fn remember(key: &str, at: Point<Pixels>) {
     edit(|v| v["places"][key] = json!([f32::from(at.x).round(), f32::from(at.y).round()]));
+}
+
+/// A dialog's or window's size, in the script's pixels, as it was last dragged to.
+pub fn size_of(key: &str) -> Option<Size<f32>> {
+    let s = read().get("sizes")?.get(key)?.as_array()?.clone();
+    let w = s.first()?.as_f64()? as f32;
+    let h = s.get(1)?.as_f64()? as f32;
+    (w > 0.0 && h > 0.0).then(|| size(w, h))
+}
+
+/// Remembers a dialog's or window's dragged size under its key.
+pub fn remember_size(key: &str, size: Size<f32>) {
+    edit(|v| v["sizes"][key] = json!([size.width.round(), size.height.round()]));
 }
 
 pub fn keep(layout: &str, key: &str, spec: &Value) {
@@ -200,6 +229,101 @@ impl AppWindow {
                     let t = this.clone();
                     window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture && ev.button == MouseButton::Left && t.update(cx, |this, cx| this.window_release(cx)).unwrap_or(false) {
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+
+    /// The corner grip that makes a resizable dialog bigger (drawn last, over
+    /// the mod's own content).
+    pub(super) fn resize_grip(&self, o: &Overlay, cx: &mut Context<Self>) -> AnyElement {
+        let id = o.id.clone();
+        let selector = format!("ov-grip-{}", o.id);
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .size(settings::z(GRIP))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .child(div().absolute().bottom(settings::z(4.0)).right(settings::z(4.0)).size(settings::z(6.0)).border_r_2().border_b_2().border_color(c("muted")))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.resize_press(&id, ev.position, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn resize_press(&mut self, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(o) = self.overlays.iter().find(|o| o.id == id && o.resizable) else { return };
+        self.overlay_drag = Some(OverlayDrag { id: id.to_owned(), start: o.size, down: at });
+        cx.notify();
+    }
+
+    pub(super) fn resize_move(&mut self, at: Point<Pixels>, pressed: bool, viewport: Size<Pixels>, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.overlay_drag else { return };
+        if !pressed {
+            self.overlay_drag = None;
+            cx.notify();
+            return;
+        }
+        let zoom = settings::zoom();
+        let room = Size { width: f32::from(viewport.width) / zoom, height: f32::from(viewport.height) / zoom };
+        // The dialog stays centered, so both sides grow: twice the pointer's
+        // travel keeps the corner under it.
+        let delta = Size { width: f32::from(at.x - d.down.x) / zoom * 2.0, height: f32::from(at.y - d.down.y) / zoom * 2.0 };
+        let size = Size {
+            width: (d.start.width + delta.width).clamp(MIN_DIALOG.width, (room.width - 16.0).max(MIN_DIALOG.width)),
+            height: (d.start.height + delta.height).clamp(MIN_DIALOG.height, (room.height - 16.0).max(MIN_DIALOG.height)),
+        };
+        if let Some(o) = self.overlays.iter_mut().find(|o| o.id == d.id) {
+            o.size = size;
+        }
+        cx.notify();
+    }
+
+    /// Ends a resize: the dialog keeps its new size (and remembers it under
+    /// its key); returns true so the release doesn't also click what's under it.
+    pub(super) fn resize_release(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.overlay_drag.take() else { return false };
+        if let Some(o) = self.overlays.iter().find(|o| o.id == d.id)
+            && let Some(k) = &o.key
+        {
+            remember_size(k, o.size);
+        }
+        cx.notify();
+        true
+    }
+
+    /// While a dialog's corner is pressed: the corner follows the pointer
+    /// anywhere in the app.
+    pub(super) fn resize_tracker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.overlay_drag.as_ref()?;
+        let this = cx.entity().downgrade();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let t = this.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            let viewport = window.viewport_size();
+                            let _ = t.update(cx, |this, cx| this.resize_move(ev.position, ev.pressed_button == Some(MouseButton::Left), viewport, cx));
+                        }
+                    });
+                    let t = this.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture && ev.button == MouseButton::Left && t.update(cx, |this, cx| this.resize_release(cx)).unwrap_or(false) {
                             cx.stop_propagation();
                         }
                     });
