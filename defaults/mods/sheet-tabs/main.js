@@ -303,6 +303,8 @@ export default class Tabs extends View {
             }
             run("layout.select", { stack: "work-mode", child });
             setShared("work.mode", child);
+            // Coming back from Terminal: put the caret in the prompt, ready to type.
+            if (!on && child === "chat") run("chat.focus");
           })
           .child(svg(icon).size(13))
           .when(modeLabels, el => el.child(label));

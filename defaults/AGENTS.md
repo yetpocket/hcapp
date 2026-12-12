@@ -223,7 +223,7 @@ Terminal.
 Chat shows a turn it just sent as Working in the Agents list before the agent
 reports it, and keeps the conversation at the newest message while it grows;
 scrolling up pauses that until you scroll back to the end. Switching to
-Terminal and back keeps both.
+Terminal and back keeps both, and puts the caret back in the prompt.
 Enter leaves the next draft and its attachments intact while the terminal is
 working or a send/upload is pending. Stop targets the active thread's linked
 terminal, not a newly focused pane; deleting an inactive history entry does not
