@@ -2476,6 +2476,7 @@ export default class Chat extends View {
 
     const streamBusy = this.activeStreams.has(thread.id);
     const termBusy = Boolean(ctx.terminalId && this.isTerminalBusy(ctx.terminalId, this.getTerminalInfo(ctx.terminalId)));
+    const steerBusy = immediate && termBusy;
     if (streamBusy || termBusy) {
       if (!immediate) {
         this.enqueueMessage(ctx, text, files, cx, overridePrompt === null);
@@ -2560,6 +2561,13 @@ export default class Chat extends View {
             this.persist();
             cx.notify();
             return;
+          }
+          // While Claude Code is working, the Enter above only queues the text
+          // for the end of the turn. "Send immediately" also steers the running
+          // turn, so press the agent's send-now key (Ctrl+Enter) once the text
+          // is queued. With nothing queued it is a no-op.
+          if (steerBusy && runningProvider === "claude") {
+            await hc(["keys", terminalId, "ctrl+enter"]).catch(() => {});
           }
           // Poll quickly so the new user turn and streaming response appear immediately.
           this.pollActiveTerminal(cx, true);

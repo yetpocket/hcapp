@@ -132,7 +132,11 @@ test("immediate send while working injects directly into the running terminal wi
   h.chat.sendCurrent(h.cx, null, { immediate: true });
   await h.drain();
   expect(h.chat.draft).toBe("");
-  expect(h.calls).toEqual([["send", "--force", "t1", "steer now"]]);
+  expect(h.calls).toEqual([
+    ["send", "--force", "t1", "steer now"],
+    // Enter only queues while Claude works; Ctrl+Enter is its send-now key.
+    ["keys", "t1", "ctrl+enter"],
+  ]);
 });
 
 test("two rapid submits keep the first in-flight prompt and queue the second", async () => {

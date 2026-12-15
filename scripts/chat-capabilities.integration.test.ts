@@ -328,6 +328,37 @@ test("raw blocked terminal fallback allows quick key reply and direct composer r
   expect(h.hcCalls[0]).toEqual(["send", "--force", "t1", "eu-west"]);
 });
 
+test("send immediately while Claude is working steers the running turn with Ctrl+Enter", async () => {
+  const h = createChatHarness();
+  h.terminalInfo.get("t1").status = "working";
+  h.hcCalls.length = 0;
+  h.chat.draft = "steer the running turn";
+  h.chat.sendCurrent(h.cx, null, { immediate: true });
+  await h.drain();
+  expect(h.hcCalls.filter(c => c[0] === "send" || c[0] === "keys")).toEqual([
+    ["send", "--force", "t1", "steer the running turn"],
+    ["keys", "t1", "ctrl+enter"],
+  ]);
+
+  // An idle agent already submits on Enter; no send-now key is needed.
+  h.terminalInfo.get("t1").status = "idle";
+  h.chat.ensureTermSync("t1").pendingPrompt = null;
+  h.hcCalls.length = 0;
+  h.chat.draft = "plain send";
+  h.chat.sendCurrent(h.cx, null, { immediate: true });
+  await h.drain();
+  expect(h.hcCalls.filter(c => c[0] === "send" || c[0] === "keys")).toEqual([["send", "--force", "t1", "plain send"]]);
+
+  // Other providers keep their own queueing semantics.
+  const codex = createChatHarness();
+  codex.terminalInfo.get("t1").status = "working";
+  codex.terminalInfo.get("t1").program = { key: "codex", agent: true };
+  codex.chat.draft = "steer codex";
+  codex.chat.sendCurrent(codex.cx, null, { immediate: true });
+  await codex.drain();
+  expect(codex.hcCalls.filter(c => c[0] === "send" || c[0] === "keys")).toEqual([["send", "--force", "t1", "steer codex"]]);
+});
+
 test.skipIf(process.platform === "win32")("real fake hc subprocess round-trips terminal read, keys approval, and send", async () => {
   const dir = await mkdtemp(join(tmpdir(), "hcapp-chat-prompt-hc-"));
   try {
