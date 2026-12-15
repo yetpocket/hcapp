@@ -99,9 +99,7 @@ function createChatHarness(overrides: Record<string, any> = {}) {
     draft: "",
     attachments: [],
     citations: [],
-    queuedByScope: new Map(),
     stashByScope: new Map(),
-    editingQueueId: null,
     promptHistoryNav: { index: -1, savedDraft: "" },
     workingSinceByScope: new Map(),
     draftsByScope: new Map(),
@@ -328,12 +326,12 @@ test("raw blocked terminal fallback allows quick key reply and direct composer r
   expect(h.hcCalls[0]).toEqual(["send", "--force", "t1", "eu-west"]);
 });
 
-test("send immediately while Claude is working steers the running turn with Ctrl+Enter", async () => {
+test("sending while Claude is working steers the running turn with Ctrl+Enter", async () => {
   const h = createChatHarness();
   h.terminalInfo.get("t1").status = "working";
   h.hcCalls.length = 0;
   h.chat.draft = "steer the running turn";
-  h.chat.sendCurrent(h.cx, null, { immediate: true });
+  h.chat.sendCurrent(h.cx);
   await h.drain();
   expect(h.hcCalls.filter(c => c[0] === "send" || c[0] === "keys")).toEqual([
     ["send", "--force", "t1", "steer the running turn"],
@@ -345,16 +343,16 @@ test("send immediately while Claude is working steers the running turn with Ctrl
   h.chat.ensureTermSync("t1").pendingPrompt = null;
   h.hcCalls.length = 0;
   h.chat.draft = "plain send";
-  h.chat.sendCurrent(h.cx, null, { immediate: true });
+  h.chat.sendCurrent(h.cx);
   await h.drain();
   expect(h.hcCalls.filter(c => c[0] === "send" || c[0] === "keys")).toEqual([["send", "--force", "t1", "plain send"]]);
 
-  // Other providers keep their own queueing semantics.
+  // Other providers keep their own submit semantics.
   const codex = createChatHarness();
   codex.terminalInfo.get("t1").status = "working";
   codex.terminalInfo.get("t1").program = { key: "codex", agent: true };
   codex.chat.draft = "steer codex";
-  codex.chat.sendCurrent(codex.cx, null, { immediate: true });
+  codex.chat.sendCurrent(codex.cx);
   await codex.drain();
   expect(codex.hcCalls.filter(c => c[0] === "send" || c[0] === "keys")).toEqual([["send", "--force", "t1", "steer codex"]]);
 });
@@ -454,19 +452,16 @@ test("composer power-ups: prompt history recall, stash, queued edit, citations, 
   expect(h.chat.draft).toBe("stashed refactor idea");
   expect(h.chat.scopeStash("terminal:t1")).toHaveLength(0);
 
-  // 3. Queued message edit in place
+  // 3. Every send goes out immediately, even while the terminal is working
   h.terminalInfo.get("t1").status = "working";
-  h.chat.draft = "queued v1";
+  h.chat.draft = "steer v1";
+  h.hcCalls.length = 0;
   h.chat.sendCurrent(h.cx);
-  const qItem = h.chat.scopeQueue("terminal:t1")[0];
-  expect(qItem.text).toBe("queued v1");
-  h.chat.editQueued("terminal:t1", qItem.id, h.cx);
-  expect(h.chat.editingQueueId).toBe(qItem.id);
-  h.chat.draft = "queued v2 updated";
-  h.chat.sendCurrent(h.cx);
-  expect(h.chat.editingQueueId).toBeNull();
-  expect(h.chat.scopeQueue("terminal:t1")[0].text).toBe("queued v2 updated");
-  h.chat.removeQueued("terminal:t1", qItem.id, h.cx);
+  await h.drain();
+  expect(h.hcCalls.filter(c => c[0] === "send" || c[0] === "keys")).toEqual([
+    ["send", "--force", "t1", "steer v1"],
+    ["keys", "t1", "ctrl+enter"],
+  ]);
   h.terminalInfo.get("t1").status = "idle";
 
   // 4. Citations + Terminal snapshot attach & send

@@ -170,9 +170,7 @@ export default class Chat extends View {
     this.draft = "";
     this.attachments = [];
     this.citations = []; // [{ id, label, text, kind: "quote" | "terminal" }]
-    this.queuedByScope = new Map(); // scopeKey -> [{ id, text, attachments, at }]
     this.stashByScope = new Map(Object.entries(loadStash())); // scopeKey -> [{ id, text, attachments, at }]
-    this.editingQueueId = null;
     this.promptHistoryNav = { index: -1, savedDraft: "" };
     this.workingSinceByScope = new Map();
     this.previewCache = new Map(); // local or remote path -> staged relative preview | null
@@ -393,7 +391,6 @@ export default class Chat extends View {
       const sync = this.termSync.get(ctx.terminalId);
       const termInfo = this.getTerminalInfo(ctx.terminalId);
       this.pollActiveTerminal(cx);
-      this.flushQueued(cx, ctx, termInfo);
       if (!ctx.terminalId || sync?.hasLoaded || sync?.loadFailed) {
         this.preloadAgentTranscript(cx, ctx.terminalId);
       }
@@ -485,7 +482,6 @@ export default class Chat extends View {
       this.draft = saved?.draft ?? "";
       this.attachments = saved?.attachments ? [...saved.attachments] : [];
       this.citations = saved?.citations ? [...saved.citations] : [];
-      this.editingQueueId = null;
       this.promptHistoryNav = { index: -1, savedDraft: "" };
       this.trigger = null;
       this.menuIndex = 0;
@@ -2174,7 +2170,7 @@ export default class Chat extends View {
           "- **`$`** — insert Claude/Codex skills",
           "- **`#`** — mention recent git commits or branches",
           "- **`/`** — `/new`, `/clear`, `/model`, `/effort`, `/mode`, `/plan`, `/compact`, `/find`, `/stash`, `/terminal`, `/help`",
-          "- **`Enter`** to send (or queue while busy) · **`Cmd/Ctrl+Enter`** to send immediately · **`Shift+Enter`** for newline",
+          "- **`Enter`** to send · **`Shift+Enter`** for newline",
           "- **`Cmd/Ctrl+F`** find in thread · **`Cmd/Ctrl+K`** model picker · **`Cmd/Ctrl+Shift+M`** cycle mode · **`Cmd/Ctrl+Shift+E`** cycle effort · **`Cmd/Ctrl+Shift+S`** stash draft",
           "- **`↑`/`↓`** recall prompt history when input is empty · **`1`–`9`** answer active terminal approval/question prompts · **`Esc`** close popups / cancel prompt / stop",
         ].join("\n"),
@@ -2195,7 +2191,6 @@ export default class Chat extends View {
     this.draft = "";
     this.attachments = [];
     this.citations = [];
-    this.editingQueueId = null;
     this.promptHistoryNav = { index: -1, savedDraft: "" };
     this.trigger = null;
     this.menuIndex = 0;
@@ -2326,78 +2321,6 @@ export default class Chat extends View {
     cx?.notify();
   }
 
-  scopeQueue(scopeKey) {
-    return this.queuedByScope?.get(scopeKey) ?? [];
-  }
-
-  enqueueMessage(ctx, text, files, cx, clearInput = true) {
-    if (!this.queuedByScope) this.queuedByScope = new Map();
-    const list = this.queuedByScope.get(ctx.scopeKey) ?? [];
-    list.push({ id: makeId("q"), text, attachments: files, at: Date.now() });
-    this.queuedByScope.set(ctx.scopeKey, list);
-    if (clearInput) this.clearComposer();
-    this.pickerOpen = false;
-    this.historyOpen = false;
-    this.modeOpen = false;
-    cx?.notify();
-  }
-
-  removeQueued(scopeKey, id, cx) {
-    const list = this.queuedByScope?.get(scopeKey);
-    if (!list) return;
-    const next = list.filter(item => item.id !== id);
-    if (next.length) this.queuedByScope.set(scopeKey, next);
-    else this.queuedByScope.delete(scopeKey);
-    cx?.notify();
-  }
-
-  editQueued(scopeKey, id, cx) {
-    const list = this.queuedByScope?.get(scopeKey);
-    if (!list) return;
-    const item = list.find(entry => entry.id === id);
-    if (!item) return;
-    this.editingQueueId = id;
-    this.draft = item.text || "";
-    this.attachments = Array.isArray(item.attachments) ? [...item.attachments] : [];
-    try {
-      this.input.set_value(this.draft);
-      this.input.focus();
-    } catch {}
-    cx?.notify();
-  }
-
-  cancelEditQueued(cx) {
-    if (!this.editingQueueId) return;
-    this.clearComposer();
-    cx?.notify();
-  }
-
-  sendQueuedNow(scopeKey, id, cx) {
-    const list = this.queuedByScope?.get(scopeKey);
-    if (!list) return;
-    const item = list.find(entry => entry.id === id);
-    if (!item) return;
-    if (this.editingQueueId === id) this.editingQueueId = null;
-    this.removeQueued(scopeKey, id, cx);
-    this.sendCurrent(cx, item.text, { immediate: true, attachments: item.attachments });
-  }
-
-  flushQueued(cx, ctx = null, termInfo = null) {
-    const current = ctx ?? this.currentContext();
-    const list = this.queuedByScope?.get(current.scopeKey);
-    if (!list || !list.length) return false;
-    const thread = this.activeThread(current);
-    if (this.activeStreams.has(thread.id)) return false;
-    const ti = termInfo ?? this.getTerminalInfo(current.terminalId);
-    if (current.terminalId && (this.isTerminalBusy(current.terminalId, ti) || this.activeTerminalPrompt(current, ti))) {
-      return false;
-    }
-    const next = list.shift();
-    if (!list.length) this.queuedByScope.delete(current.scopeKey);
-    this.sendCurrent(cx, next.text, { attachments: next.attachments });
-    return true;
-  }
-
   formatCitationsPrefix(citations) {
     if (!Array.isArray(citations) || !citations.length) return "";
     return citations
@@ -2417,7 +2340,6 @@ export default class Chat extends View {
   sendCurrent(cx, overridePrompt = null, opts = {}) {
     const ctx = this.currentContext();
     const thread = this.activeThread(ctx);
-    const immediate = Boolean(opts?.immediate);
 
     const rawPrompt = overridePrompt !== null ? overridePrompt : this.draft;
     const rawText = String(rawPrompt ?? "").trim();
@@ -2427,20 +2349,6 @@ export default class Chat extends View {
       ? opts.attachments.map(normalizeAttachment).filter(Boolean)
       : (overridePrompt !== null ? [] : this.attachments.map(normalizeAttachment).filter(Boolean));
     if (!text && !files.length) return;
-
-    // Saving edits to a queued message in place.
-    if (overridePrompt === null && this.editingQueueId && !immediate) {
-      const list = this.queuedByScope?.get(ctx.scopeKey);
-      const target = list?.find(item => item.id === this.editingQueueId);
-      if (target) {
-        target.text = text;
-        target.attachments = files;
-        this.clearComposer();
-        cx?.notify();
-        return;
-      }
-      this.editingQueueId = null;
-    }
 
     // Handle bare built-in slash command typed directly.
     if (text.startsWith("/") && !text.includes(" ") && !files.length) {
@@ -2476,15 +2384,10 @@ export default class Chat extends View {
 
     const streamBusy = this.activeStreams.has(thread.id);
     const termBusy = Boolean(ctx.terminalId && this.isTerminalBusy(ctx.terminalId, this.getTerminalInfo(ctx.terminalId)));
-    const steerBusy = immediate && termBusy;
-    if (streamBusy || termBusy) {
-      if (!immediate) {
-        this.enqueueMessage(ctx, text, files, cx, overridePrompt === null);
-        return;
-      }
-      if (streamBusy && !ctx.terminalId) {
-        this.stopThread(thread.id, cx);
-      }
+    // Every message is sent now: a local stream that is still running is
+    // stopped so the new turn can start, and a busy agent is steered below.
+    if (streamBusy && !ctx.terminalId) {
+      this.stopThread(thread.id, cx);
     }
 
     const prefs = this.effectivePrefs();
@@ -2563,10 +2466,10 @@ export default class Chat extends View {
             return;
           }
           // While Claude Code is working, the Enter above only queues the text
-          // for the end of the turn. "Send immediately" also steers the running
-          // turn, so press the agent's send-now key (Ctrl+Enter) once the text
-          // is queued. With nothing queued it is a no-op.
-          if (steerBusy && runningProvider === "claude") {
+          // for the end of the turn. Every send steers, so press the agent's
+          // send-now key (Ctrl+Enter) once the text is queued. With nothing
+          // queued it is a no-op.
+          if (termBusy && runningProvider === "claude") {
             await hc(["keys", terminalId, "ctrl+enter"]).catch(() => {});
           }
           // Poll quickly so the new user turn and streaming response appear immediately.
@@ -2718,7 +2621,6 @@ export default class Chat extends View {
         thread.updatedAt = Date.now();
         this.persist();
         cx.notify();
-        this.flushQueued(cx, ctx);
       }
     });
   }
@@ -3006,11 +2908,6 @@ export default class Chat extends View {
         cx.notify();
         return;
       }
-      if (this.editingQueueId) {
-        this.cancelEditQueued(cx);
-        cx.stop_propagation();
-        return;
-      }
       const ctx = this.currentContext();
       const thread = this.activeThread(ctx);
       const termInfo = this.getTerminalInfo(ctx.terminalId);
@@ -3026,9 +2923,9 @@ export default class Chat extends View {
       }
     }
 
-    // 6. Cmd/Ctrl+Enter: send immediately / steer even while busy (matches t3code alternate dispatch)
+    // 6. Cmd/Ctrl+Enter still sends (every send goes out immediately now).
     if (e.key === "enter" && mod) {
-      this.sendCurrent(cx, null, { immediate: true });
+      this.sendCurrent(cx);
       cx.stop_propagation();
     }
     if (!this.inputFocused && e.key === "v" && mod) {
@@ -4773,44 +4670,12 @@ export default class Chat extends View {
         .child(image(img.preview).max_w(720).max_h(520)));
   }
 
-  renderQueueStrip(t, ctx) {
-    const queue = this.scopeQueue(ctx.scopeKey);
-    if (!queue.length) return null;
-    return v_flex().id("chat-queue-strip").w_full().max_w(780).mb(6).gap(4)
-      .children(queue.map(item => {
-        const editing = this.editingQueueId === item.id;
-        const preview = item.text || `${item.attachments.length} attachment(s)`;
-        return h_flex().id(`chat-queue-item-${item.id}`).w_full().px(10).py(6).gap(8).items_center()
-          .rounded(10).bg(t.surface).border(1).border_color(editing ? t.accent : t.border)
-          .child(div().flex_none().px(6).py(1).rounded(4).bg(alpha(editing ? t.accent : t.working, "22"))
-            .text_size(10.5).font_medium().text_color(editing ? t.accent : t.working).child(editing ? "Editing" : "Queued"))
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(preview))
-          .child(h_flex().id(`chat-queue-edit-${item.id}`).h(22).px(7).flex_none().items_center().rounded(6)
-            .text_size(11).text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("编辑排队消息")
-            .on_click((_e, cx) => this.editQueued(ctx.scopeKey, item.id, cx))
-            .child(svg("mods/workspace-chrome/square-pen.svg").size(11)))
-          .child(h_flex().id(`chat-queue-now-${item.id}`).h(22).px(8).flex_none().items_center().rounded(6)
-            .bg(t.raised).border(1).border_color(t.input).text_size(11).font_medium().text_color(t.foreground)
-            .cursor_pointer().hover(s => s.bg(t.selected))
-            .tooltip("跳过排队，立即发送给当前 Agent")
-            .on_click((_e, cx) => this.sendQueuedNow(ctx.scopeKey, item.id, cx))
-            .child("立即发送"))
-          .child(div().id(`chat-queue-del-${item.id}`).p(3).rounded(5).flex_none().text_color(t.dim)
-            .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("移除排队消息")
-            .on_click((_e, cx) => this.removeQueued(ctx.scopeKey, item.id, cx))
-            .child(svg("mods/workspace-chrome/x.svg").size(11)));
-      }));
-  }
-
   renderComposer(t, ctx, thread, model, permission, running, activePrompt) {
     const atts = this.attachments.map(normalizeAttachment).filter(Boolean);
     const cites = Array.isArray(this.citations) ? this.citations : [];
     const canSend = Boolean(this.draft.trim() || atts.length || cites.length);
     const effortLabel = model.live ? "" : formatEffort(thread.effort);
     const dangerMode = permission.danger;
-    const queueStrip = this.renderQueueStrip(t, ctx);
     const childAlerts = this.renderChildAgentAlerts(t, ctx);
     const promptDock = this.renderTerminalPromptDock(t, ctx, activePrompt);
     const selectionBar = this.renderSelectionBar(t);
@@ -4824,9 +4689,7 @@ export default class Chat extends View {
         : activePrompt.kind === "approval" || activePrompt.kind === "plan-approval" || activePrompt.kind === "trust"
           ? "Type feedback to decline / redirect this request…"
           : "Type your reply to the terminal prompt and press Enter…"
-      : this.editingQueueId
-        ? "Editing queued message — press Enter to save, Esc to cancel"
-        : null;
+      : null;
 
     return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
       .when(childAlerts !== null, el => el.child(childAlerts))
@@ -4838,26 +4701,20 @@ export default class Chat extends View {
       .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread, model.live, model.provider)))
       .when(this.modeOpen, el => el.child(this.renderModePicker(t, thread, permission.live)))
       .when(this.stashOpen, el => el.child(this.renderStashPopover(t, ctx)))
-      .when(queueStrip !== null, el => el.child(queueStrip))
       // Composer card matching t3code
       .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
         .rounded(16).bg(t.surface).border(1)
-        .border_color(this.editingQueueId ? t.accent : this.inputFocused ? t.input : t.border)
+        .border_color(this.inputFocused ? t.input : t.border)
         .on_drop((e, cx) => {
           const paths = Array.isArray(e?.paths) ? e.paths : [];
           if (!paths.length) return;
           cx.stop_propagation();
           this.addAttachmentPaths(paths, cx);
         })
-        // Context prompt hint banner when answering an interactive prompt or editing queued item
+        // Context prompt hint banner when answering an interactive prompt
         .when(Boolean(promptHint), el => el.child(
-          h_flex().items_center().justify_between().gap(8).text_size(11).text_color(this.editingQueueId ? t.accent : t.muted)
+          h_flex().items_center().justify_between().gap(8).text_size(11).text_color(t.muted)
             .child(div().child(promptHint))
-            .when(Boolean(this.editingQueueId), b => b.child(
-              div().id("chat-edit-queue-cancel").text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
-                .on_click((_e, cx) => this.cancelEditQueued(cx))
-                .child("Cancel")
-            ))
         ))
         // Citation / terminal context chips
         .when(cites.length > 0, el => el.child(
@@ -5002,29 +4859,6 @@ export default class Chat extends View {
               .tooltip(this.voiceActive ? "Stop dictation & insert text" : "Voice dictation")
               .on_click((_e, cx) => this.toggleVoiceDictation(cx))
               .child(svg("mods/chat/mic.svg").size(15)))
-            // Editing queued message save button
-            .when(Boolean(this.editingQueueId) && canSend, el => el.child(
-              h_flex().id("chat-save-edit-btn").h(28).px(10).flex_none().items_center().justify_center().rounded(8)
-                .bg(t.accent).text_size(12).font_medium().text_color(t.accent_foreground)
-                .cursor_pointer().hover(s => s.opacity(0.9))
-                .on_click((_e, cx) => this.sendCurrent(cx))
-                .child("Save edit")
-            ))
-            // While running with input: offer 立即发送 + Queued alongside Stop (Persona/t3code parity).
-            .when(!this.editingQueueId && running && canSend, el => el
-              .child(h_flex().id("chat-send-now-btn").h(28).px(10).flex_none().items_center().justify_center().rounded(8)
-                .bg(t.raised).border(1).border_color(t.input)
-                .text_size(12).font_medium().text_color(t.foreground)
-                .cursor_pointer().hover(s => s.bg(t.selected))
-                .tooltip("立即发送到当前运行中的 Agent (Cmd/Ctrl+Enter)")
-                .on_click((_e, cx) => this.sendCurrent(cx, null, { immediate: true }))
-                .child("立即发送"))
-              .child(h_flex().id("chat-queue-btn").h(28).px(10).flex_none().items_center().justify_center().rounded(8)
-                .bg(t.solid).text_size(12).font_medium().text_color(t.solid_foreground)
-                .cursor_pointer().hover(s => s.opacity(0.9))
-                .tooltip("加入队列，本轮结束后自动发送 (Enter)")
-                .on_click((_e, cx) => this.sendCurrent(cx))
-                .child("Queued")))
             // Circular send / stop button (matches Image #1)
             .child(div().id("chat-send-btn").size(30).rounded_full().flex().items_center().justify_center()
               .when(running, el => el.bg(canSend ? t.raised : t.solid)
@@ -5425,9 +5259,6 @@ export default class Chat extends View {
     const workingElapsed = workingSince ? formatDuration(Math.max(1000, Date.now() - workingSince)) : "";
 
     const status = this.liveStatus(ctx, termInfo, activePrompt, workingElapsed);
-    if (!checking() && !running && !activePrompt && this.scopeQueue(ctx.scopeKey).length > 0) {
-      this.flushQueued(cx, ctx, termInfo);
-    }
     if (!checking() && this.trigger?.trigger === "#") {
       this.ensureGitRefs(cx, ctx);
     }

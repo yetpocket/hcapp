@@ -1853,20 +1853,18 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(dialog_tree.contains("接管 Claude Code 会话"), "{dialog_tree}");
     assert!(dialog_tree.contains("hc-android Moshi 移植"), "{dialog_tree}");
 
-    // Chat while working with a draft shows both 立即发送 and Queued, plus queued items above composer.
+    // Chat while working with a draft always sends now: no queue and no
+    // separate "send immediately" button appear above the composer.
     let working_values = fixture(true, props(), updates("current", "current"));
     let working_setup = r#"
         this.draft = "follow up now";
-        const ctx = this.currentContext();
-        this.queuedByScope.set(ctx.scopeKey, [{ id: "q1", text: "after this turn", attachments: [], at: 1700000000000 }]);
     "#;
     let working_tree = describe_with_values(cx, &staged, "mods/chat", working_values, Some(working_setup)).unwrap();
-    assert!(working_tree.contains("chat-send-now-btn"), "{working_tree}");
-    assert!(working_tree.contains("立即发送"), "{working_tree}");
-    assert!(working_tree.contains("chat-queue-btn"), "{working_tree}");
-    assert!(working_tree.contains("Queued"), "{working_tree}");
-    assert!(working_tree.contains("chat-queue-strip"), "{working_tree}");
-    assert!(working_tree.contains("after this turn"), "{working_tree}");
+    assert!(working_tree.contains("chat-send-btn"), "{working_tree}");
+    assert!(!working_tree.contains("chat-send-now-btn"), "{working_tree}");
+    assert!(!working_tree.contains("立即发送"), "{working_tree}");
+    assert!(!working_tree.contains("chat-queue-btn"), "{working_tree}");
+    assert!(!working_tree.contains("chat-queue-strip"), "{working_tree}");
 }
 
 #[gpui::test]

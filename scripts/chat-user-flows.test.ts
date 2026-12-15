@@ -99,37 +99,28 @@ test("a Stop callback retains the owning terminal after focus moves to another t
   expect(h.calls).toEqual([["interrupt", "t1"]]);
 });
 
-test("Enter while the terminal is working queues the turn and auto-sends once idle", async () => {
+test("Enter while the terminal is working sends straight into the running turn", async () => {
   const h = harness();
   h.terminalInfo.get("t1")!.status = "working";
   h.chat.draft = "next task";
   h.chat.attachments = [{ path: "/tmp/notes.txt", isImage: false }];
   h.chat.sendCurrent(h.cx);
   await h.drain();
-  expect(h.calls).toEqual([]);
   expect(h.chat.draft).toBe("");
   expect(h.chat.attachments).toHaveLength(0);
-  expect(h.chat.scopeQueue("terminal:t1")).toHaveLength(1);
-  expect(h.chat.scopeQueue("terminal:t1")[0].text).toBe("next task");
-  expect(h.chat.scopeQueue("terminal:t1")[0].attachments).toHaveLength(1);
-
-  // Once the terminal becomes idle, flushQueued sends the queued turn automatically.
-  h.terminalInfo.get("t1")!.status = "idle";
-  expect(h.chat.flushQueued(h.cx)).toBe(true);
-  await h.drain();
-  expect(h.chat.scopeQueue("terminal:t1")).toHaveLength(0);
-  expect(h.calls).toHaveLength(1);
+  expect(h.calls).toHaveLength(2);
   expect(h.calls[0][0]).toBe("send");
   expect(h.calls[0][2]).toBe("t1");
   expect(h.calls[0][3]).toContain("next task");
   expect(h.calls[0][3]).toContain("[Attached file: /tmp/notes.txt]");
+  expect(h.calls[1]).toEqual(["keys", "t1", "ctrl+enter"]);
 });
 
-test("immediate send while working injects directly into the running terminal without dropping queue", async () => {
+test("sending while working injects directly into the running terminal", async () => {
   const h = harness();
   h.terminalInfo.get("t1")!.status = "working";
   h.chat.draft = "steer now";
-  h.chat.sendCurrent(h.cx, null, { immediate: true });
+  h.chat.sendCurrent(h.cx);
   await h.drain();
   expect(h.chat.draft).toBe("");
   expect(h.calls).toEqual([
@@ -139,7 +130,7 @@ test("immediate send while working injects directly into the running terminal wi
   ]);
 });
 
-test("two rapid submits keep the first in-flight prompt and queue the second", async () => {
+test("two rapid submits both go into the terminal", async () => {
   const sent = deferred<any>();
   const calls: string[][] = [];
   const h = harness({ hc: async (args: string[]) => { calls.push(args); return sent.promise; } });
@@ -148,10 +139,9 @@ test("two rapid submits keep the first in-flight prompt and queue the second", a
   const pending = h.chat.termSync.get("t1").pendingPrompt;
   h.chat.draft = "second task";
   h.chat.sendCurrent(h.cx);
-  expect(calls).toHaveLength(1);
+  expect(calls.filter(c => c[0] === "send")).toHaveLength(2);
   expect(h.chat.termSync.get("t1").pendingPrompt).toBe(pending);
   expect(h.chat.draft).toBe("");
-  expect(h.chat.scopeQueue("terminal:t1").map((q: any) => q.text)).toEqual(["second task"]);
   sent.resolve({ code: 0, stdout: "", stderr: "" });
   await h.drain();
 });
