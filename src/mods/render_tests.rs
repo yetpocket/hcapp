@@ -403,23 +403,33 @@ fn changes_retries_when_the_files_copy_owning_its_git_scan_closes_or_reloads(cx:
             let reads = preview_reads.clone();
             let mut values = fixture(true, Value::Null, updates("current", "current"));
             values.insert("focused".into(), Value::Null);
+            // Standalone layout (no center diff stack) exercises inline preview recovery.
+            values.insert("layout".into(), json!({"root": {"id": "standalone", "type": "block"}}));
             let herdr = module(values, Rc::new(RefCell::new(Calls::default())))
                 .async_function("exec", move |a| {
                     let args = strings(a.get(1));
-                    let (output, blocked) = if a.string(0)? == "sh" {
-                        ("f\0recovered.txt\0", false)
+                    let (code, output, blocked) = if a.string(0)? == "sh" {
+                        (0, "f\0recovered.txt\0", false)
                     } else if args.iter().any(|arg| arg == "--show-toplevel") {
-                        ("/fixture/project\n", false)
-                    } else {
-                        assert!(args.iter().any(|arg| arg == "status"), "{args:?}");
+                        (0, "/fixture/project\n", false)
+                    } else if args.iter().any(|arg| arg == "status") {
                         calls.set(calls.get() + 1);
-                        ("?? recovered.txt\0", started && calls.get() == 1)
+                        (0, "?? recovered.txt\0", started && calls.get() == 1)
+                    } else {
+                        assert!(
+                            args.iter().any(|arg| matches!(
+                                arg.as_str(),
+                                "symbolic-ref" | "rev-parse" | "rev-list" | "log" | "for-each-ref" | "config" | "remote"
+                            )),
+                            "{args:?}"
+                        );
+                        (1, "", false)
                     };
                     Ok(async move {
                         if blocked {
                             std::future::pending().await
                         } else {
-                            Ok(to_host(&json!({"code":0,"stdout":output,"stderr":""})))
+                            Ok(to_host(&json!({"code":code,"stdout":output,"stderr":""})))
                         }
                     })
                 })
@@ -485,6 +495,323 @@ fn changes_retries_when_the_files_copy_owning_its_git_scan_closes_or_reloads(cx:
             visual.update(|window, _| window.remove_window());
         }
     }
+}
+
+#[gpui::test]
+fn changes_renders_source_control_groups_tree_graph_and_popovers(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View } from "gpui-kit";
+import { nextCommand, setShared } from "herdr";
+import Changes from "./mods/changes/main.js";
+export default class extends View {
+  init(props, cx) {
+    this.view = new Changes();
+    this.view.init(props, cx);
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "tree") this.view.toggleViewMode(cx);
+        else if (cmd === "branch") this.view.openBranchPopover(cx);
+        else if (cmd === "commit-menu") { this.view.popover = { kind: "commit" }; cx.notify(); }
+        else if (cmd === "more-menu") { this.view.popover = { kind: "more" }; cx.notify(); }
+        else if (cmd === "confirm") this.view.confirmDiscardAll(cx);
+        else if (cmd === "open-file") { this.view.confirmState = null; this.view.popover = null; this.view.openFileDiff("changes", "src/both.rs", cx); }
+        else if (cmd === "expand") this.view.toggleCommit("def4567890123", cx);
+        else if (cmd === "file-tree") { this.view.commitFileLayout = "tree"; cx.notify(); }
+        else if (cmd === "merges") this.view.toggleMergeCommits(cx);
+        else if (cmd === "group-diff") this.view.viewGroupDiff("changes", cx);
+        else if (cmd === "hover") this.view.setHoveredRow("changes:src/both.rs", true, cx);
+        else if (cmd === "multi-repo") {
+          this.view.repos.push({ root: "/fixture/other", name: "other", branch: "dev", dirty: 1 });
+          this.view.visibleRepos.add("/fixture/other");
+          this.view.repoSnapshots.set("/fixture/other", {
+            groups: { merge: [], staged: [], changes: [{ path: "other.txt", status: "M", add: 1, del: 0 }] },
+            files: [], hasHead: true,
+          });
+          this.view.ensureExtraComposer(this.view.sourceFor("/fixture/other"));
+          cx.notify();
+        }
+        else if (cmd === "noop") { setShared("debug.tick", Date.now()); cx.notify(); }
+      }
+    });
+  }
+  render(cx) { return this.view.render(cx); }
+}
+"#).unwrap();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<String>();
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    values.insert("focused".into(), Value::Null);
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let rx_for_mod = cmd_rx.clone();
+    let herdr = module(values, calls.clone())
+        .async_function("nextCommand", move |_| {
+            let rx = rx_for_mod.clone();
+            Ok(async move {
+                match rx.recv().await {
+                    Ok(cmd) => Ok(cmd.into()),
+                    Err(_) => std::future::pending().await,
+                }
+            })
+        })
+        .async_function("exec", move |a| {
+            let args = strings(a.get(1));
+            let (code, output) = if args.iter().any(|arg| arg == "--show-toplevel") {
+                (0, "/fixture/project\n".to_string())
+            } else if args.iter().any(|arg| arg == "status") {
+                (0, "M  src/staged.rs\0MM src/both.rs\0 M src/dirty.rs\0?? src/new.rs\0UU src/conflict.rs\0".to_string())
+            } else if args.iter().any(|arg| arg == "symbolic-ref") {
+                (0, "feat/scm\n".to_string())
+            } else if args.iter().any(|arg| arg == "rev-parse") && args.iter().any(|arg| arg == "@{u}") {
+                (0, "origin/feat/scm\n".to_string())
+            } else if args.iter().any(|arg| arg == "rev-parse") && args.iter().any(|arg| arg == "HEAD") {
+                (0, "abc1234\n".to_string())
+            } else if args.iter().any(|arg| arg == "rev-parse") {
+                (1, String::new())
+            } else if args.iter().any(|arg| arg == "rev-list") && args.iter().any(|arg| arg == "--count") {
+                (0, "1\t2\n".to_string())
+            } else if args.iter().any(|arg| arg == "rev-list") {
+                (0, "abc1234567890\n".to_string())
+            } else if args.iter().any(|arg| arg == "log") {
+                (0, "abc1234567890\x1fabc1234\x1fparent1\x1fHEAD -> feat/scm, origin/feat/scm\x1fAlice\x1f5m ago\x1ffeat: source control\x1edef4567890123\x1fdef4567\x1fp1 p2\x1f\x1fBob\x1f6m ago\x1fmerge topic\x1e".to_string())
+            } else if args.iter().any(|arg| arg == "diff-tree") && args.iter().any(|arg| arg == "--numstat") {
+                (0, "3\t1\tsrc/both.rs\0".to_string())
+            } else if args.iter().any(|arg| arg == "diff-tree") {
+                (0, "M\0src/both.rs\0".to_string())
+            } else if args.iter().any(|arg| arg == "for-each-ref") {
+                (0, "refs/heads/feat/scm\x1ffeat/scm\x1f*\x1forigin/feat/scm\x1f[ahead 2, behind 1]\x1fabc1234\x1ffeat\nrefs/heads/main\x1fmain\x1f \x1forigin/main\x1f\x1fdef5678\x1finit\n".to_string())
+            } else if args.iter().any(|arg| arg == "diff") && args.iter().any(|arg| arg == "--numstat") {
+                (0, "3\t1\tsrc/both.rs\02\t0\tsrc/dirty.rs\0".to_string())
+            } else if args.iter().any(|arg| arg == "diff") {
+                (0, "diff --git a/src/both.rs b/src/both.rs\n--- a/src/both.rs\n+++ b/src/both.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n".to_string())
+            } else {
+                (0, String::new())
+            };
+            Ok(async move {
+                Ok(to_host(&json!({"code": code, "stdout": output, "stderr": ""})))
+            })
+        })
+        .async_function("readTextFile", |_| Ok(std::future::ready(Ok("hello\n".into()))));
+    herdr_shell::policy::set_default(Policy::new().with_host_module(herdr).unwrap());
+
+    let window = cx.add_window(|_, _| Empty);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let changes = visual.update(|window, cx| {
+        let root = runtime.try_load(staged.0.clone(), window, cx).unwrap();
+        let view: gpui::Entity<herdr_shell::ScriptView> = root.read(cx).content().clone().downcast().unwrap();
+        window.replace_root(cx, |_, _| RootedView(root));
+        view
+    });
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+
+    let draw = |visual: &mut gpui::VisualTestContext| {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| changes.read(cx).snapshot().unwrap().debug_tree())
+    };
+
+    // Let the folder, repository discovery and metadata loads land before asserting.
+    let mut tree = String::new();
+    for _ in 0..20 {
+        tree = draw(&mut visual);
+        if tree.contains("feat/scm") && tree.contains("Repositories") { break; }
+        cmd_tx.try_send("noop".into()).unwrap();
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(100));
+    }
+    assert!(tree.contains("Merge Changes"), "{tree}");
+    assert!(tree.contains("Staged Changes"), "{tree}");
+    assert!(tree.contains("Changes"), "{tree}");
+
+    for (cmd, expected) in [
+        ("tree", "src"),
+        ("branch", "LOCAL BRANCHES"),
+        ("commit-menu", "Undo Last Commit"),
+        ("more-menu", "PULL, PUSH & SYNC"),
+        ("confirm", "Discard Changes"),
+        ("hover", "scm-stage-src/both.rs"),
+        ("multi-repo", "other.txt"),
+    ] {
+        cmd_tx.try_send(cmd.into()).unwrap();
+        visual.run_until_parked();
+        draw(&mut visual);
+        visual.run_until_parked();
+        let snap = draw(&mut visual);
+        assert!(snap.contains(expected), "cmd={cmd} missing {expected}:\n{snap}");
+    }
+
+    let tree = draw(&mut visual);
+    assert!(tree.contains("feat/scm"), "{tree}");
+    assert!(tree.contains("↓1↑2"), "{tree}");
+    assert!(tree.contains("Commits"), "{tree}");
+    assert!(tree.contains("feat: source control"), "{tree}");
+    assert!(tree.contains("merge topic"), "{tree}");
+    assert!(tree.contains("path stroke"), "no commit graph: {tree}");
+
+    // Expanding a commit shows its parents, stats, and files (as a tree on request).
+    cmd_tx.try_send("expand".into()).unwrap();
+    visual.run_until_parked();
+    let snap = draw(&mut visual);
+    assert!(snap.contains("Parents: p1 p2"), "{snap}");
+    assert!(snap.contains("1 file · +3 −1"), "{snap}");
+    assert!(snap.contains("both.rs"), "{snap}");
+    cmd_tx.try_send("file-tree".into()).unwrap();
+    visual.run_until_parked();
+    let snap = draw(&mut visual);
+    assert!(snap.contains("scm-cdir-"), "{snap}");
+
+    // Hide merge commits drops the merge row and its graph lane.
+    cmd_tx.try_send("merges".into()).unwrap();
+    visual.run_until_parked();
+    let snap = draw(&mut visual);
+    assert!(!snap.contains("merge topic"), "{snap}");
+
+    // "View Changes" steps through the group's files in one diff tab.
+    cmd_tx.try_send("group-diff".into()).unwrap();
+    visual.run_until_parked();
+    let recorded = calls.borrow();
+    let multi = &recorded.shared.get("changes.diff").and_then(|v| v.get("multi")).cloned().unwrap_or(Value::Null);
+    assert_eq!(multi.get("group").and_then(Value::as_str), Some("changes"), "{multi:?}");
+    assert!(multi.get("entries").and_then(Value::as_array).is_some_and(|e| e.len() >= 2), "{multi:?}");
+    drop(recorded);
+
+    // Clicking a file in the default layout opens the diff in its own tab.
+    cmd_tx.try_send("open-file".into()).unwrap();
+    visual.run_until_parked();
+    let recorded = calls.borrow();
+    assert!(
+        recorded.effects.iter().any(|(name, args)| name == "run"
+            && args.first().and_then(|v| v.as_str()) == Some("tab.new")
+            && args.get(1) == Some(&json!({"name": "Changes", "mod": "changes", "props": {"role": "diff", "tab": true}}))),
+        "expected tab.new to open the diff tab, got {:?}",
+        recorded.effects
+    );
+    assert_eq!(
+        recorded.shared.get("changes.diff").and_then(|v| v.get("path")).and_then(|v| v.as_str()),
+        Some("src/both.rs")
+    );
+    drop(recorded);
+
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn changes_center_diff_renders_split_and_inline_modes_in_gpui(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View } from "gpui-kit";
+import { nextCommand, setShared } from "herdr";
+import Changes from "./mods/changes/main.js";
+export default class extends View {
+  init(_props, cx) {
+    setShared("changes.diff", {
+      root: "/fixture/project",
+      on: null,
+      kind: "changes",
+      path: "src/app.ts",
+      fresh: false,
+      binary: false,
+      hasBoth: true,
+      hasHead: true,
+      rev: 1,
+      multi: {
+        group: "changes",
+        entries: [
+          { kind: "changes", path: "src/app.ts", fresh: false, binary: false },
+          { kind: "changes", path: "src/other.ts", fresh: false, binary: false },
+        ],
+        index: 0,
+      },
+    });
+    this.view = new Changes();
+    this.view.init({ role: "diff" }, cx);
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "inline") this.view._diffView.setLayoutMode("inline", cx);
+        else if (cmd === "split") this.view._diffView.setLayoutMode("split", cx);
+        else if (cmd === "hunk-menu") this.view._diffView.openHunkMenu(0, "changes", cx);
+        else if (cmd === "confirm-discard") this.view._diffView.confirmDiscardFile(cx);
+        else if (cmd === "next-file") this.view._diffView.stepFile(1, cx);
+      }
+    });
+  }
+  render(cx) { return this.view.render(cx); }
+}
+"#).unwrap();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<String>();
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    values.insert("focused".into(), Value::Null);
+    let rx_for_mod = cmd_rx.clone();
+    let herdr = module(values, Rc::new(RefCell::new(Calls::default())))
+        .async_function("nextCommand", move |_| {
+            let rx = rx_for_mod.clone();
+            Ok(async move {
+                match rx.recv().await {
+                    Ok(cmd) => Ok(cmd.into()),
+                    Err(_) => std::future::pending().await,
+                }
+            })
+        })
+        .async_function("exec", move |_| {
+            let diff = "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,4 @@\n line1\n-oldLine\n+newLineA\n+newLineB\n line3\n";
+            Ok(async move {
+                Ok(to_host(&json!({"code": 0, "stdout": diff, "stderr": ""})))
+            })
+        });
+    herdr_shell::policy::set_default(Policy::new().with_host_module(herdr).unwrap());
+
+    let window = cx.add_window(|_, _| Empty);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let diff_view = visual.update(|window, cx| {
+        let root = runtime.try_load(staged.0.clone(), window, cx).unwrap();
+        let view: gpui::Entity<herdr_shell::ScriptView> = root.read(cx).content().clone().downcast().unwrap();
+        window.replace_root(cx, |_, _| RootedView(root));
+        view
+    });
+    visual.run_until_parked();
+
+    let draw = |visual: &mut gpui::VisualTestContext| {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            diff_view.read(cx).snapshot().unwrap().debug_tree()
+        })
+    };
+
+    // Default Split (Side-by-Side) view renders column headers, file breadcrumb, and both controls
+    let split_tree = draw(&mut visual);
+    assert!(split_tree.contains("Working Tree"), "{split_tree}");
+    assert!(split_tree.contains("app.ts"), "{split_tree}");
+    assert!(split_tree.contains("Index"), "{split_tree}");
+    assert!(split_tree.contains("Split"), "{split_tree}");
+    assert!(split_tree.contains("Inline"), "{split_tree}");
+    assert!(split_tree.contains("Staged"), "{split_tree}");
+    assert!(split_tree.contains("1/2"), "{split_tree}");
+
+    for (cmd, expected) in [
+        ("inline", "Inline"),
+        ("split", "Index"),
+        ("hunk-menu", "Revert Hunk"),
+        ("confirm-discard", "Discard Changes"),
+        ("next-file", "2/2"),
+    ] {
+        cmd_tx.try_send(cmd.into()).unwrap();
+        visual.run_until_parked();
+        let snap = draw(&mut visual);
+        assert!(snap.contains(expected), "cmd={cmd} missing {expected}:\n{snap}");
+    }
+
+    visual.update(|window, _| window.remove_window());
 }
 
 #[gpui::test]
@@ -971,7 +1298,7 @@ export default class extends View {
 }
 
 #[gpui::test]
-fn chat_raw_blocked_prompt_quick_keys_are_clickable_and_never_occluded(cx: &mut TestAppContext) {
+fn chat_raw_blocked_prompt_uses_live_terminal_bar_controls(cx: &mut TestAppContext) {
     use gpui::{VisualTestContext, point, px};
 
     cx.update(herdr_shell::init);
@@ -986,9 +1313,8 @@ export default class extends View {
     this.chat = new Chat();
     this.chat.init(props, cx);
     this.clicked = [];
-    this.chat.respondToTerminalPrompt = (_cx, _prompt, response) => {
-      this.clicked.push(response.key ?? response.type);
-    };
+    this.chat.toggleChatTerminal = () => { this.clicked.push("toggle-drawer"); };
+    this.chat.openFullTerminal = () => { this.clicked.push("full-terminal"); };
     const sync = this.chat.ensureTermSync("t1");
     sync.hasLoaded = true;
     sync.rawScreen = Array.from({ length: 30 }, (_, i) => `Custom TUI line ${i + 1} with lots of text`).join("\n");
@@ -997,7 +1323,7 @@ export default class extends View {
     const t = theme();
     const ctx = this.chat.currentContext();
     const prompt = this.chat.activeTerminalPrompt(ctx, { address: "t1", state: "live", status: "blocked" });
-    return v_flex().w(680).h(420).p(12)
+    return v_flex().w(680).h(120).p(12)
       .child(this.chat.renderTerminalPromptDock(t, ctx, prompt))
       .child(div().id("click-probe").h(20).child(`clicked:${this.clicked.join(",")}`));
   }
@@ -1005,6 +1331,22 @@ export default class extends View {
 "#).unwrap();
     let mut values = fixture(true, Value::Null, updates("current", "current"));
     values.insert("checking".into(), json!(true));
+    values.insert("layout".into(), json!({
+        "id": "work-mode",
+        "type": "stack",
+        "active": "chat",
+        "children": [
+            {
+                "id": "chat",
+                "type": "column",
+                "children": [
+                    { "id": "chat-view", "type": "block", "content": { "mod": "chat" } },
+                    { "id": "chat-terminal", "type": "block", "hidden": true, "content": { "tab": "active" } }
+                ]
+            },
+            { "id": "main", "type": "block", "content": { "tab": "active" } }
+        ]
+    }));
     values.insert("terminals".into(), json!([{
         "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
     }]));
@@ -1018,10 +1360,9 @@ export default class extends View {
 
     context.update(|window, cx| window.draw(cx).clear(cx));
 
-    // Layout geometry: outer p(12), header ~34px, body p(12) + title ~20px + gap(8) + h(150) excerpt + gap(8) = y ~244..270.
-    // Click across the quick-key row (Enter is at x~48, Yes (y) at x~105) to confirm clicks reach buttons rather than TextView!
-    for x in [48., 105.] {
-        context.simulate_click(point(px(x), px(256.)), gpui::Modifiers::default());
+    // Single-row banner at outer p(12), h~40 => y~32; Show terminal (~x=485) and Full terminal (~x=585).
+    for x in [485., 585.] {
+        context.simulate_click(point(px(x), px(32.)), gpui::Modifiers::default());
         context.update(|window, cx| window.draw(cx).clear(cx));
     }
     context.update(|_, cx| view.update(cx, |view, cx| { view.invalidate(); cx.notify(); }));
@@ -1030,7 +1371,7 @@ export default class extends View {
         view.read(cx).snapshot().unwrap().debug_tree()
     });
     let probe = tree.lines().find(|l| l.contains("clicked:")).unwrap();
-    assert!(probe.contains("enter") && probe.contains("y"), "expected Enter and Yes(y) clicks to land unoccluded, got {probe}");
+    assert!(probe.contains("toggle-drawer") && probe.contains("full-terminal"), "expected Show terminal and Full terminal clicks to land, got {probe}");
 }
 
 /// A mod's localStorage write lands on the executor; one that lands after the
@@ -2028,7 +2369,7 @@ fn chat_renders_interactive_terminal_approval_ask_question_and_child_alerts(cx: 
     assert!(ask_tree.contains("prompt-q-opt-1"), "{ask_tree}");
     assert!(ask_tree.contains("Next question"), "{ask_tree}");
 
-    // 3. Raw blocked fallback with a long excerpt strictly clips scroll container above quick-key buttons
+    // 3. Raw blocked fallback renders a compact live-terminal bar instead of a clipped static text dump + virtual key buttons
     let mut raw_values = fixture(true, props(), updates("current", "current"));
     raw_values.insert("terminals".into(), json!([{
         "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
@@ -2039,9 +2380,9 @@ fn chat_renders_interactive_terminal_approval_ask_question_and_child_alerts(cx: 
         sync.rawScreen = Array.from({ length: 30 }, (_, i) => `Custom TUI line ${i + 1}`).join("\n");
     "#;
     let raw_tree = describe_with_values(cx, &staged, "mods/chat", raw_values, Some(raw_setup)).unwrap();
-    assert!(raw_tree.contains("prompt-raw-scroll"), "{raw_tree}");
-    assert!(raw_tree.contains(".h[Number(150.0)]") && raw_tree.contains(".overflow_hidden"), "{raw_tree}");
-    assert!(raw_tree.contains("prompt-key-y") && raw_tree.contains("prompt-key-enter"), "{raw_tree}");
+    assert!(raw_tree.contains("chat-terminal-prompt"), "{raw_tree}");
+    assert!(raw_tree.contains("chat-prompt-open-term") && raw_tree.contains("chat-prompt-dismiss"), "{raw_tree}");
+    assert!(!raw_tree.contains("prompt-raw-scroll") && !raw_tree.contains("prompt-key-enter"), "{raw_tree}");
 }
 
 #[gpui::test]

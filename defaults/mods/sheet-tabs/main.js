@@ -209,7 +209,7 @@ export default class Tabs extends View {
     // A full-screen program that paints its own background (black, say) fills the sheet under the
     // active tab: the tab takes that color too, so it still reads as part of the sheet.
     const onSheet = allPanes.filter(p => p.tab === selected);
-    const sheetColor = inChat
+    const sheetColor = (inChat || workMode === "diff")
       ? null
       : (onSheet.find(p => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
     const sheetInk = sheetColor && inkOn(sheetColor);

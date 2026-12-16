@@ -5,7 +5,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
 import {
-  spaces, panes, terminals, agents, focused, home, appHome, checking, theme, settings, window, run, exec, hc,
+  spaces, panes, terminals, agents, focused, home, appHome, checking, theme, settings, window, layout, run, exec, hc,
   shared, setShared, openOverlay,
   readTextFile, writeTextFile, terminalRows, knownAgents, pickFiles, pasteClipboard, stageImage,
   streamStart, streamNext, streamStop,
@@ -24,7 +24,7 @@ import {
 } from "./terminal-sync.js";
 import {
   rowsToPlainText, parseTerminalScreenPrompt, extractTerminalScreenError,
-  mergeTerminalPrompt, buildTerminalPromptResponseActions,
+  mergeTerminalPrompt, buildTerminalPromptResponseActions, lastMeaningfulTerminalLine,
 } from "./terminal-prompt.js";
 import {
   BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
@@ -125,6 +125,18 @@ function alpha(hex, aa) {
   if (hex.length === 7) return hex + aa;
   if (hex.length === 9) return hex.slice(0, 7) + aa;
   return hex;
+}
+
+function findLayoutNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  if (Array.isArray(node.children)) {
+    for (const c of node.children) {
+      const hit = findLayoutNode(c, id);
+      if (hit) return hit;
+    }
+  }
+  return null;
 }
 
 function providerIcon(info, size, color) {
@@ -246,6 +258,11 @@ export default class Chat extends View {
     this.artifactSourceView = new Set(); // key -> show raw source
     this.mermaidPngCache = new Map(); // key -> staged preview path
 
+    // Embedded live terminal drawer (`chat-terminal` in main.json).
+    this.chatTerminalAutoOpened = false;
+    this.chatTerminalAutoKey = null;
+    this.dismissedRawPromptKeys = new Set();
+
     this.input = TextareaState.new({
       placeholder: "Ask anything. @ files, $ skills, / commands, # git",
       value: "",
@@ -264,7 +281,10 @@ export default class Chat extends View {
     this.input.on("paste_other", (_e, cx) => {
       this.pasteFromClipboard(cx);
     });
-    this.input.on("submit", (_e, cx) => {
+    this.input.on("submit", (e, cx) => {
+      // Shift+Enter inserts a newline; the multi-line input still reports it as
+      // a submit, so don't send the draft (or accept a menu item) for it.
+      if (e?.shift) return;
       const items = this.currentMenuItems();
       if (this.trigger && items.length > 0) {
         const picked = items[Math.min(this.menuIndex, items.length - 1)];
@@ -638,6 +658,106 @@ export default class Chat extends View {
     if (sync?.activePrompt) return false;
     if (sync?.pendingPrompt) return true;
     return status === "working";
+  }
+
+  layoutRoot() {
+    if (typeof layout !== "function") return null;
+    try {
+      const l = layout();
+      return l?.root ?? l ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  chatTerminalNode() {
+    return findLayoutNode(this.layoutRoot(), "chat-terminal");
+  }
+
+  isChatTerminalOpen() {
+    const node = this.chatTerminalNode();
+    return Boolean(node && !node.hidden);
+  }
+
+  openFullTerminal() {
+    run("layout.select", { stack: "work-mode", child: "main" });
+    if (typeof setShared === "function") setShared("work.mode", "main");
+  }
+
+  openChatTerminal(terminalId, { auto = false, focus = true } = {}) {
+    if (!this.chatTerminalNode()) {
+      this.openFullTerminal();
+      return;
+    }
+    this.chatTerminalAutoOpened = Boolean(auto);
+    if (!auto) this.chatTerminalAutoKey = null;
+    run("layout.show", { id: "chat-terminal" });
+    if (focus && terminalId) {
+      run("pane.focus", { terminal: terminalId });
+    }
+  }
+
+  closeChatTerminal({ focusInput = true } = {}) {
+    this.chatTerminalAutoOpened = false;
+    this.chatTerminalAutoKey = null;
+    if (this.chatTerminalNode()) {
+      run("layout.hide", { id: "chat-terminal" });
+    }
+    if (focusInput) {
+      try { this.input?.focus(); } catch {}
+    }
+  }
+
+  toggleChatTerminal(ctx, activePrompt = null) {
+    if (!this.chatTerminalNode()) {
+      this.openFullTerminal();
+      return;
+    }
+    if (this.isChatTerminalOpen()) {
+      if (activePrompt?.kind === "raw-blocked" && ctx?.terminalId) {
+        this.dismissedRawPromptKeys.add(`${ctx.terminalId}:${activePrompt.id}`);
+      }
+      this.closeChatTerminal({ focusInput: true });
+    } else {
+      if (activePrompt?.kind === "raw-blocked" && ctx?.terminalId) {
+        this.dismissedRawPromptKeys.delete(`${ctx.terminalId}:${activePrompt.id}`);
+      }
+      this.openChatTerminal(ctx?.terminalId, { auto: false, focus: true });
+    }
+  }
+
+  syncAutoChatTerminal(ctx, activePrompt) {
+    if (checking()) return;
+    const root = this.layoutRoot();
+    const node = findLayoutNode(root, "chat-terminal");
+    if (!node) return;
+    const workMode = findLayoutNode(root, "work-mode");
+    if (workMode && workMode.active && workMode.active !== "chat") return;
+
+    const isOpen = !node.hidden;
+    if (activePrompt?.kind === "raw-blocked" && ctx?.terminalId) {
+      const key = `${ctx.terminalId}:${activePrompt.id}`;
+      if (!this.dismissedRawPromptKeys.has(key)) {
+        if (!isOpen && this.chatTerminalAutoKey !== key) {
+          this.chatTerminalAutoOpened = true;
+          this.chatTerminalAutoKey = key;
+          run("layout.show", { id: "chat-terminal" });
+          run("pane.focus", { terminal: ctx.terminalId });
+        } else if (isOpen && this.chatTerminalAutoOpened && this.chatTerminalAutoKey !== key) {
+          this.chatTerminalAutoKey = key;
+        }
+      }
+      return;
+    }
+
+    if (this.chatTerminalAutoOpened) {
+      this.chatTerminalAutoOpened = false;
+      this.chatTerminalAutoKey = null;
+      if (isOpen) {
+        run("layout.hide", { id: "chat-terminal" });
+        try { this.input?.focus(); } catch {}
+      }
+    }
   }
 
   readLiveTerminalRows(terminalId) {
@@ -2156,7 +2276,7 @@ export default class Chat extends View {
       return;
     }
     if (cmdId === "terminal") {
-      run("layout.select", { stack: "work-mode", child: "main" });
+      this.openFullTerminal();
       return;
     }
     if (cmdId === "help") {
@@ -2360,13 +2480,14 @@ export default class Chat extends View {
       }
     }
 
-    // When the linked terminal is actively waiting on an interactive prompt (approval,
-    // AskUserQuestion, ExitPlanMode, confirm, or blocked CLI), route the composer's
-    // submitted text directly as the answer/feedback for that prompt!
+    // When the linked terminal is actively waiting on a structured interactive prompt
+    // (approval, AskUserQuestion, ExitPlanMode, trust, confirm, secret), route the composer's
+    // submitted text directly as the answer/feedback. For unstructured raw-blocked states,
+    // the user interacts directly with the live terminal drawer instead of hijacking Chat.
     if (overridePrompt === null && ctx.terminalId && !files.length) {
       const termInfo = this.getTerminalInfo(ctx.terminalId);
       const activePrompt = this.activeTerminalPrompt(ctx, termInfo);
-      if (activePrompt) {
+      if (activePrompt && activePrompt.kind !== "raw-blocked") {
         if (activePrompt.kind === "question" && Array.isArray(activePrompt.questions) && activePrompt.questions.length) {
           this.submitQuestionAnswers(activePrompt, cx);
           return;
@@ -2912,7 +3033,7 @@ export default class Chat extends View {
       const thread = this.activeThread(ctx);
       const termInfo = this.getTerminalInfo(ctx.terminalId);
       const prompt = this.activeTerminalPrompt(ctx, termInfo);
-      if (prompt && prompt.allowCancel) {
+      if (prompt && prompt.kind !== "raw-blocked" && prompt.allowCancel) {
         this.respondToTerminalPrompt(cx, prompt, { type: "cancel" });
         cx.stop_propagation();
         return;
@@ -2977,7 +3098,9 @@ export default class Chat extends View {
     return Array.isArray(list) ? list : [];
   }
 
-  renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, loading, status, contextMeter, todos, cx) {
+  renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, loading, status, contextMeter, todos, activePrompt, cx) {
+    const termDrawerAvailable = Boolean(ctx.terminalId && this.chatTerminalNode());
+    const termDrawerOpen = termDrawerAvailable && this.isChatTerminalOpen();
     const iconBtn = (id, icon, tip, active, onClick) =>
       div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .when(active, el => el.bg(t.selected).text_color(t.foreground))
@@ -3053,6 +3176,18 @@ export default class Chat extends View {
             .child(`${doneTodos}/${todos.length}`)
         ))
         .when(status !== null, el => el.child(this.renderStatusPill(t, status)))
+        .when(termDrawerAvailable, el => el.child(
+          iconBtn(
+            "chat-terminal-toggle-btn",
+            "mods/chat/terminal.svg",
+            termDrawerOpen ? "Hide live terminal drawer" : "Show live terminal drawer",
+            termDrawerOpen,
+            (_e, cx) => {
+              this.toggleChatTerminal(ctx, activePrompt);
+              cx.notify();
+            },
+          )
+        ))
         .when(hasMessages, el => el.child(
           iconBtn("chat-find-btn", "mods/workspace-chrome/search.svg", "Find in thread (Cmd/Ctrl+F)", this.findOpen, (_e, cx) => {
             if (this.findOpen) this.closeFindBar(cx);
@@ -3195,7 +3330,7 @@ export default class Chat extends View {
               .when(Boolean(ctx.terminalId), el => el.child(
                 h_flex().id("detail-open-term").h(22).px(8).gap(4).items_center().rounded(6).cursor_pointer()
                   .bg(t.raised).text_size(11).text_color(t.foreground).hover(s => s.bg(t.selected))
-                  .on_click(() => run("layout.select", { stack: "work-mode", child: "main" }))
+                  .on_click(() => this.openFullTerminal())
                   .child(svg("mods/chat/terminal.svg").size(11))
                   .child("Terminal")
               )))));
@@ -3784,23 +3919,29 @@ export default class Chat extends View {
       "Check git status and recent changes",
       "Find potential bugs in the latest diff",
     ];
-    const previewLines = screenPreview
-      ? screenPreview.split("\n").filter(l => l.trim().length > 0).slice(-28).join("\n")
-      : "";
+    const hasDrawer = Boolean(this.chatTerminalNode());
+    const drawerOpen = this.isChatTerminalOpen();
+    const summaryLine = screenPreview ? lastMeaningfulTerminalLine(screenPreview) : "";
     return v_flex().flex_1().w_full().max_w(780).items_center().justify_center().py(32).gap(14)
-      .when(Boolean(previewLines), el => el.child(
-        v_flex().w_full().p(12).gap(6).rounded(12).bg(t.surface).border(1).border_color(t.border)
-          .child(h_flex().items_center().justify_between().text_size(11).text_color(t.dim)
-            .child(h_flex().gap(6).items_center()
-              .child(svg("mods/chat/terminal.svg").size(12))
-              .child("Terminal output"))
-            .child(h_flex().gap(8).items_center()
-              .child(this.copyButton(t, "empty-term", previewLines, "Copy output"))
-              .child(div().id("chat-open-term").text_color(t.accent).cursor_pointer()
-                .on_click(() => run("layout.select", { stack: "work-mode", child: "main" }))
-                .child("Open terminal"))))
-          .child(div().w_full().text_size(12).text_color(t.muted)
-            .child(TextView.html("empty-term-preview", preTextHtml(previewLines)).selectable(true).on_selection_change(s => this.trackSelection(s))))
+      .when(Boolean(summaryLine && !drawerOpen), el => el.child(
+        h_flex().id("chat-empty-term-bar").w_full().max_w(640).px(12).py(8).gap(10).items_center()
+          .rounded(10).bg(t.surface).border(1).border_color(t.border)
+          .child(svg("mods/chat/terminal.svg").size(13).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(summaryLine))
+          .when(hasDrawer, d => d.child(
+            h_flex().id("chat-empty-show-term").h(24).px(9).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+              .bg(t.raised).border(1).border_color(t.input).text_size(11.5).font_medium().text_color(t.foreground)
+              .hover(s => s.bg(t.selected))
+              .on_click((_e, cx) => {
+                this.openChatTerminal(ctx.terminalId, { auto: false, focus: true });
+                cx.notify();
+              })
+              .child("Live terminal")
+          ))
+          .child(h_flex().id("chat-open-term").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer()
+            .text_size(11.5).text_color(t.accent).hover(s => s.bg(t.hover))
+            .on_click(() => this.openFullTerminal())
+            .child("Full terminal"))
       ))
       .child(div().size(38).rounded(12).bg(t.raised).border(1).border_color(t.border).flex().items_center().justify_center()
         .child(svg("mods/chat/chat.svg").size(18).text_color(t.muted)))
@@ -4065,10 +4206,62 @@ export default class Chat extends View {
 
   renderTerminalPromptDock(t, ctx, prompt) {
     if (!prompt) return null;
+    const isRaw = prompt.kind === "raw-blocked";
+    const hasDrawer = Boolean(this.chatTerminalNode());
+    const drawerOpen = this.isChatTerminalOpen();
+
+    // Unstructured terminal prompts use the real interactive live terminal drawer
+    // instead of a static text screenshot and virtual arrow/enter buttons.
+    if (isRaw) {
+      const rawKey = ctx?.terminalId ? `${ctx.terminalId}:${prompt.id}` : null;
+      if (rawKey && this.dismissedRawPromptKeys.has(rawKey)) return null;
+      const hint = hasDrawer
+        ? (drawerOpen ? "Use the live terminal below" : "Open the live terminal to reply")
+        : "Switch to Terminal to reply";
+      return h_flex().id("chat-terminal-prompt").w_full().max_w(780).mb(8).px(12).py(7).gap(8).items_center()
+        .rounded(10).bg(alpha(t.blocked, "12")).border(1).border_color(alpha(t.blocked, "55"))
+        .child(svg("mods/chat/terminal.svg").size(13).flex_none().text_color(t.blocked))
+        .child(div().flex_none().text_size(12).font_semibold().text_color(t.blocked)
+          .child(prompt.title && prompt.title !== "Terminal is waiting for your reply" ? prompt.title : "Terminal needs your reply"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(hint))
+        .when(hasDrawer, el => el.child(
+          h_flex().id("chat-prompt-toggle-term").h(24).px(9).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+            .bg(drawerOpen ? t.raised : t.solid)
+            .border(1).border_color(drawerOpen ? t.border : t.solid)
+            .text_size(11.5).font_medium().text_color(drawerOpen ? t.foreground : t.solid_foreground)
+            .hover(s => drawerOpen ? s.bg(t.selected) : s.opacity(0.9))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.toggleChatTerminal(ctx, prompt);
+              cx.notify();
+            })
+            .child(drawerOpen ? "Hide terminal" : "Show terminal")
+        ))
+        .child(h_flex().id("chat-prompt-open-term").h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+          .bg(t.raised).text_size(11.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Switch to full-screen Terminal view")
+          .on_click(e => {
+            e?.stop_propagation?.();
+            this.openFullTerminal();
+          })
+          .child("Full terminal"))
+        .child(div().id("chat-prompt-dismiss").p(4).rounded(5).flex_none().text_color(t.muted).cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Dismiss")
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (rawKey) this.dismissedRawPromptKeys.add(rawKey);
+            if (this.chatTerminalAutoOpened && drawerOpen) {
+              this.closeChatTerminal({ focusInput: true });
+            }
+            cx.notify();
+          })
+          .child(svg("mods/workspace-chrome/x.svg").size(12)));
+    }
+
     const isQuestion = prompt.kind === "question" && Array.isArray(prompt.questions) && prompt.questions.length > 0;
     const isPlan = prompt.kind === "plan-approval";
     const isSecret = prompt.kind === "input" && Boolean(prompt.secret);
-    const isRaw = prompt.kind === "raw-blocked";
     const isConfirm = prompt.kind === "confirm" || prompt.kind === "press-enter";
     const accentColor = isQuestion || isPlan ? t.accent : t.blocked;
 
@@ -4086,8 +4279,8 @@ export default class Chat extends View {
                 ? "File read approval"
                 : isSecret
                   ? "Secret input required"
-                  : isRaw
-                    ? "Terminal needs your reply"
+                  : prompt.kind === "choice"
+                    ? "Choose an option"
                     : "Approval required";
 
     const questions = isQuestion ? prompt.questions : [];
@@ -4100,9 +4293,7 @@ export default class Chat extends View {
       ? "mods/chat/chat.svg"
       : isPlan
         ? "mods/chat/list-checks.svg"
-        : isRaw
-          ? "mods/chat/terminal.svg"
-          : "mods/chat/shield.svg";
+        : "mods/chat/shield.svg";
 
     return v_flex().id("chat-terminal-prompt").w_full().max_w(780).mb(8).rounded(14)
       .bg(t.surface).border(1).border_color(alpha(accentColor, "77")).overflow_hidden()
@@ -4127,12 +4318,24 @@ export default class Chat extends View {
         .when(this.promptSending, el => el.child(
           svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(accentColor).spin(900)
         ))
+        .when(hasDrawer, el => el.child(
+          h_flex().id("chat-prompt-toggle-term").h(22).px(7).gap(4).flex_none().items_center().rounded(6)
+            .bg(drawerOpen ? t.selected : t.raised).text_size(11).text_color(drawerOpen ? t.foreground : t.muted)
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(drawerOpen ? "Hide live terminal drawer" : "Show live terminal drawer")
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.toggleChatTerminal(ctx, prompt);
+              cx.notify();
+            })
+            .child(drawerOpen ? "Hide drawer" : "Live drawer")
+        ))
         .child(h_flex().id("chat-prompt-open-term").h(22).px(7).gap(4).flex_none().items_center().rounded(6)
           .bg(t.raised).text_size(11).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Open Terminal view")
           .on_click(e => {
             e?.stop_propagation?.();
-            run("layout.select", { stack: "work-mode", child: "main" });
+            this.openFullTerminal();
           })
           .child(svg("mods/chat/terminal.svg").size(11))
           .child("Terminal"))
@@ -4266,38 +4469,6 @@ export default class Chat extends View {
                 .bg(t.solid).text_size(12).font_medium().text_color(t.solid_foreground)
                 .on_click((_e, cx) => this.submitSecretPrompt(cx))
                 .child("Send"))
-          ))
-          // Raw blocked fallback: live terminal screen excerpt + quick key bar
-          .when(isRaw, el => el.child(
-            v_flex().gap(8)
-              .when(Boolean(prompt.screenExcerpt), d => d.child(
-                div().w_full().h(150).flex_none().overflow_hidden().rounded(8).bg(t.background).border(1).border_color(t.border)
-                  .child(div().id("prompt-raw-scroll").size_full().p(8).overflow_y_scrollbar()
-                    .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
-                    .text_size(11.5).text_color(t.muted)
-                    .child(TextView.html(`prompt-raw-${prompt.id}`, preTextHtml(prompt.screenExcerpt)).selectable(true).on_selection_change(s => this.trackSelection(s))))
-              ))
-              .child(h_flex().flex_none().gap(6).flex_wrap().items_center()
-                .children([
-                  ["Enter", "enter"],
-                  ["Yes (y)", "y"],
-                  ["No (n)", "n"],
-                  ["1", "1"],
-                  ["2", "2"],
-                  ["3", "3"],
-                  ["↑", "up"],
-                  ["↓", "down"],
-                  ["Esc", "esc"],
-                ].map(([label, key]) =>
-                  h_flex().id(`prompt-key-${key}`).h(26).px(9).flex_none().items_center().rounded(6).cursor_pointer()
-                    .bg(t.raised).border(1).border_color(t.border).text_size(11.5).font_medium().text_color(t.foreground)
-                    .hover(s => s.bg(t.selected))
-                    .on_click((_e, cx) => {
-                      cx.stop_propagation();
-                      this.respondToTerminalPrompt(cx, prompt, { type: "key", key });
-                    })
-                    .child(label)
-                )))
           ))
           // Footer hint
           .when(Boolean(prompt.footerHint), el => el.child(
@@ -4683,7 +4854,7 @@ export default class Chat extends View {
     const voiceBar = this.renderVoiceBar(t);
     const stashCount = this.scopeStash(ctx.scopeKey).length;
 
-    const promptHint = activePrompt
+    const promptHint = activePrompt && activePrompt.kind !== "raw-blocked"
       ? activePrompt.kind === "question"
         ? "Or type a custom answer and press Enter…"
         : activePrompt.kind === "approval" || activePrompt.kind === "plan-approval" || activePrompt.kind === "trust"
@@ -5245,6 +5416,7 @@ export default class Chat extends View {
     const loading = messages.length === 0 && this.terminalLoadingState(ctx, termInfo);
     const activePrompt = this.activeTerminalPrompt(ctx, termInfo);
     this.syncPromptUiState(activePrompt);
+    this.syncAutoChatTerminal(ctx, activePrompt);
     const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
 
     // Track working elapsed time per scope for live WorkingTimer display.
@@ -5325,7 +5497,7 @@ export default class Chat extends View {
         const paths = Array.isArray(e?.paths) ? e.paths : [];
         if (paths.length) this.addAttachmentPaths(paths, cx);
       })
-      .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, loading, status, contextMeter, todos, cx))
+      .child(this.renderHeader(t, ctx, thread, allScopeThreads, messages.length > 0, loading, status, contextMeter, todos, activePrompt, cx))
       .when(headerPopover !== null, el => el.child(headerPopover))
       .when(findBar !== null, el => el.child(findBar))
       .when(banner !== null, el => el.child(banner))

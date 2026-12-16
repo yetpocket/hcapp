@@ -280,9 +280,14 @@ test("main layout defaults the right workspace stack to Chat with Terminal as si
   const stack = find(layout, "work-mode");
   expect(stack?.type).toBe("stack");
   expect(stack?.active).toBe("chat");
-  expect(stack?.children?.map((c: any) => c.id)).toEqual(["chat", "main"]);
-  expect(stack?.children?.[0]?.content).toEqual({ mod: "chat" });
+  expect(stack?.children?.map((c: any) => c.id)).toEqual(["chat", "main", "diff"]);
+  expect(stack?.children?.[0]?.type).toBe("column");
+  expect(stack?.children?.[0]?.children?.map((c: any) => c.id)).toEqual(["chat-view", "chat-terminal"]);
+  expect(stack?.children?.[0]?.children?.[0]?.content).toEqual({ mod: "chat" });
+  expect(stack?.children?.[0]?.children?.[1]?.hidden).toBe(true);
+  expect(stack?.children?.[0]?.children?.[1]?.content?.tab).toBe("active");
   expect(stack?.children?.[1]?.content?.tab).toBe("active");
+  expect(stack?.children?.[2]?.content).toEqual({ mod: "changes", props: { role: "diff" } });
 });
 
 test("ignores encrypted empty thinking blocks so replies stay clean", () => {

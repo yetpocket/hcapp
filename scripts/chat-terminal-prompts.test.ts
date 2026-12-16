@@ -6,6 +6,7 @@ import {
   buildBlockedFallbackPrompt,
   mergeTerminalPrompt,
   buildTerminalPromptResponseActions,
+  lastMeaningfulTerminalLine,
 } from "../defaults/mods/chat/terminal-prompt.js";
 import {
   createTranscriptState,
@@ -172,6 +173,49 @@ test("parses Claude Code folder trust and ExitPlanMode prompts", () => {
   expect(qs?.options.map((o: any) => o.label)).toEqual(["Yes, I trust this folder", "No, exit"]);
   expect(buildTerminalPromptResponseActions(qs, { type: "option", optionIndex: 0 }))
     .toEqual([{ type: "keys", keys: ["enter"] }]);
+
+  // Unnumbered cursor trust prompt where `> No, exit` is selected first and sibling is indented below
+  const unnumberedTrust = [
+    "Accessing workspace:",
+    "/data00/codes/rocketmq",
+    "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open",
+    "source project, or work from your team). If",
+    "not, take a moment to review what's in this folder first.",
+    "Claude Code'll be able to read, edit, and execute files here.",
+    "Security guide",
+    "> No, exit",
+    "  Yes, I trust this folder",
+    "Enter to confirm · Esc to cancel",
+  ].join("\n");
+  const ut = parseTerminalScreenPrompt(unnumberedTrust, { isBlocked: true, provider: "claude" });
+  expect(ut?.kind).toBe("trust");
+  expect(ut?.selectedIndex).toBe(0);
+  expect(ut?.options.map((o: any) => o.label)).toEqual(["No, exit", "Yes, I trust this folder"]);
+  expect(ut?.options[0].isDecline).toBe(true);
+  expect(ut?.options[1].isApprove).toBe(true);
+  expect(buildTerminalPromptResponseActions(ut, { type: "option", optionIndex: 1 }))
+    .toEqual([{ type: "keys", keys: ["down", "enter"] }]);
+  expect(buildTerminalPromptResponseActions(ut, { type: "option", optionIndex: 0 }))
+    .toEqual([{ type: "keys", keys: ["enter"] }]);
+
+  // Echoed /model command + `└` output must NOT be misparsed as an unnumbered cursor option menu
+  const modelErrorScreen = [
+    "> /model astergate/deepseek-flash",
+    "  └ Kept model as gemini-4-neon",
+    "",
+    "> Once fixed, resend your message",
+    "",
+    ":: There's an issue with the selected model (gemini-4-neon). It may not exist or you may not have access to it.",
+  ].join("\n");
+  expect(parseTerminalScreenPrompt(modelErrorScreen, { isBlocked: true, provider: "claude" })).toBeNull();
+
+  // lastMeaningfulTerminalLine skips bare shell prompts and borders
+  expect(lastMeaningfulTerminalLine([
+    "Claude Code didn't start because this folder isn't trusted.",
+    "Run claude again and choose Yes, or run it in another folder.",
+    "root@n37-127-089 /data00/codes/rocketmq (develop)",
+    "#",
+  ].join("\n"))).toBe("Run claude again and choose Yes, or run it in another folder.");
 
   const planScreen = [
     "Ready to code?",
@@ -613,4 +657,27 @@ test("context meter handles context-1m api-request betas, inclusive gateway inpu
   expect(unknownMeter?.max).toBe(1_000_000);
   expect(unknownMeter?.label).toBe("385K / 1M");
   expect(unknownMeter?.percent).toBe(39);
+});
+
+test("does not treat queued chat messages or recap text as an approval menu", () => {
+  const screen = [
+    "use the new build. (turn off recaps in /config)",
+    "",
+    "* Brewed for 47s · done 9:06 PM",
+    "",
+    "* recap: Goal: bring VS Code Source Control/Repositories and GitLens Commits/Changes into hcapp's changes mod; Sol accepted the limited local-Git scope and the app is installed.",
+    "",
+    "1 [Attached image: /Users/bytedance/.config/herdr-app/data/attachments/paste-1797427538008798000.png]",
+    "2 按照这个UI一比一还原，现在没有分割，每个区域看的很不直观，而且提交的BOX切换repo时会忽上忽下",
+  ].join("\n");
+  expect(parseTerminalScreenPrompt(screen, { isBlocked: true, provider: "claude" })).toBeNull();
+});
+
+test("stale transcript pending prompts require a live blocked screen", () => {
+  const state = {
+    provider: "claude",
+    pendingPlan: { toolUseId: "plan-1", title: "Proposed plan", markdown: "# plan" },
+    pendingQuestion: { toolUseId: "q-1", questions: [{ question: "Which?", options: [{ label: "A" }] }] },
+  };
+  expect(mergeTerminalPrompt(null, state, { status: "idle" }, "")).toBeNull();
 });

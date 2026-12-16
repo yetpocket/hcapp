@@ -207,7 +207,34 @@ Agent launch recents record the model, permission mode and effort actually used
 at submission, even if the controls change during remote lookups. A failed
 worktree lookup leaves the dialog and its draft open without saving a launch.
 `sheet-tabs` shows tabs,
-opens the new-tab menu, toggles the right workspace between Chat (default) and Terminal (`work-mode` stack with the `chat` mod and `main` tab block), and remembers the Files or Changes panel per space. The
+opens the new-tab menu, toggles the right workspace between Chat (default) and
+Terminal (`work-mode` stack with the `chat` column containing `chat-view` and
+the collapsible live `chat-terminal` drawer, and the `main` tab block), and
+remembers the Files or Changes panel per space. A changed file's diff opens in
+its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), which
+closes like any other tab. The Changes panel keeps VS Code's Merge, Staged and
+Changes groups (list or tree, sorted by name, path or status) above a
+GitLens-style Commits section: lane graph, avatars, author and branch filters,
+date markers, per-commit files as a list or tree, full commit message on
+expand, file history, branch comparisons, and stashes in a repository's
+sub-tree. Repositories in the Repositories list can be multi-selected; every
+selected repository gets its own Merge/Staged/Changes groups, message box and
+commit button, so drafts stay with their repository. Group headers, the
+Actions menu and file rows open multi-file diffs (`alt-left`/`alt-right`
+steps files); file actions show on hover unless Always Show Inline Actions is
+on; Alt+Up/Down browses recent commit messages in each message box, and Cmd/Ctrl+Enter commits. Clicking
+files with Cmd/Ctrl (or Shift for a range) builds a multi-selection, and
+stage/unstage/discard apply to all selected files. When nothing is staged, a
+smart commit asks before staging everything (Yes / Always / Never); No Verify
+is opt-in in the Commit menu and Signed Off is a separate choice. Conflict rows offer Accept Current/Incoming and Mark Resolved.
+The Changes tree supports Up/Down/Home/End, Left/Right to fold groups, Enter
+to open, and Space to select. Menus take Up/Down and Enter; Escape closes them
+and confirmations. A CHANGES title separates the per-repository groups from the Repositories
+list (so a visible repository appears once under each). When there is no
+repository, Initialize Repository, Open Repository… and Clone Repository…
+appear; a repository's sub-tree also offers stashes and its menu Add Remote…. A discard, reset, rebase or hunk action is tied
+to the repository and diff it was confirmed for; switching repositories or
+files before confirming cannot redirect it. The
 welcome sets which panels are available in shared `"workspace.panels"`.
 Chat follows the linked terminal's live Claude Code or Codex session. It keeps
 loaded conversations ready when switching agents and shows a loading message

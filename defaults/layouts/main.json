@@ -397,10 +397,55 @@
                   "children": [
                     {
                       "id": "chat",
-                      "type": "block",
-                      "content": {
-                        "mod": "chat"
-                      }
+                      "type": "column",
+                      "divider": {
+                        "width": 1,
+                        "color": "border",
+                        "hover": "accent",
+                        "active": "accent"
+                      },
+                      "children": [
+                        {
+                          "id": "chat-view",
+                          "type": "block",
+                          "size": {
+                            "weight": 1
+                          },
+                          "min": 180,
+                          "content": {
+                            "mod": "chat"
+                          }
+                        },
+                        {
+                          "id": "chat-terminal",
+                          "type": "block",
+                          "hidden": true,
+                          "size": {
+                            "px": 300
+                          },
+                          "min": 140,
+                          "max": 680,
+                          "background": "border",
+                          "content": {
+                            "tab": "active",
+                            "pane": {
+                              "gap": 1,
+                              "background": "background",
+                              "border": {
+                                "width": 1,
+                                "color": "background"
+                              },
+                              "focus": {
+                                "width": 1,
+                                "color": "accent"
+                              },
+                              "focus_lone": false,
+                              "veil": 0.15,
+                              "lone": false
+                            }
+                          }
+                        }
+                      ]
                     },
                     {
                       "id": "main",
@@ -429,6 +474,16 @@
                             "program_background": true,
                             "height": 32
                           }
+                        }
+                      }
+                    },
+                    {
+                      "id": "diff",
+                      "type": "block",
+                      "content": {
+                        "mod": "changes",
+                        "props": {
+                          "role": "diff"
                         }
                       }
                     }

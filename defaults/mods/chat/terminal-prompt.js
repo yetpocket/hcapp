@@ -11,6 +11,29 @@ const NUMBERED_OPT_RE = /^(?:([❯›▸▶>])\s+)?(\d{1,2})[.)]\s+(.*)$/;
 const CHECKBOX_RE = /^(\[[ xX✓✔]\]|[☐☑☒◯◉○●])\s+(.*)$/;
 const FOOTER_HINT_RE = /(?:esc(?:ape)?\s+to\s+cancel|enter\s+to\s+(?:confirm|select|submit)|tab\s+to\s+amend|space\s+to\s+(?:select|toggle)|ctrl\+c\s+to\s+(?:exit|cancel)|↑\/↓|↑↓|up\/down|arrow\s+keys|shift\+tab)/i;
 const PROMPT_QUESTION_RE = /(?:\?\s*$|do you want to proceed|do you trust|quick safety check|is this a project you created|would you like to|ready to code|allow\b.*\?|approve\b|confirm\b|select an? option|choose an? option|what should|how would you like)/i;
+const NON_OPTION_PREFIX_RE = /^(?:[└├│⎿╭╰•·\-–—\*:]|::|✗|✘|✖|✓|✔|⚠|\/)/;
+const BARE_SHELL_PROMPT_RE = /^(?:[\$#%>❯λ]|[\w.-]+@[\w.-]+[:\s].*[\$#%>❯]?)$/;
+
+function isUnnumberedSiblingCandidate(text, indentLen, cursorIndentLen) {
+  if (!text) return false;
+  if (CHECKBOX_RE.test(text)) return true;
+  if (text.length > 72) return false;
+  if (PROMPT_QUESTION_RE.test(text)) return false;
+  if (NON_OPTION_PREFIX_RE.test(text)) return false;
+  return indentLen >= 1 && indentLen <= cursorIndentLen + 4;
+}
+
+export function lastMeaningfulTerminalLine(rawScreen) {
+  const lines = normalizeScreenLines(rawScreen);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (BOX_BORDER_RE.test(trimmed) || STATUS_CHROME_RE.test(trimmed)) continue;
+    if (BARE_SHELL_PROMPT_RE.test(trimmed)) continue;
+    return trimmed;
+  }
+  return lines[lines.length - 1]?.trim() || "";
+}
 
 function stripBoxEdges(line) {
   return line
@@ -129,6 +152,7 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
   let sawCursor = false;
   let sawCheckbox = false;
   let pendingDescriptions = [];
+  let pendingTrailing = [];
   let skippedTrailing = 0;
 
   for (let i = effective.length - 1; i >= 0; i--) {
@@ -155,24 +179,30 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
         checked = /x|✓|✔|☑|◉|●/i.test(cb[1]);
         label = cb[2].trim();
       }
+      const descParts = rawOptions.length === 0 && pendingTrailing.length > 0
+        ? pendingTrailing.slice(0, 2).map(x => x.text)
+        : pendingDescriptions;
       rawOptions.unshift({
         number,
         selected: hasCursor,
         checked,
         label,
-        description: pendingDescriptions.reverse().join(" ").trim(),
+        description: descParts.reverse().join(" ").trim(),
       });
       pendingDescriptions = [];
+      pendingTrailing = [];
       blockStart = i;
       continue;
     }
 
     if (curMatch) {
-      // Unnumbered cursor option (e.g., `❯ Yes` / `  No`)
+      // Unnumbered cursor option (e.g., `❯ Yes` / `  No`, or `> No, exit` / `  Yes, I trust this folder`)
       const text = curMatch[2].trim();
-      // Don't treat a bare shell prompt `❯ ` or `$ ` with nothing else as an option.
-      if (!text || text.length > 140) {
+      const cursorIndent = (line.match(/^(\s*)/)?.[1] ?? "").length;
+      // Don't treat a bare shell prompt `❯ `, long sentence, or echoed slash command (`> /model ...`) as a menu option.
+      if (!text || text.length > 140 || (!CHECKBOX_RE.test(text) && text.startsWith("/"))) {
         if (rawOptions.length > 0) break;
+        pendingTrailing = [];
         if (++skippedTrailing > 6) break;
         continue;
       }
@@ -185,14 +215,61 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
         checked = /x|✓|✔|☑|◉|●/i.test(cb[1]);
         label = cb[2].trim();
       }
-      rawOptions.unshift({
-        number: null,
-        selected: true,
-        checked,
-        label,
-        description: pendingDescriptions.reverse().join(" ").trim(),
-      });
+
+      // When scanning bottom-up and the cursor is on the first (or middle) option of
+      // an unnumbered menu, its sibling options below it were captured in pendingTrailing.
+      const trailingBelow = rawOptions.length === 0 && pendingTrailing.length > 0
+        ? [...pendingTrailing].reverse()
+        : [];
+      const belowSiblings = [];
+      for (const item of trailingBelow) {
+        if (isUnnumberedSiblingCandidate(item.text, item.indent, cursorIndent)) {
+          belowSiblings.push(item);
+        } else {
+          break;
+        }
+      }
+
+      if (belowSiblings.length > 0) {
+        for (let bi = belowSiblings.length - 1; bi >= 0; bi--) {
+          const itemText = belowSiblings[bi].text;
+          const scb = itemText.match(CHECKBOX_RE);
+          let sLabel = itemText;
+          let sChecked = false;
+          if (scb) {
+            sawCheckbox = true;
+            sChecked = /x|✓|✔|☑|◉|●/i.test(scb[1]);
+            sLabel = scb[2].trim();
+          }
+          rawOptions.unshift({
+            number: null,
+            selected: false,
+            checked: sChecked,
+            label: sLabel,
+            description: "",
+          });
+        }
+        rawOptions.unshift({
+          number: null,
+          selected: true,
+          checked,
+          label,
+          description: "",
+        });
+      } else {
+        const descParts = rawOptions.length === 0 && pendingTrailing.length > 0
+          ? pendingTrailing.slice(0, 2).map(x => x.text)
+          : pendingDescriptions;
+        rawOptions.unshift({
+          number: null,
+          selected: true,
+          checked,
+          label,
+          description: descParts.reverse().join(" ").trim(),
+        });
+      }
       pendingDescriptions = [];
+      pendingTrailing = [];
       blockStart = i;
       continue;
     }
@@ -216,7 +293,12 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
         continue;
       }
       // If we already have a cursor-only option (no numbers), indented short labels right beside it can be sibling options
-      if (rawOptions.every(o => o.number === null) && indentText.length <= 72 && !PROMPT_QUESTION_RE.test(indentText)) {
+      if (
+        rawOptions.every(o => o.number === null) &&
+        indentText.length <= 72 &&
+        !PROMPT_QUESTION_RE.test(indentText) &&
+        !NON_OPTION_PREFIX_RE.test(indentText)
+      ) {
         rawOptions.unshift({
           number: null,
           selected: false,
@@ -234,19 +316,21 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
       }
     }
 
-    // Handle trailing description or footer lines beneath the very last option when scanning bottom-up
+    // Handle trailing sibling options, descriptions, or footer lines beneath the lowest matched option
     if (rawOptions.length === 0) {
-      if (indentMatch && pendingDescriptions.length < 2 && indentMatch[2].trim().length <= 140) {
-        pendingDescriptions.push(indentMatch[2].trim());
+      if (indentMatch && pendingTrailing.length < 8 && indentMatch[2].trim().length <= 140) {
+        pendingTrailing.push({ text: indentMatch[2].trim(), indent: indentMatch[1].length });
         continue;
       }
       if (FOOTER_HINT_RE.test(trimmed)) {
         footerHint = footerHint ? `${trimmed} · ${footerHint}` : trimmed;
         pendingDescriptions = [];
+        pendingTrailing = [];
         continue;
       }
       if (++skippedTrailing <= 6) {
         pendingDescriptions = [];
+        pendingTrailing = [];
         continue;
       }
       break;
@@ -288,14 +372,24 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
     ?? [...above].reverse().find(l => l.trim())?.trim()
     ?? "";
 
+  // Being blocked is not enough: terminal screens can contain ordinary
+  // numbered lines (queued chat messages, markdown lists, recap blocks) while
+  // blocked. Require a real menu signal — a cursor, checkbox, footer hint,
+  // question line, or option words that behave like a prompt.
+  const normalizedOptions = rawOptions.map((opt) => ({ label: opt.label, meta: classifyOption(opt.label) }));
+  const looksLikeMenuOption = normalizedOptions.some(({ meta }) =>
+    meta.isApprove || meta.isDecline || meta.isCustomInput || meta.isAlwaysAllow);
+  const looksLikeQueuedMessage = rawOptions.some((opt) =>
+    /^\[Attached (?:image|file|screenshot)/i.test(String(opt.label ?? "").trim()));
   const hasInteractiveSignal =
     sawCursor ||
     sawCheckbox ||
     Boolean(footerHint) ||
     PROMPT_QUESTION_RE.test(questionLine) ||
-    isBlocked;
+    looksLikeMenuOption;
 
   if (!hasInteractiveSignal) return null;
+  if (looksLikeQueuedMessage && !sawCursor && !sawCheckbox && !footerHint) return null;
 
   const detailLines = above.filter(l => l.trim() !== questionLine);
   const detail = detailLines.join("\n").trim();
@@ -504,7 +598,7 @@ export function buildBlockedFallbackPrompt(rawScreen, pendingTool = null, provid
     selectedIndex: 0,
     allowCancel: true,
     allowAmend: false,
-    footerHint: "Reply in the box below or use quick keys",
+    footerHint: "Use the live terminal below to reply",
     screenExcerpt: excerpt,
   };
 }
@@ -515,7 +609,7 @@ export function mergeTerminalPrompt(screenPrompt, transcriptState, termInfo, raw
 
   // 1. Structured AskUserQuestion from Claude transcript gives full multi-question metadata.
   const pq = transcriptState?.pendingQuestion;
-  if (pq && Array.isArray(pq.questions) && pq.questions.length > 0) {
+  if (pq && Array.isArray(pq.questions) && pq.questions.length > 0 && (isBlocked || screenPrompt)) {
     return {
       id: `q-${pq.toolUseId}`,
       source: "transcript",
@@ -553,7 +647,7 @@ export function mergeTerminalPrompt(screenPrompt, transcriptState, termInfo, raw
 
   // 2. Structured ExitPlanMode from Claude transcript -> plan approval card with full plan markdown.
   const pp = transcriptState?.pendingPlan;
-  if (pp && (isBlocked || screenPrompt || pp.markdown)) {
+  if (pp && (isBlocked || screenPrompt)) {
     const options = screenPrompt?.options?.length
       ? screenPrompt.options
       : [
