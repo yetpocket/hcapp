@@ -216,3 +216,22 @@ test("picker heads use the complete emoji in the colored avatar and keep the spa
   expect(plain.nodes[0].nodes).toEqual(["P"]);
   expect(plain.nodes[0].calls.bg).toBeDefined();
 });
+
+test("picker filter chips narrow tasks by status and active space", () => {
+  const view = picker(0);
+  testSpaces = [
+    { id: "s1", name: "api", active: true, status: "blocked", folder: "/src/api", tabs: [
+      { id: "t1", name: "auth bug", status: "blocked", active: true },
+      { id: "t2", name: "tests", status: "working" },
+    ] },
+    { id: "s2", name: "web", active: false, status: "done", folder: "/src/web", tabs: [
+      { id: "t3", name: "ui polish", status: "done" },
+    ] },
+  ];
+  view.setScope("blocked", cx);
+  expect(view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id)).toEqual(["t1"]);
+  view.setScope("done", cx);
+  expect(view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id)).toEqual(["t3"]);
+  view.setScope("here", cx);
+  expect(view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id)).toEqual(["t1", "t2"]);
+});

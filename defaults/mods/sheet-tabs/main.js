@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { spaces, panes, agents, terminals, focused, checking, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
@@ -12,7 +12,8 @@ const TAB_HEIGHT = 35;
 // title, as the sidebar does; a name the person gave stays.
 function label(tab, lead) {
   const prog = lead?.program?.name;
-  const base = tab.named ? tab.name : prog ?? "Terminal";
+  const modTitle = !prog && lead ? (lead.title || lead.mod || null) : null;
+  const base = tab.named ? tab.name : (prog ?? modTitle ?? "Terminal");
   if (!lead?.program?.agent) return base;
   const live = clean(lead.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
@@ -49,11 +50,97 @@ function savedPanels() {
   return {};
 }
 
+function liveNeedsYou() {
+  const out = [];
+  const seen = new Set();
+  for (const a of agents()) {
+    if (a.status === "blocked" && !seen.has(a.address)) {
+      seen.add(a.address);
+      out.push({ kind: "agent", id: a.address, terminal: a.address, pane: a.pane, label: a.tab_name || a.space_name || a.address });
+    }
+  }
+  for (const k of terminals()) {
+    if (k.state === "live" && k.parent && (k.status === "blocked" || k.status === "error") && !seen.has(k.address)) {
+      seen.add(k.address);
+      out.push({ kind: "helper", id: k.address, terminal: k.address, label: k.name || k.program?.name || k.address });
+    }
+  }
+  const external = shared("attention.externalNeedsYou");
+  if (Array.isArray(external)) {
+    for (const item of external) {
+      if (item?.id && !seen.has(item.id)) {
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
 export default class Tabs extends View {
-  init() {
+  init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+    this.extSavedPanel = undefined;
+    if (!checking() && cx && typeof nextCommand === "function") {
+      cx.spawn(async cx => {
+        for (;;) {
+          const cmd = await nextCommand();
+          if (!cmd) break;
+          this.handleCommand(cmd, cx);
+        }
+      });
+    }
+  }
+
+  handleCommand(cmd, cx) {
+    const space = spaces().find(p => p.active);
+    const root = layout();
+    const panel = findNode(root, "panel");
+    const body = findNode(root, "panel-body");
+    const curPanel = shownPanel(panel, body);
+    const ext = shared("chat.externalAgent");
+    const hasExt = Boolean(ext && typeof ext === "object" && ext.key && ext.sessionId);
+    if (cmd === "next_needs_you") {
+      this.jumpNextNeedsYou();
+    } else if (cmd === "mode_chat") {
+      run("layout.select", { stack: "work-mode", child: "chat" });
+      setShared("work.mode", "chat");
+      run("chat.focus");
+    } else if (cmd === "mode_terminal") {
+      if (hasExt) setShared("chat.externalAgent", null);
+      run("layout.select", { stack: "work-mode", child: "main" });
+      setShared("work.mode", "main");
+    } else if (cmd === "toggle_changes") {
+      if (hasExt) return;
+      this.choosePanel(space, curPanel === "changes" ? null : "changes", cx);
+    } else if (cmd === "toggle_files") {
+      if (hasExt) return;
+      this.choosePanel(space, curPanel === "files" ? null : "files", cx);
+    }
+    cx.notify();
+  }
+
+  jumpNextNeedsYou() {
+    const items = liveNeedsYou();
+    if (!items.length) return;
+    const f = focused();
+    const extKey = shared("chat.externalAgent")?.key ?? null;
+    const curIdx = extKey
+      ? items.findIndex(item => item.kind === "external" && item.id === `ext:${extKey}`)
+      : items.findIndex(item => (item.pane && item.pane === f?.pane) || (item.terminal && item.terminal === f?.terminal));
+    const next = items[(curIdx + 1) % items.length];
+    if (!next) return;
+    if (next.kind === "external" && next.agent) {
+      setShared("chat.externalAgent", next.agent);
+      run("layout.select", { stack: "work-mode", child: "chat" });
+      return;
+    }
+    if (shared("chat.externalAgent")) setShared("chat.externalAgent", null);
+    if (next.kind === "helper") run("terminal.peek", { terminal: next.terminal });
+    else if (next.pane) run("pane.focus", { pane: next.pane });
+    else if (next.terminal) run("agent.focus", { terminal: next.terminal });
   }
 
   savePanel(space, value) {
@@ -127,9 +214,24 @@ export default class Tabs extends View {
 
   // The first space follows the saved layout clicks. Only a space switch
   // restores a panel from the tab row's own store.
-  syncPanel(space, panel, body, enabled, cx) {
+  syncPanel(space, panel, body, enabled, cx, hasExt = false) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
+    // Guard against committing to the wrong background repo while previewing an external session.
+    if (hasExt) {
+      if (this.extSavedPanel === undefined) this.extSavedPanel = now;
+      if (now !== null && this.pending?.want !== null) this.showPanel(null, cx);
+      return;
+    }
+    if (this.extSavedPanel !== undefined) {
+      const restore = this.extSavedPanel;
+      this.extSavedPanel = undefined;
+      if (restore && restore !== now) {
+        this.showPanel(restore, cx);
+        return;
+      }
+    }
+
     const stored = savedPanels()[space.id];
     if (space.id !== this.space) {
       const switching = this.space !== undefined;
@@ -180,6 +282,8 @@ export default class Tabs extends View {
     const workMode = hasExt ? "chat" : (workModeNode?.active ?? "chat");
     const inChat = hasWorkMode && workMode === "chat";
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
+    const needsYou = liveNeedsYou();
+    const needsCount = needsYou.length;
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
@@ -189,7 +293,7 @@ export default class Tabs extends View {
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
-    // Keep room for the active tab before giving any of it to the mode toggle and panels.
+    // Keep room for the active tab and window controls before giving any of it to extra controls.
     const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
     const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes").length * 32;
     const modeFullWidth = hasWorkMode ? 154 : 0;
@@ -199,7 +303,11 @@ export default class Tabs extends View {
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const modeIcons = hasWorkMode && (modeLabels || tabRoom >= 90 + modeIconWidth);
     const modeUsed = modeLabels ? modeFullWidth : modeIcons ? modeIconWidth : 0;
-    const tabWidth = tabRoom - modeUsed - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
+    const panelsUsed = panelLabels ? panelWidths : panelIcons ? iconWidths : 0;
+    const spareRoom = tabRoom - modeUsed - panelsUsed;
+    const showNeedsPill = needsCount > 0 && spareRoom >= (compact ? 110 : 196);
+    const needsUsed = showNeedsPill ? (compact ? 40 : 98) : 0;
+    const tabWidth = tabRoom - modeUsed - panelsUsed - needsUsed;
     const narrowTab = tabWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -223,9 +331,12 @@ export default class Tabs extends View {
       const programSheet = isActive && sheetColor;
       const ink = isActive ? sheetInk ?? t.foreground : t.muted;
       const squeeze = isActive && narrowTab;
+      const tip = c.settled ? `${name} · Settled (skipped by Next/Prev Tab)` : name;
       const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
+        .when(c.settled && !isActive, el => el.opacity(0.62))
         .when(isActive, el => el.bg(sheetColor ?? t.background).font_medium()
-          .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
+          .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(tip)))
+        .when(!isActive && c.settled, el => el.tooltip(tip))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .text_color(ink)
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
@@ -258,7 +369,7 @@ export default class Tabs extends View {
       const extTitle = ext.title || "外部终端会话";
       const tab = h_flex().id("tab-external-preview").h(TAB_HEIGHT).px(13).gap(7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .bg(t.background).font_medium().text_color(t.foreground)
-        .tooltip(`${extTitle} · 外部终端（尚未接管到 Herdr）`)
+        .tooltip(`${extTitle} · 外部终端（只读预览，尚未接管到 Herdr）`)
         .child(image(iconPath).size(14).flex_none())
         .child(div().min_w(0).max_w(170).truncate().child(extTitle))
         .when(ext.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
@@ -274,14 +385,24 @@ export default class Tabs extends View {
         .when(!compact, el => el.child(foot("right").right(0)));
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
-    this.syncPanel(space, panel, body, enabled, cx);
+    this.syncPanel(space, panel, body, enabled, cx, hasExt);
     const panelButton = (id, label, icon) => {
-      const on = panel && !panel.hidden && body?.active === id;
-      return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
-        .accessibility_label(label).when(!panelLabels, el => el.tooltip(label))
-        .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
+      const on = !hasExt && panel && !panel.hidden && body?.active === id;
+      const tip = hasExt
+        ? "外部终端预览期间已停用后台仓库面板，关闭预览后恢复"
+        : (!panelLabels ? label : null);
+      return h_flex().id(`panel-${id}`).h(28).px(panelLabels ? 9 : 7).gap(6).flex_none().items_center().rounded(7)
+        .accessibility_label(label).when(Boolean(tip), el => el.tooltip(tip))
+        .text_size(12.5)
+        .when(hasExt, el => el.opacity(0.45).text_color(t.dim))
+        .when(!hasExt && on, el => el.bg(t.selected).text_color(t.foreground))
+        .when(!hasExt && !on, el => el.text_color(t.muted).hover(s => s.bg(t.hover)).cursor_pointer())
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => {
+          if (hasExt) return;
+          this.choosePanel(space, on ? null : id, cx);
+        })
+        .child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     };
     const modeToggle = () => {
       const seg = (child, label, icon) => {
@@ -314,6 +435,18 @@ export default class Tabs extends View {
         .child(seg("chat", "Chat", "mods/chat/chat.svg"))
         .child(seg("main", "Terminal", "mods/chat/terminal.svg"));
     };
+    const needsPill = needsCount > 0
+      ? h_flex().id("tabbar-needs-you").h(26).px(compact ? 7 : 9).mr(6).gap(5).flex_none().items_center().rounded(7)
+          .bg(t.blocked + "22").border_1().border_color(t.blocked + "55")
+          .text_size(11.5).font_semibold().text_color(t.blocked).cursor_pointer()
+          .hover(s => s.bg(t.blocked + "36"))
+          .tooltip(`Jump to next task needing you (${needsCount})`)
+          .accessibility_label(`Jump to next task needing you, ${needsCount} waiting`)
+          .on_mouse_down("left", stop)
+          .on_click(() => this.jumpNextNeedsYou())
+          .child(div().size(6).rounded_full().bg(t.blocked))
+          .child(compact ? String(needsCount) : `Needs you ${needsCount}`)
+      : null;
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
@@ -339,6 +472,7 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+        .when(showNeedsPill && Boolean(needsPill), el => el.child(needsPill))
         .when(modeIcons, el => el.child(modeToggle()))
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))

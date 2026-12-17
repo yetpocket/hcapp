@@ -86,10 +86,19 @@ export default class SheetSide extends View {
   agentsTitle(t, collapsed = false) {
     const list = agents();
     const total = list.length + (this.agents ? this.agents.externalCount() : 0);
-    const needs = (collapsed || groupedBySpace()) ? list.filter(a => a.status === "blocked").length : 0;
+    const needsList = this.agents ? this.agents.needsYouItems() : list.filter(a => a.status === "blocked");
+    const needs = (collapsed || groupedBySpace()) ? needsList.length : 0;
     return h_flex().gap(6).items_center().child("Agents")
       .when(total > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(total))))
-      .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
+      .when(needs > 0, el => el.child(
+        div().id("sheet-agents-needs-you").px(5).py(1).rounded(5).bg(t.blocked + "22")
+          .text_size(10.5).font_semibold().text_color(t.blocked).cursor_pointer()
+          .hover(s => s.bg(t.blocked + "36"))
+          .tooltip("Jump to next task needing you")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.agents?.jumpNextNeedsYou(); })
+          .child(`${needs} ${needs === 1 ? "needs" : "need"} you`),
+      ));
   }
 
   spacesTitle(t, count, collapsed) {

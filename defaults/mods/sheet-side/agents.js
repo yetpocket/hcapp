@@ -252,6 +252,8 @@ export class AgentList {
     this.stoppingExternal = new Set();
     this.externalMachinesKey = "";
     this.lastRefreshToken = refreshTokenOf();
+    this.lastNeedsYouSig = "";
+    this.needsYouCache = [];
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
@@ -300,6 +302,39 @@ export class AgentList {
 
   externalCount() {
     return filterExternal(this.externalAgents, terminals(), agents()).length;
+  }
+
+  needsYouItems() {
+    return this.needsYouCache ?? [];
+  }
+
+  focusNeedsYou(item) {
+    if (!item) return;
+    if (item.kind === "external" && item.agent) {
+      this.previewExternal(item.agent);
+      return;
+    }
+    clearExternalSelection();
+    if (item.kind === "helper") {
+      run("terminal.peek", { terminal: item.terminal });
+    } else if (item.pane) {
+      run("pane.focus", { pane: item.pane });
+    } else if (item.terminal) {
+      run("agent.focus", { terminal: item.terminal });
+    }
+  }
+
+  jumpNextNeedsYou() {
+    const items = this.needsYouItems();
+    if (!items.length) return false;
+    const f = focused();
+    const extKey = shared(EXTERNAL_KEY)?.key ?? null;
+    const curIdx = extKey
+      ? items.findIndex(item => item.kind === "external" && item.id === `ext:${extKey}`)
+      : items.findIndex(item => (item.pane && item.pane === f?.pane) || (item.terminal && item.terminal === f?.terminal));
+    const next = items[(curIdx + 1) % items.length];
+    this.focusNeedsYou(next);
+    return true;
   }
 
   previewExternal(agent) {
@@ -608,8 +643,8 @@ export class AgentList {
     const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
     const status = a => {
-      if (a.status !== "working" && chatWorking(a.address, a.status)) return "working";
-      return [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
+      const own = a.status !== "working" && chatWorking(a.address, a.status) ? "working" : a.status;
+      return [own, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
         .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
     };
     // The row's own mark follows the same hint (a helper's work is not this row's).
@@ -633,6 +668,43 @@ export class AgentList {
 
     const ordered = [...pinned, ...rest];
     setAgentOrder(ordered.map(({ agent }) => agent.address));
+
+    // Unified "Needs you" queue across managed agents, unpaned helpers, and external agents.
+    const needsYou = [];
+    const seenNeeds = new Set();
+    for (const { agent } of ordered) {
+      if (agent.status === "blocked" && !seenNeeds.has(agent.address)) {
+        seenNeeds.add(agent.address);
+        needsYou.push({ kind: "agent", id: agent.address, terminal: agent.address, pane: agent.pane, label: agent.tab_name || agent.space_name || agent.address });
+      }
+      for (const kid of helpers.get(agent.address) ?? []) {
+        if (kid.status === "blocked" && !seenNeeds.has(kid.terminal.address)) {
+          seenNeeds.add(kid.terminal.address);
+          const isManaged = listed.has(kid.terminal.address);
+          needsYou.push({
+            kind: isManaged ? "agent" : "helper",
+            id: kid.terminal.address,
+            terminal: kid.terminal.address,
+            pane: isManaged ? rawList.find(x => x.address === kid.terminal.address)?.pane ?? null : null,
+            label: kid.terminal.name || kid.terminal.program?.name || kid.terminal.address,
+          });
+        }
+      }
+    }
+    const externalNeeds = [];
+    for (const ext of external) {
+      if (ext.status === "blocked") {
+        const entry = { kind: "external", id: `ext:${ext.key}`, label: ext.title || "外部终端会话", agent: ext };
+        needsYou.push(entry);
+        externalNeeds.push(entry);
+      }
+    }
+    this.needsYouCache = needsYou;
+    const extNeedsSig = JSON.stringify(externalNeeds.map(item => item.id));
+    if (this.persist && typeof setShared === "function" && extNeedsSig !== this.lastNeedsYouSig) {
+      this.lastNeedsYouSig = extNeedsSig;
+      setShared("attention.externalNeedsYou", externalNeeds);
+    }
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return {
       dockedIdle: null,
@@ -674,7 +746,7 @@ export class AgentList {
     for (const { id, label, members, state } of groups) {
       const isIdle = state === "idle";
       const open = isIdle ? this.idleOpen : !this.folded.has(id);
-      const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
+      const top = members.reduce((top, item) => urgency(item.state) > urgency(top) ? item.state : top, null);
       const header = h_flex().id(`agent-section-${id}`).mt(dockIdle && isIdle ? 0 : 4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(isIdle ? t.foreground : t[state] ?? t.dim)
         .child(div().when(isIdle, el => el.font_semibold()).when(!isIdle, el => el.font_medium()).truncate().child(label))

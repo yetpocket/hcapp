@@ -31,11 +31,16 @@ test("a closed space is offered for reopening, newest first", () => {
   const items = menu.reopenItems();
   expect(items.map((i: any) => i.label)).toEqual(["Reopen api"]);
   items[0].action();
-  expect(calls).toEqual([["space.new", { folder: "/src/api" }]]);
+  expect(calls).toEqual([["space.new", { folder: "/src/api", machine: "", name: "api" }]]);
 });
 
 test("nothing to reopen means no menu rows", () => {
   expect(harness({ closed: [] }).menu.reopenItems()).toEqual([]);
-  // A space already open at that folder isn't offered twice.
+  // A local space already open at that folder isn't offered twice.
   expect(harness({ closed: [{ name: "web", folder: "/src/web" }] }).menu.reopenItems()).toEqual([]);
+  // A remote space at the same path does not suppress reopening the local space.
+  expect(harness({
+    closed: [{ name: "web", folder: "/src/web" }],
+    open: [{ id: "s1", folder: "/src/web", machine: "cloud" }],
+  }).menu.reopenItems().map((i: any) => i.label)).toEqual(["Reopen web"]);
 });

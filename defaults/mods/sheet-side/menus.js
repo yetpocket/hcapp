@@ -137,14 +137,14 @@ export class SidebarMenu {
   reopenItems() {
     const closed = recentSpaces();
     if (!closed.length) return [];
-    const open = new Set(spaces().map(s => s.folder));
+    const open = new Set(spaces().filter(s => !s.machine).map(s => s.folder));
     return closed.filter(r => r.folder && !open.has(r.folder)).slice(0, 3).map((r) => ({
       label: `Reopen ${r.name || r.folder}`,
       icon: "clock",
-      // The name it had is a person's choice; an unnamed one takes its folder's again.
       action: () => {
         closeOverlay(props().overlay);
-        run("space.new", { folder: r.folder });
+        // Reopen explicitly on this computer (machine: "") so a focused remote space doesn't hijack a local path.
+        run("space.new", { folder: r.folder, machine: "", ...(r.name ? { name: r.name } : {}) });
       },
     }));
   }

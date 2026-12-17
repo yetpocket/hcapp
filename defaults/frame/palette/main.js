@@ -9,7 +9,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exists, readdir, readFile } from "fs/promises";
-import { appHome, commands, layouts, keys, run, theme, themes, settings, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
+import { appHome, commands, layout, layouts, keys, run, theme, themes, settings, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
 
 // The list keeps one height while you move: rows and group titles have fixed
 // heights, and the window shows as many as fit in LIST_H.
@@ -170,23 +170,43 @@ function entries(mods = []) {
     if (named.has(c.name) || HIDDEN.has(c.name) || c.args.some((a) => a.required && a.name !== "name")) continue;
     list.push({ name: c.name, args: {}, ...titleOf(c.name), words: c.about });
   }
+function mountedLayoutMods() {
+  if (typeof layout !== "function") return null;
+  const root = layout();
+  if (!root || typeof root !== "object") return null;
+  const found = new Set();
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.content?.mod) found.add(node.content.mod);
+    if (node.content?.pane?.header?.content?.mod) found.add(node.content.pane.header.content.mod);
+    if (node.header && typeof node.header === "object" && node.header.mod) found.add(node.header.mod);
+    if (Array.isArray(node.children)) node.children.forEach(walk);
+    if (Array.isArray(node.floating)) node.floating.forEach(walk);
+  };
+  walk(root);
+  return found;
+}
+
   const all = list.map((e) => ({ ...e, id: `${e.name}:${JSON.stringify(e.args)}` }));
   if (!mods.length) return all;
+  const mounted = mountedLayoutMods();
   const have = new Set(all.map((e) => entryId(e.name, e.args)));
   for (const p of mods) {
     const e = modEntry(p, known);
     const id = e && entryId(e.name, e.args);
     if (!e || have.has(id)) continue;
+    // Mod-specific commands (<mod>.<cmd>) require a live copy mounted in the active layout.
+    if (mounted && !known.has(e.name) && e.name.startsWith(`${p.mod}.`) && !mounted.has(p.mod)) continue;
     have.add(id);
     all.push({ ...e, id });
   }
   return all;
 }
 
-// The global key whose action runs the same command and arguments.
+// The effective key (current layout overrides global) whose action runs the same command and arguments.
 function keyOf(e, bound) {
-  const [first, ...other] = Object.keys(e.args);
-  const value = e.args[first];
+  const [first, ...other] = Object.keys(e.args ?? {});
+  const value = e.args?.[first];
   let want = first === undefined ? e.name : null;
   if (typeof value === "string" || typeof value === "number") {
     const numericIndex = e.modArgs?.some((a) => a.name === "index") && /^\+?\d+$/.test(String(value));
@@ -195,15 +215,32 @@ function keyOf(e, bound) {
       : first === e.modArgs?.[0]?.name && typeof value === "string";
     if (!e.modArgs || (!other.length && shorthand)) want = `${e.name}:${value}`;
   }
-  for (const { section, keys, action } of bound) {
-    if (section !== "global") continue;
-    if (action === want) return keys;
-    if (e.modArgs && action.startsWith("{")) {
+  const activeLayout = typeof shared === "function" ? shared("layout") : null;
+  const layoutSection = activeLayout ? `layout:${activeLayout}` : null;
+  const targetId = e.id ?? entryId(e.name, e.args ?? {});
+  const matches = (action) => {
+    if (action === want) return true;
+    if (typeof action === "string" && action.startsWith("{")) {
       try {
         const { command, args = {} } = JSON.parse(action);
-        if (command === e.name && entryId(command, args) === e.id) return keys;
+        if (command === e.name && entryId(command, args) === targetId) return true;
       } catch {}
     }
+    return false;
+  };
+  const mac = win()?.platform === "macos";
+  const normKey = (k) => formatShortcut(k, mac) || k;
+  const layoutKeys = new Set();
+  if (layoutSection) {
+    for (const { section, keys, action } of bound) {
+      if (section !== layoutSection) continue;
+      layoutKeys.add(normKey(keys));
+      if (matches(action)) return keys;
+    }
+  }
+  for (const { section, keys, action } of bound) {
+    if (section !== "global" || layoutKeys.has(normKey(keys))) continue;
+    if (matches(action)) return keys;
   }
   return null;
 }
@@ -371,13 +408,15 @@ export default class Palette extends View {
       y += (head ? HEAD_H : 0) + ROW_H;
     });
     const total = y;
-    const fixed = total > LIST_H;
-    this.maxScroll = Math.max(0, total - LIST_H);
+    const listH = Math.min(LIST_H, this.listHeight ?? LIST_H);
+    const pageRows = Math.max(1, Math.floor(listH / ROW_H));
+    const fixed = total > listH;
+    this.maxScroll = Math.max(0, total - listH);
     const sel = tops[this.at];
     if (sel) {
       const from = sel.head ? sel.title : sel.row;
       if (from < this.scroll) this.scroll = from;
-      if (sel.row + ROW_H > this.scroll + LIST_H) this.scroll = sel.row + ROW_H - LIST_H;
+      if (sel.row + ROW_H > this.scroll + listH) this.scroll = sel.row + ROW_H - listH;
     }
     this.scroll = Math.max(0, Math.min(this.scroll, this.maxScroll));
     const mac = win()?.platform === "macos";
@@ -387,9 +426,9 @@ export default class Palette extends View {
     // by row 40, cutting the selection off). Edges from the model can't add up.
     const place = (el, start, end) =>
       fixed
-        ? el.absolute().left(0).right(0).top(start - this.scroll).bottom(LIST_H - (end - this.scroll))
+        ? el.absolute().left(0).right(0).top(start - this.scroll).bottom(listH - (end - this.scroll))
         : el.flex_none().h(end - start);
-    const visible = (start, end) => !fixed || (end > this.scroll && start < this.scroll + LIST_H);
+    const visible = (start, end) => !fixed || (end > this.scroll && start < this.scroll + listH);
     const list = [];
     rows.forEach((r, i) => {
       const { head, title, row } = tops[i];
@@ -429,8 +468,8 @@ export default class Palette extends View {
         // Stops at the ends: wrapping jumps out of sight.
         if (k === "down") this.at = Math.min(this.at + 1, rows.length - 1);
         else if (k === "up") this.at = Math.max(this.at - 1, 0);
-        else if (k === "pagedown") this.at = Math.min(this.at + SHOWN, rows.length - 1);
-        else if (k === "pageup") this.at = Math.max(this.at - SHOWN, 0);
+        else if (k === "pagedown") this.at = Math.min(this.at + pageRows, rows.length - 1);
+        else if (k === "pageup") this.at = Math.max(this.at - pageRows, 0);
         else return;
         cx.stop_propagation();
         cx.notify();
@@ -455,7 +494,15 @@ export default class Palette extends View {
           ? div()
               .id("palette-rows")
               .relative()
+              .min_h(0)
               .mb(6)
+              .on_size_change((size, cx) => {
+                const measured = size.height / (settings()?.zoom || 1);
+                if (measured > 0 && measured !== this.listHeight) {
+                  this.listHeight = measured;
+                  cx.notify();
+                }
+              })
               .when(fixed, (el) => el.h(LIST_H).overflow_hidden())
               .on_scroll_wheel((e, cx) => {
                 // The event bridge converts both wheel and touchpad deltas to pixels.
@@ -463,7 +510,7 @@ export default class Palette extends View {
                 // The selection stays on screen, so the next frame doesn't scroll back to it.
                 // A row that opens a group is shown with its title, so the title counts.
                 while (this.at < rows.length - 1 && (tops[this.at].head ? tops[this.at].title : tops[this.at].row) < this.scroll) this.at++;
-                while (this.at > 0 && tops[this.at].row + ROW_H > this.scroll + LIST_H) this.at--;
+                while (this.at > 0 && tops[this.at].row + ROW_H > this.scroll + listH) this.at--;
                 cx.notify();
               })
               .children(fixed ? list : [v_flex().children(list)])

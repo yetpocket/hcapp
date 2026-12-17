@@ -861,7 +861,7 @@ export function appendCodexTranscriptLines(state, chunk) {
         .trim();
       if (!text || isCodexSystemPreamble(text)) continue;
       state.messages.push({
-        id: p.id || `cu-${++state._seq}`,
+        id: p.id || `cu-${state._idPrefix ?? ""}${++state._seq}`,
         role: "user",
         text,
         attachments: [],
@@ -878,7 +878,7 @@ export function appendCodexTranscriptLines(state, chunk) {
     const ensureAssistant = () => {
       if (!state._assistant) {
         state._assistant = {
-          id: p.id || `ca-${++state._seq}`,
+          id: p.id || `ca-${state._idPrefix ?? ""}${++state._seq}`,
           role: "assistant",
           text: "",
           work: [],
@@ -1002,6 +1002,8 @@ export function formatByteSize(bytes) {
 export function prependTranscriptLines(state, chunk) {
   if (!state || !chunk || typeof chunk !== "string") return false;
   const page = createTranscriptState(state.provider);
+  state._pageSeq = (state._pageSeq ?? 0) + 1;
+  page._idPrefix = `p${state._pageSeq}-`;
   const changed = state.provider === "codex"
     ? appendCodexTranscriptLines(page, chunk)
     : appendClaudeTranscriptLines(page, chunk);

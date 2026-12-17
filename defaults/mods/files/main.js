@@ -87,6 +87,7 @@ export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
+    this.previewSeq = 0; this.copiedPath = false;
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
@@ -176,14 +177,26 @@ export default class Files extends View {
         const dirtyAtListing = context.dirtyAt;
         for (const path of ["", ...this.folders]) {
           if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+          try {
+            await this.loadFolder(path, context);
+          } catch (err) {
+            if (!this.current(context)) return;
+            if (!path) throw err;
+            // A deleted expanded subfolder must not block sibling folders or git marks.
+            for (const folder of [...this.folders]) {
+              if (folder === path || folder.startsWith(path + "/")) {
+                this.folders.delete(folder);
+                this.entries.delete(folder);
+              }
+            }
+          }
         }
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         if (!this.current(context)) return;
         const marks = {};
         let covered = dirtyAtListing;
         if (top?.code === 0) {
-          const root = top.stdout.trim();
+          const root = String(top.stdout ?? "").replace(/\r?\n$/, "");
           const scan = await repoStatus(root, on, request, cx, () => this.context === context);
           if (!scan || !this.current(context)) return;
           const { status, started, pollAt, watchAt } = scan;
@@ -202,6 +215,7 @@ export default class Files extends View {
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.marks = marks; this.error = null;
+        if (this.file && !visiting) this.show(this.file, cx, true);
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
         if (this.context === context) this.loading = false;
@@ -231,22 +245,35 @@ export default class Files extends View {
     cx.notify();
   }
 
-  show(path, cx) {
-    this.code?.release(); this.code = null; this.file = path; this.fileError = null;
+  show(path, cx, keepCurrent = false) {
+    const seq = (this.previewSeq = (this.previewSeq ?? 0) + 1);
+    if (!keepCurrent) {
+      this.code?.release(); this.code = null; this.fileError = null;
+    }
+    this.file = path;
     if (!path || !cx) return;
     const context = this.context, root = this.root, on = this.on;
     cx.spawn(async cx => {
       try {
         const text = await readTextFile(under(root, path), { on });
-        if (this.file !== path || !this.current(context)) return;
-        if (text === null) { this.fileError = "This file is no longer available"; return; }
-        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        if (this.previewSeq !== seq || this.file !== path || !this.current(context)) return;
+        if (text === null) { this.code?.release(); this.code = null; this.fileError = "This file is no longer available"; return; }
+        if (text.includes("\0")) { this.code?.release(); this.code = null; this.fileError = "Binary file · no text preview"; return; }
+        const value = text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text;
+        if (keepCurrent && this.lastValue === value && this.code) return;
+        this.lastValue = value;
+        this.code?.release();
+        this.fileError = null;
         const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
-          value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
+          value,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-      } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
-      finally { cx.notify(); }
+      } catch {
+        if (this.previewSeq === seq && this.file === path && this.current(context)) {
+          this.code?.release(); this.code = null;
+          this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
+        }
+      } finally { cx.notify(); }
     });
   }
 
@@ -277,9 +304,26 @@ export default class Files extends View {
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
         .when(bare, el => el.text_size(12.5))
         .when(!bare, el => el.border_b(1).border_color(t.border))
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
+        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).tooltip("Back to file tree").on_click((_e, cx) => { this.lastValue = null; this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).tooltip(this.file ?? this.root ?? "").child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(Boolean(this.file), el => el
+          .child(div().id("files-copy-path").h(20).px(5).flex_none().flex().items_center().rounded(4).cursor_pointer()
+            .text_size(10.5).text_color(this.copiedPath ? t.accent : t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Copy relative path")
+            .on_click((_e, cx) => {
+              if (typeof cx?.write_to_clipboard !== "function") return;
+              cx.write_to_clipboard(this.file);
+              this.copiedPath = true;
+              cx.notify();
+              cx.timer.after(1400, cx => { this.copiedPath = false; cx.notify(); });
+            })
+            .child(this.copiedPath ? "Copied" : "Path"))
+          .child(div().id("files-reload").size(20).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
+            .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Reload file preview")
+            .on_click((_e, cx) => { this.lastValue = null; this.show(this.file, cx, false); cx.notify(); })
+            .child(svg("mods/chat/refresh.svg").size(11)))))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))

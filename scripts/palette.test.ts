@@ -237,6 +237,20 @@ test("palette loader skips hidden folders and survives a folder it can't read", 
   expect(await modPalettes("/elsewhere")).toEqual([]);
 });
 
+test("palette keyOf matches object bindings on built-in commands and respects layout overrides", () => {
+  const splitRight = { name: "pane.split", args: { direction: "right" } };
+  const bound = [
+    { section: "global", keys: "ctrl-shift-o", action: JSON.stringify({ command: "pane.split", args: { direction: "right" } }) },
+    { section: "layout:main", keys: "ctrl-shift-o", action: "tab.new" },
+    { section: "layout:main", keys: "ctrl-alt-r", action: "pane.split:right" },
+  ];
+  expect(keyOf(splitRight, bound)).toBe("ctrl-alt-r");
+  // When global key is rebound in the active layout, it must not still report the overridden global binding.
+  expect(keyOf(splitRight, bound.slice(0, 2))).toBeNull();
+  // Built-in object binding works directly when not overridden.
+  expect(keyOf(splitRight, [bound[0]])).toBe("ctrl-shift-o");
+});
+
 test("the palette deduplicates equivalent arguments and shows the binding for the whole action", async () => {
   const [first, ...rest] = await listed({
     a: { palette: [

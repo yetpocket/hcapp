@@ -15,3 +15,9 @@ test("tab label follows named tab, else live agent title, else program name (ign
   expect(label({ name: "", named: false }, { ...claude, title: "web login" })).toBe("web login");
   expect(label({ name: "Claude Code", named: true }, { ...claude, title: "web login" })).toBe("web login");
 });
+
+test("unnamed mod-only tab uses its mod title instead of falling back to Terminal", () => {
+  expect(label({ name: "1", named: false }, { mod: "changes", title: "Changes" })).toBe("Changes");
+  expect(label({ name: "1", named: false }, { mod: "board" })).toBe("board");
+  expect(label({ name: "Review", named: true }, { mod: "changes", title: "Changes" })).toBe("Review");
+});

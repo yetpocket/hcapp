@@ -1,14 +1,26 @@
-// Go to a tab. Drops from the Terminals layout's space chip (popup, at: "top"). Spaces with
-// something that needs you come first, quiet spaces (no agent running)
-// fold into "earlier". Type to filter, ↑/↓ and Enter to go, ctrl+d to close
-// a tab, Esc to leave. Last rows: new work (a tab here, a space on this
-// computer or on each connected machine).
+// Go to a tab. Drops from the Terminals layout's space chip (popup, at: "top")
+// or opens as the unified task switcher. Spaces with something that needs you
+// come first, quiet spaces (no agent running) fold into "earlier". Type to filter,
+// click filter chips (All / Needs you / Working / Done / Here), ↑/↓ and Enter to
+// go, ctrl+d to close a tab, Esc to leave.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+import { agents, panes, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+const cleanTitle = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+
+function visibleTabName(tab, lead) {
+  const prog = lead?.program?.name;
+  const modTitle = !prog && lead ? (lead.title || lead.mod || null) : null;
+  const base = tab.named ? tab.name : (prog ?? modTitle ?? tab.name ?? "Terminal");
+  if (!lead?.program?.agent) return base;
+  const live = cleanTitle(lead.title);
+  const isPath = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== lead.terminal && live !== prog && !isPath && !live.includes("@") && live.toLowerCase() !== lead.program.key;
+  return (tab.name === prog || !tab.named) && telling ? live : base;
+}
 
 // Space colors, kept by space id in shared "space.colors": a theme
 // color name ("ansi6") or a picked #rrggbb. A space seen without one gets
@@ -37,15 +49,24 @@ function spaceColor(t, p) {
 // Keep the whole leading emoji in the avatar (same rule in spaces and picker).
 // Newer pictographs such as 🖥 may be drawn as emoji without VS16. A trailing
 // selector, modifier or joiner can signal that we matched only part of a glyph.
-const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
+const EMOJI = /^(?:[#*0-9]️?⃣|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=️)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))️?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:‍\p{Extended_Pictographic}️?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}‍])/u;
 function spaceAvatar(name) {
   return EMOJI.exec(name)?.[0] ?? ([...name][0]?.toUpperCase() ?? "?");
 }
 
+const FILTERS = [
+  { id: "all", label: "All" },
+  { id: "blocked", label: "Needs you" },
+  { id: "working", label: "Working" },
+  { id: "done", label: "Done" },
+  { id: "here", label: "This space" },
+];
+
 export default class Picker extends View {
   init(_props, cx) {
     this.filter = "";
-    this.input = InputState.new({ placeholder: "Go to a tab, space or agent…" });
+    this.scope = "all";
+    this.input = InputState.new({ placeholder: "Find task, space, path, machine or agent…" });
     this.input.on("change", (_e, cx) => {
       this.filter = this.input.value();
       this.at = this.filter ? Math.max(0, this.rows().filter(r => r.kind !== "head").findIndex(r => r.kind === "ctx")) : 0;
@@ -72,9 +93,19 @@ export default class Picker extends View {
     closeOverlay(props().overlay);
   }
 
+  setScope(scope, cx) {
+    this.scope = scope;
+    this.at = 0;
+    this.scroll = 0;
+    this.input.focus();
+    cx.notify();
+  }
+
   rows() {
-    const f = this.filter.toLowerCase();
+    const f = this.filter.trim().toLowerCase();
+    const scope = this.scope ?? "all";
     const all = agents();
+    const allPanes = typeof panes === "function" ? panes() : [];
     const live = terminals().filter((x) => x.state === "live");
     const teamOf = (addrs) => {
       let n = 0;
@@ -83,16 +114,37 @@ export default class Picker extends View {
       return n;
     };
     const groups = spaces().map((w) => {
-      const ctxs = w.tabs
+      const ctxs = (w.tabs ?? [])
         .map((ctx) => {
           const mine = all.filter((a) => a.tab === ctx.id);
-          return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
+          const lead = allPanes.find((p) => p.tab === ctx.id && p.program?.agent) ?? allPanes.find((p) => p.tab === ctx.id) ?? mine[0];
+          const displayName = visibleTabName(ctx, lead);
+          const cwd = lead?.cwd || w.folder || "";
+          return { w, ctx, mine, lead, displayName, cwd, team: teamOf(mine.map((a) => a.address)) };
         })
-        .filter((c) => !f || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase().includes(f));
+        .filter((c) => {
+          if (scope === "here" && !w.active) return false;
+          if (scope === "blocked" && c.ctx.status !== "blocked") return false;
+          if (scope === "working" && c.ctx.status !== "working") return false;
+          if (scope === "done" && c.ctx.status !== "done") return false;
+          if (!f) return true;
+          const haystack = [
+            w.name,
+            w.machine || "local",
+            w.folder || "",
+            c.ctx.name,
+            c.displayName,
+            c.cwd,
+            ...c.mine.map((a) => a.program?.name ?? ""),
+            ...c.mine.map((a) => a.title ?? ""),
+          ].join(" ").toLowerCase();
+          return haystack.includes(f);
+        });
       return { w, ctxs };
     });
-    const busy = groups.filter((p) => p.w.status && p.ctxs.length);
-    const quiet = groups.filter((p) => !p.w.status && p.ctxs.length);
+    const scoped = scope !== "all";
+    const busy = groups.filter((p) => (scoped || p.w.status) && p.ctxs.length);
+    const quiet = scoped ? [] : groups.filter((p) => !p.w.status && p.ctxs.length);
     busy.sort((a, b) => (b.w.status === "blocked") - (a.w.status === "blocked"));
     const out = [];
     const add = (p) => {
@@ -136,7 +188,7 @@ export default class Picker extends View {
     const pickable = rows.filter((r) => r.kind !== "head");
     // Opens on where you are.
     if (this.at === null) this.at = Math.max(0, pickable.findIndex((r) => r.kind === "ctx" && r.w.active && r.ctx.active));
-    this.at = Math.min(this.at, pickable.length - 1);
+    this.at = Math.max(0, Math.min(this.at, pickable.length - 1));
     const sel = pickable[this.at];
     // One continuous strip: each row (and the group title before it) at a fixed
     // y. Scrolling moves the strip only as far as it takes to keep the selected
@@ -173,7 +225,8 @@ export default class Picker extends View {
           .font_semibold()
           .text_color(t.dim)
           .child(h_flex().size(18).rounded(5).bg(spaceColor(t, r.w)).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(r.w.name)))
-          .child(r.w.name);
+          .child(r.w.name)
+          .when(Boolean(r.w.machine), el => el.child(div().text_size(10).text_color(t.dim).child(`· ${r.w.machine}`)));
       }
       if (r.kind === "earlier") {
         return h_flex()
@@ -217,19 +270,28 @@ export default class Picker extends View {
         .id(`pk-${r.ctx.id}`)
         .mx(4)
         .px(10)
-.h(32)
+        .h(32)
         .rounded(7)
         .gap(10)
         .items_center()
         .cursor_pointer()
         .when(on, (el) => el.bg(t.hover))
         .hover((s) => s.bg(t.hover))
+        .when(Boolean(r.cwd), el => el.tooltip(`${r.w.name} › ${r.displayName}\n${r.cwd}`))
         .on_click(() => this.go(r))
         .child(this.glyph(t, r.ctx.status))
-        .child(div().flex_1().truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.ctx.name))
-        .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).text_color(t.blocked).child("needs you")))
-        .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("finished")))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.displayName))
+        .when(Boolean(r.ctx.settled), (el) => el.child(div().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("settled")))
+        .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).font_medium().text_color(t.blocked).child("needs you")))
+        .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("done · unseen")))
         .child(div().text_size(11).text_color(t.dim).child(who + (r.team ? `  +${r.team}` : "")));
+    };
+
+    const allTabs = spaces().flatMap(w => w.tabs ?? []);
+    const counts = {
+      blocked: allTabs.filter(c => c.status === "blocked").length,
+      working: allTabs.filter(c => c.status === "working").length,
+      done: allTabs.filter(c => c.status === "done").length,
     };
 
     return v_flex()
@@ -255,17 +317,32 @@ export default class Picker extends View {
         cx.stop_propagation();
         cx.notify();
       })
-      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child("Go to…")).child(div().id("picker-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")))
+      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child("Switch task…")).child(div().id("picker-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")))
       .child(
         h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
           .child(svg("mods/workspace-chrome/search.svg").size(15).text_color(t.dim))
           .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground)),
       )
       .child(
+        h_flex().id("pk-filters").flex_none().gap(5).items_center().children(
+          FILTERS.map(chip => {
+            const active = (this.scope ?? "all") === chip.id;
+            const n = counts[chip.id];
+            return h_flex().id(`pk-filter-${chip.id}`).h(24).px(8).gap(4).items_center().rounded(6).cursor_pointer()
+              .text_size(11.5)
+              .when(active, el => el.bg(t.selected).text_color(t.foreground).font_medium())
+              .when(!active, el => el.bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+              .on_click((_e, cx) => this.setScope(chip.id, cx))
+              .child(chip.label)
+              .when(typeof n === "number" && n > 0, el => el.child(div().text_size(10.5).text_color(chip.id === "blocked" ? t.blocked : t.dim).child(String(n))));
+          }),
+        ),
+      )
+      .child(
         v_flex()
           .id("pk-list")
           .on_size_change((size, cx) => {
-            this.listHeight = size.height / settings().zoom;
+            this.listHeight = size.height / (settings()?.zoom || 1);
             cx.notify();
           })
           .h(Math.min(320, total))

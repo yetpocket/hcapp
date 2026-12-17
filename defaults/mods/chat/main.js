@@ -1700,7 +1700,10 @@ export default class Chat extends View {
     this.restoringOffset = null;
     this.pendingItemJump = true;
     this.timeline = { following: false, lastOffset: null, expectBottom: false };
-    try { this.timelineScroll?.scroll_to_item(hit.messageIndex); } catch {}
+    const ctx = this.currentContext();
+    const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    const itemOffset = sync?.hasEarlier ? 1 : 0;
+    try { this.timelineScroll?.scroll_to_item(hit.messageIndex + itemOffset); } catch {}
     cx?.notify();
   }
 
@@ -2131,9 +2134,14 @@ export default class Chat extends View {
       cx.notify();
       return;
     }
-    const targetPath = rel.startsWith("/") ? rel : `${ctx.cwd.replace(/\/+$/, "")}/${rel}`;
     this.savingPlanFor = null;
     cx.notify();
+    if (ctx.machine) {
+      if (typeof cx?.write_to_clipboard === "function") cx.write_to_clipboard(planMd + "\n");
+      notify({ title: "Plan copied", body: `Remote session (${ctx.machine}): copied to clipboard instead of writing locally`, level: "info" });
+      return;
+    }
+    const targetPath = rel.startsWith("/") ? rel : `${ctx.cwd.replace(/\/+$/, "")}/${rel}`;
     if (typeof writeTextFile !== "function") return;
     cx.spawn(async cx => {
       try {
@@ -2405,9 +2413,12 @@ export default class Chat extends View {
     if (terminalId && activeId === threadId) {
       const sync = this.termSync.get(terminalId);
       const termInfo = this.getTerminalInfo(terminalId);
-      if (sync?.pendingPrompt || termInfo?.status === "working") {
+      const hasInFlight = Boolean(sync?.pendingPrompt || (sync?.inFlightSends ?? 0) > 0);
+      if (hasInFlight || termInfo?.status === "working") {
         if (sync) {
+          sync.stopEpoch = (sync.stopEpoch ?? 0) + 1;
           sync.pendingPrompt = null;
+          sync.inFlightSends = 0;
           this.setWorkingHint(terminalId, false);
         }
         if (cx) {
@@ -2548,8 +2559,26 @@ export default class Chat extends View {
         sentTurn: typeof termInfo?.turn === "number" ? termInfo.turn : null,
         sawCoreWorking: termInfo?.status === "working",
       };
+      const sendEpoch = sync.stopEpoch ?? 0;
+      const savedDraft = overridePrompt === null ? {
+        scopeKey: ctx.scopeKey,
+        draft: String(this.draft ?? ""),
+        attachments: [...this.attachments],
+        citations: [...(this.citations ?? [])],
+      } : null;
+      const restoreDraft = () => {
+        if (!savedDraft) return;
+        const cur = this.currentContext();
+        if (cur.scopeKey === savedDraft.scopeKey && !this.draft.trim() && !this.attachments.length && !this.citations.length) {
+          this.draft = savedDraft.draft;
+          this.attachments = savedDraft.attachments;
+          this.citations = savedDraft.citations;
+          try { this.input.set_value(savedDraft.draft); } catch {}
+        }
+      };
       const ownsPending = !sync.pendingPrompt;
       if (ownsPending) sync.pendingPrompt = pending;
+      sync.inFlightSends = (sync.inFlightSends ?? 0) + 1;
       this.setWorkingHint(terminalId, true);
       if (overridePrompt === null) this.clearComposer();
       this.pickerOpen = false;
@@ -2564,6 +2593,8 @@ export default class Chat extends View {
           const resolvedFiles = terminalId.includes("/") && files.length
             ? await this.uploadRemoteAttachments(terminalId, files)
             : files;
+          if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
+          if (ownsPending && sync.pendingPrompt !== pending) return;
           const toSend = runningProvider
             ? formatPromptForTerminal(text, resolvedFiles)
             : buildInteractiveLaunchCommand({
@@ -2575,12 +2606,13 @@ export default class Chat extends View {
                 attachments: resolvedFiles,
                 isFish: isFishShell(termInfo),
               });
-          if (ownsPending && sync.pendingPrompt !== pending) return;
           const r = await hc(["send", "--force", terminalId, toSend]);
+          if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
           if (ownsPending && sync.pendingPrompt !== pending) return;
           if (r.code !== 0) {
             if (ownsPending) sync.pendingPrompt = null;
             this.setWorkingHint(terminalId, false);
+            restoreDraft();
             thread.bannerError = (r.stderr || r.stdout || `Failed to send to terminal ${terminalId}`).trim();
             this.persist();
             cx.notify();
@@ -2596,12 +2628,18 @@ export default class Chat extends View {
           // Poll quickly so the new user turn and streaming response appear immediately.
           this.pollActiveTerminal(cx, true);
         } catch (err) {
+          if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
           if (ownsPending && sync.pendingPrompt !== pending) return;
           if (ownsPending) sync.pendingPrompt = null;
           this.setWorkingHint(terminalId, false);
+          restoreDraft();
           thread.bannerError = String(err?.message ?? err ?? `Failed to send to terminal ${terminalId}`);
           this.persist();
           cx.notify();
+        } finally {
+          if ((sync.stopEpoch ?? 0) === sendEpoch) {
+            sync.inFlightSends = Math.max(0, (sync.inFlightSends ?? 1) - 1);
+          }
         }
       });
       return;
@@ -3531,7 +3569,7 @@ export default class Chat extends View {
           .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(title)))
         .child(h_flex().gap(4).flex_none().items_center()
           .child(this.copyButton(t, `plan-${msg.id}`, plan.markdown, "Copy plan markdown"))
-          .child(h_flex().id(`plan-save-${msg.id}`).px(6).h(22).gap(4).items_center().rounded(5).cursor_pointer()
+          .when(!this.currentContext().machine, el => el.child(h_flex().id(`plan-save-${msg.id}`).px(6).h(22).gap(4).items_center().rounded(5).cursor_pointer()
             .text_size(11).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip("Save plan to workspace file")
             .on_click((_e, cx) => {
@@ -3544,7 +3582,7 @@ export default class Chat extends View {
               cx.notify();
             })
             .child(svg("mods/workspace-chrome/file-text.svg").size(11))
-            .child("Save"))
+            .child("Save")))
           .when(!running, el => el.child(
             h_flex().id(`plan-impl-${msg.id}`).px(8).h(22).gap(4).items_center().rounded(6).cursor_pointer()
               .bg(t.solid).text_size(11).font_medium().text_color(t.solid_foreground).hover(s => s.opacity(0.9))
@@ -5030,7 +5068,14 @@ export default class Chat extends View {
               .tooltip(this.voiceActive ? "Stop dictation & insert text" : "Voice dictation")
               .on_click((_e, cx) => this.toggleVoiceDictation(cx))
               .child(svg("mods/chat/mic.svg").size(15)))
-            // Circular send / stop button (matches Image #1)
+            // Separate Send/Steer + Stop buttons when running with draft text so mouse matches Enter.
+            .when(running && canSend, el => el.child(
+              div().id("chat-steer-btn").size(30).rounded_full().flex().items_center().justify_center()
+                .bg(t.solid).text_color(t.solid_foreground).cursor_pointer()
+                .tooltip("Send immediately / steer running turn (Enter)")
+                .on_click((_e, cx) => this.sendCurrent(cx))
+                .child(svg("mods/chat/arrow-up.svg").size(15)),
+            ))
             .child(div().id("chat-send-btn").size(30).rounded_full().flex().items_center().justify_center()
               .when(running, el => el.bg(canSend ? t.raised : t.solid)
                 .when(canSend, b => b.border(1).border_color(t.input).text_color(t.foreground))

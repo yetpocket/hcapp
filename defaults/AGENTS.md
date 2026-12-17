@@ -207,10 +207,10 @@ Agent launch recents record the model, permission mode and effort actually used
 at submission, even if the controls change during remote lookups. A failed
 worktree lookup leaves the dialog and its draft open without saving a launch.
 `sheet-tabs` shows tabs,
-opens the new-tab menu, toggles the right workspace between Chat (default) and
+opens the new-tab menu, surfaces a clickable Needs you pill that jumps to the next blocked agent/helper/external session, toggles the right workspace between Chat (default) and
 Terminal (`work-mode` stack with the `chat` column containing `chat-view` and
 the collapsible live `chat-terminal` drawer, and the `main` tab block), and
-remembers the Files or Changes panel per space. A changed file's diff opens in
+remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session). A changed file's diff opens in
 its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), which
 closes like any other tab. The Changes panel keeps VS Code's Merge, Staged and
 Changes groups (list or tree, sorted by name, path or status) above a
@@ -236,6 +236,7 @@ appear; a repository's sub-tree also offers stashes and its menu Add Remote…. 
 to the repository and diff it was confirmed for; switching repositories or
 files before confirming cannot redirect it. The
 welcome sets which panels are available in shared `"workspace.panels"`.
+The Picker supports status filter chips (All, Needs you, Working, Done, This space) and matches live visible task names, spaces, machines and paths.
 Chat follows the linked terminal's live Claude Code or Codex session. It keeps
 loaded conversations ready when switching agents and shows a loading message
 if it still needs to read a transcript. Exiting a synced session clears its
@@ -251,8 +252,7 @@ Chat shows a turn it just sent as Working in the Agents list before the agent
 reports it, and keeps the conversation at the newest message while it grows;
 scrolling up pauses that until you scroll back to the end. Switching to
 Terminal and back keeps both, and puts the caret back in the prompt.
-Enter leaves the next draft and its attachments intact while the terminal is
-working or a send/upload is pending. Stop targets the active thread's linked
+Enter sends immediately (steering a running Claude turn when busy) and restores the draft on send failure. Stop cancels pending uploads/sends and targets the active thread's linked
 terminal, not a newly focused pane; deleting an inactive history entry does not
 interrupt the current agent. A stopped fallback response keeps its partial text
 (or “Stopped” when empty). If the active chat changes while the file picker is
