@@ -854,6 +854,15 @@ test("terminal-sync builds interactive launch commands and parses Claude/Codex t
   expect(st.messages[0]).toMatchObject({ role: "user", text: "hello from terminal" });
   expect(st.messages[1].work[0]).toMatchObject({ id: "call-1", title: "Bash", detail: "git status", status: "running" });
 
+  // Internal background-task notifications are not user messages in the timeline.
+  const internal = createTranscriptState("claude");
+  const notice = "<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>";
+  expect(appendClaudeTranscriptLines(internal, JSON.stringify({ type: "user", uuid: "n1", message: { role: "user", content: notice } }))).toBe(false);
+  expect(internal.messages).toHaveLength(0);
+  expect(appendClaudeTranscriptLines(internal, JSON.stringify({ type: "user", uuid: "n2", message: { role: "user", content: `${notice}\nreal question` } }))).toBe(true);
+  expect(internal.messages).toHaveLength(1);
+  expect(internal.messages[0].text).toBe("real question");
+
   // Second incremental delta attaches tool_result and final text to the SAME assistant turn
   const chunk2 = [
     JSON.stringify({

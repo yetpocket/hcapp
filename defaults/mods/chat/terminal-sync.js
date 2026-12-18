@@ -224,6 +224,7 @@ function cleanUserText(raw) {
   let s = String(raw ?? "");
   // Strip Claude Code internal wrapper tags that are not user-typed text.
   s = s.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "");
+  s = s.replace(/<task-notification>[\s\S]*?<\/task-notification>/g, "");
   s = s.replace(/<local-command-caveat>[\s\S]*?<\/local-command-caveat>/g, "");
   s = s.replace(/<local-command-stdout>[\s\S]*?<\/local-command-stdout>/g, "");
   s = s.replace(/<local-command-stderr>[\s\S]*?<\/local-command-stderr>/g, "");
