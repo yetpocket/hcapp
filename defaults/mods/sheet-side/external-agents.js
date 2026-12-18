@@ -569,6 +569,16 @@ export function parseDiscoveredAgents(stdout, machine = null) {
   return out;
 }
 
+// Identity of the session behind a discovered agent, independent of its PID:
+// a supervisor (tmux/botmux and the like) may restart the same CLI with a new
+// PID after it is stopped, and that should still count as the same agent.
+export function externalSessionKey(agent) {
+  const machine = agent?.machine ?? "";
+  const provider = agent?.provider ?? "claude";
+  if (agent?.sessionId) return `${machine}:${provider}:${agent.sessionId}`;
+  return agent?.key ? `${machine}:${provider}:${agent.key}` : "";
+}
+
 export function folderBasename(cwd) {
   const clean = String(cwd ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   if (!clean) return "";

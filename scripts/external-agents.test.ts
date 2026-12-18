@@ -23,7 +23,7 @@ function loadModule() {
     .replace(/export class /g, "class ");
   const exports = new Function(
     ...Object.keys(stub),
-    `${body}\nreturn { DISCOVER_SCRIPT, TAKEOVER_STOP_SCRIPT, parseDiscoveredAgents, filterExternalAgents, buildResumeArgv, openTakenOverInHc, discoverMachineExternalAgents, discoverAllExternalAgents, stopExternalAgent };`,
+    `${body}\nreturn { DISCOVER_SCRIPT, TAKEOVER_STOP_SCRIPT, parseDiscoveredAgents, filterExternalAgents, externalSessionKey, buildResumeArgv, openTakenOverInHc, discoverMachineExternalAgents, discoverAllExternalAgents, stopExternalAgent };`,
   )(...Object.values(stub));
   return { ...exports, ran };
 }
@@ -177,6 +177,25 @@ test("TAKEOVER_STOP_SCRIPT refuses mismatched process identity without killing i
     dummy.kill();
     await dummy.exited;
   }
+});
+
+test("externalSessionKey identifies a session across supervisor restarts (new PID)", () => {
+  const m = loadModule();
+  const before = m.parseDiscoveredAgents(
+    JSON.stringify([{ provider: "claude", pid: 100, sessionId: "sid-1", cwd: "/work", title: "Task" }]),
+    "devbox",
+  )[0];
+  const after = m.parseDiscoveredAgents(
+    JSON.stringify([{ provider: "claude", pid: 200, sessionId: "sid-1", cwd: "/work", title: "Task" }]),
+    "devbox",
+  )[0];
+  const other = m.parseDiscoveredAgents(
+    JSON.stringify([{ provider: "claude", pid: 300, sessionId: "sid-2", cwd: "/work", title: "Task" }]),
+    "devbox",
+  )[0];
+  expect(m.externalSessionKey(before)).toBe(m.externalSessionKey(after));
+  expect(m.externalSessionKey(before)).not.toBe(m.externalSessionKey(other));
+  expect(m.externalSessionKey(before)).toBe("devbox:claude:sid-1");
 });
 
 test("discoverMachineExternalAgents and stopExternalAgent pass millisecond timeouts to exec()", async () => {

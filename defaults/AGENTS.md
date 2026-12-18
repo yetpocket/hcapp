@@ -195,6 +195,10 @@ and optional worktree). When the model list overflows, scrolling over it
 moves only that list. Clicking the Spaces or Agents heading collapses that
 section independently to its header (so the other takes the remaining sidebar,
 or both stay collapsed).
+External terminal agents found outside Herdr appear under `终端 Agent`; clicking
+an external row previews it in Chat, and its × stops the CLI and hides that
+session from the list for the rest of the app run, even if a supervisor
+restarts the same session with a new PID.
 Under a space with working agents, its row nests only those working-agent tabs
 with each tab's path (other tabs stay in the top tab bar); the space's chevron
 or a click on its row folds them. In Priority mode, Agents sections appear in

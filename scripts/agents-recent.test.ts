@@ -49,6 +49,9 @@ function harness({ list = [] as any[], changed = {} as Record<string, { s: strin
     shared: (k: string) => k in sharedState ? sharedState[k] : (k === "agents.sort" ? "priority" : null),
     setShared: (k: string, v: unknown) => { sharedState[k] = v; },
     setAgentOrder: () => {},
+    filterExternalAgents: (list: any[]) => list,
+    externalSessionKey: (a: any) => `${a.machine ?? ""}:${a.provider ?? "claude"}:${a.sessionId ?? ""}`,
+    stopExternalAgent: async () => ({ ok: true }),
     window: () => ({ visible: true }), layoutOptions: () => ({}), layout: () => ({ id: "sidebar", size: { px: 268 } }),
     localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) },
     theme: () => new Proxy({}, { get: () => "#000000" }),
@@ -271,6 +274,42 @@ test("Working, Done, and Idle rows show an x button that permanently deletes the
     { name: "pane.close", args: { pane: "p-t-done" } },
     { name: "pane.close", args: { pane: "p-t-working" } },
   ]);
+});
+
+test("stopping an external terminal agent hides its session even after a supervisor restarts it", async () => {
+  const { agents } = harness();
+  const ext = {
+    key: "devbox:claude:sid-1:100", provider: "claude", machine: "devbox", pid: 100,
+    sessionId: "sid-1", cwd: "/data00/codes", title: "Task", status: "idle",
+  };
+  agents.externalAgents = [ext];
+  let tree = agents.rows({}, false);
+  expect(idsOf(tree)).toContain("external-agent-devbox:claude:sid-1:100");
+  let btn: object | null = null;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "external-stop-devbox:claude:sid-1:100") btn = el; });
+  expect(btn).not.toBeNull();
+
+  const tasks: Array<(cx: unknown) => Promise<void>> = [];
+  const cx = { stop_propagation() {}, notify() {}, spawn(fn: (cx: unknown) => Promise<void>) { tasks.push(fn); } };
+  CLICKS.get(btn!)!({}, cx);
+
+  // The row leaves the list immediately, before the remote stop finishes.
+  expect(idsOf(agents.rows({}, false))).not.toContain("external-agent-devbox:claude:sid-1:100");
+  expect(agents.externalCount()).toBe(0);
+
+  // A supervisor restarts the same CLI with a new PID: the same session stays hidden.
+  const restarted = { ...ext, key: "devbox:claude:sid-1:200", pid: 200 };
+  agents.externalAgents = [restarted];
+  expect(idsOf(agents.rows({}, false))).not.toContain("external-agent-devbox:claude:sid-1:200");
+  expect(agents.externalCount()).toBe(0);
+
+  // A different session is still listed.
+  const other = { ...ext, key: "devbox:claude:sid-2:300", pid: 300, sessionId: "sid-2", title: "Other" };
+  agents.externalAgents = [restarted, other];
+  expect(idsOf(agents.rows({}, false))).toContain("external-agent-devbox:claude:sid-2:300");
+
+  while (tasks.length) await tasks.shift()!(cx);
+  expect(idsOf(agents.rows({}, false))).not.toContain("external-agent-devbox:claude:sid-1:200");
 });
 
 test("Idle remove falls back to terminal.kill when an agent has no pane", () => {

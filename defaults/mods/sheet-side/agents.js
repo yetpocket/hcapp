@@ -1,7 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
-import { EXTERNAL_AGENT_KEY, discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents, stopExternalAgent } from "./external-agents.js";
+import { EXTERNAL_AGENT_KEY, discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, externalSessionKey, filterExternalAgents, stopExternalAgent } from "./external-agents.js";
 
 function charWidth(ch) {
   const code = ch.codePointAt(0) ?? 0;
@@ -234,6 +234,7 @@ const filterExternal = (list, all, raw) => (typeof filterExternalAgents === "fun
 const discoverExternal = opts => (typeof discoverAllExternalAgents === "function" ? discoverAllExternalAgents(opts) : Promise.resolve([]));
 const stopExternalProc = agent => (typeof stopExternalAgent === "function" ? stopExternalAgent(agent) : Promise.resolve({ ok: false }));
 const extIcon = (provider, size) => (typeof externalAgentIcon === "function" ? externalAgentIcon(provider, size) : null);
+const externalSessionOf = agent => (typeof externalSessionKey === "function" ? externalSessionKey(agent) : (agent?.sessionId ? `${agent?.machine ?? ""}:${agent?.provider ?? "claude"}:${agent.sessionId}` : agent?.key ?? ""));
 
 export class AgentList {
   constructor(cx, persist) {
@@ -250,6 +251,7 @@ export class AgentList {
     this.externalOpen = localStorage.getItem("external.open") !== "false";
     this.externalScanning = false;
     this.stoppingExternal = new Set();
+    this.dismissedExternal = new Set();
     this.externalMachinesKey = "";
     this.lastRefreshToken = refreshTokenOf();
     this.lastNeedsYouSig = "";
@@ -301,7 +303,12 @@ export class AgentList {
   }
 
   externalCount() {
-    return filterExternal(this.externalAgents, terminals(), agents()).length;
+    return filterExternal(this.externalAgents, terminals(), agents()).filter(a => !this.isExternalDismissed(a)).length;
+  }
+
+  isExternalDismissed(agent) {
+    const id = externalSessionOf(agent);
+    return Boolean(id && this.dismissedExternal.has(id));
   }
 
   needsYouItems() {
@@ -344,24 +351,36 @@ export class AgentList {
 
   stopExternal(agent, cx) {
     if (!agent?.key || this.stoppingExternal.has(agent.key)) return;
+    const session = externalSessionOf(agent);
     this.stoppingExternal.add(agent.key);
+    // Hide the row right away and remember the session, not just the PID: an
+    // external supervisor may restart the same CLI with a new PID, which would
+    // otherwise put the agent straight back in the list.
+    if (session) this.dismissedExternal.add(session);
+    if (shared(EXTERNAL_KEY)?.key === agent.key && typeof setShared === "function") {
+      setShared(EXTERNAL_KEY, null);
+    }
+    this.externalAgents = this.externalAgents.filter(item => externalSessionOf(item) !== session);
+    this.externalSig = JSON.stringify(this.externalAgents.map(a => [a.key, a.title, a.status, a.cwd]));
     cx.notify();
     cx.spawn(async cx => {
+      let res = null;
       try {
-        const res = await stopExternalProc(agent);
-        if (res?.ok) {
-          if (shared(EXTERNAL_KEY)?.key === agent.key && typeof setShared === "function") {
-            setShared(EXTERNAL_KEY, null);
-          }
-          this.externalAgents = this.externalAgents.filter(item => item.key !== agent.key);
-          this.externalSig = JSON.stringify(this.externalAgents.map(a => [a.key, a.title, a.status, a.cwd]));
-          cx.notify();
-        }
-      } finally {
-        this.stoppingExternal.delete(agent.key);
-        this.scanExternal(cx);
-        cx.notify();
+        res = await stopExternalProc(agent);
+      } catch {
+        res = { ok: false };
       }
+      if (!res?.ok && session) {
+        // Nothing was stopped: let the agent show again instead of hiding it.
+        this.dismissedExternal.delete(session);
+        if (!this.externalAgents.some(a => a.key === agent.key)) {
+          this.externalAgents = [...this.externalAgents, agent];
+          this.externalSig = JSON.stringify(this.externalAgents.map(a => [a.key, a.title, a.status, a.cwd]));
+        }
+      }
+      this.stoppingExternal.delete(agent.key);
+      this.scanExternal(cx);
+      cx.notify();
     });
   }
 
@@ -392,7 +411,7 @@ export class AgentList {
         .child(div().id(`external-stop-${a.key}`)
           .flex_none().p(2).rounded(4).text_color(t.dim)
           .when(!stopping, el => el.cursor_pointer().hover(s => s.text_color(t.foreground))
-            .tooltip("停止该终端 Agent")
+            .tooltip("停止该终端 Agent（不再显示此会话）")
             .on_click((_e, cx) => { cx.stop_propagation(); this.stopExternal(a, cx); })
             .child(svg("mods/workspace-chrome/x.svg").size(11)))
           .when(stopping, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)))))
@@ -664,7 +683,7 @@ export class AgentList {
     const rest = top.filter(item => !item.agent.pinned);
 
     const selectedExtKey = shared(EXTERNAL_KEY)?.key ?? null;
-    const external = filterExternal(this.externalAgents, all, rawList);
+    const external = filterExternal(this.externalAgents, all, rawList).filter(a => !this.isExternalDismissed(a));
 
     const ordered = [...pinned, ...rest];
     setAgentOrder(ordered.map(({ agent }) => agent.address));
