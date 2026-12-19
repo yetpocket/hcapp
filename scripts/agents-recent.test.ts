@@ -276,8 +276,8 @@ test("Working, Done, and Idle rows show an x button that permanently deletes the
   ]);
 });
 
-test("stopping an external terminal agent hides its session even after a supervisor restarts it", async () => {
-  const { agents } = harness();
+test("stopping an external terminal agent stops it directly without persisting hidden state", async () => {
+  const { agents, storage } = harness();
   const ext = {
     key: "devbox:claude:sid-1:100", provider: "claude", machine: "devbox", pid: 100,
     sessionId: "sid-1", cwd: "/data00/codes", title: "Task", status: "idle",
@@ -293,23 +293,10 @@ test("stopping an external terminal agent hides its session even after a supervi
   const cx = { stop_propagation() {}, notify() {}, spawn(fn: (cx: unknown) => Promise<void>) { tasks.push(fn); } };
   CLICKS.get(btn!)!({}, cx);
 
-  // The row leaves the list immediately, before the remote stop finishes.
+  while (tasks.length) await tasks.shift()!(cx);
   expect(idsOf(agents.rows({}, false))).not.toContain("external-agent-devbox:claude:sid-1:100");
   expect(agents.externalCount()).toBe(0);
-
-  // A supervisor restarts the same CLI with a new PID: the same session stays hidden.
-  const restarted = { ...ext, key: "devbox:claude:sid-1:200", pid: 200 };
-  agents.externalAgents = [restarted];
-  expect(idsOf(agents.rows({}, false))).not.toContain("external-agent-devbox:claude:sid-1:200");
-  expect(agents.externalCount()).toBe(0);
-
-  // A different session is still listed.
-  const other = { ...ext, key: "devbox:claude:sid-2:300", pid: 300, sessionId: "sid-2", title: "Other" };
-  agents.externalAgents = [restarted, other];
-  expect(idsOf(agents.rows({}, false))).toContain("external-agent-devbox:claude:sid-2:300");
-
-  while (tasks.length) await tasks.shift()!(cx);
-  expect(idsOf(agents.rows({}, false))).not.toContain("external-agent-devbox:claude:sid-1:200");
+  expect(storage.has("agents.dismissedExternal")).toBe(false);
 });
 
 test("Idle remove falls back to terminal.kill when an agent has no pane", () => {
@@ -511,6 +498,52 @@ test("long agent paths truncate the middle instead of the trailing folder name",
   expect(p2Narrow.endsWith("openapi_sign_handler".slice(-10))).toBe(true);
   expect(p2Narrow.endsWith("…")).toBe(false);
 });
+
+test("external terminal agents always appear below Idle whether dock Idle is off or on", () => {
+  const now = Date.now();
+  const list = [
+    agent("t-working", "working"),
+    agent("t-idle", "idle"),
+  ];
+  const changed = {
+    "t-working": { s: "working", at: now - 10_000 },
+    "t-idle": { s: "idle", at: now - 60_000 },
+  };
+  const ext = {
+    key: "devbox:claude:s1:100",
+    provider: "claude",
+    machine: "devbox",
+    pid: 100,
+    sessionId: "s1",
+    cwd: "/data00/codes/app",
+    title: "External task",
+    status: "idle",
+  };
+
+  // dock_idle off: external section follows Idle inline in main.
+  const plain = harness({ list, changed });
+  plain.agents.externalAgents = [ext];
+  const off = plain.agents.splitRows({}, false);
+  expect(off.dockedIdle).toBeNull();
+  expect(off.dockedExternal).toBeNull();
+  const offIds = idsOf(off.main);
+  expect(offIds.indexOf("agent-section-external")).toBeGreaterThan(offIds.indexOf("agent-section-status-idle"));
+
+  // dock_idle on: external section moves into dockedExternal (rendered below dockedIdle), not above Idle in main.
+  const docked = harness({ list, changed, sharedState: { "agents.dockIdle": true } });
+  docked.agents.externalAgents = [ext];
+  const on = docked.agents.splitRows({}, false);
+  expect(idsOf(on.main)).not.toContain("agent-section-external");
+  expect(on.dockedIdle).not.toBeNull();
+  expect(on.dockedExternal).not.toBeNull();
+  expect(idsOf(on.dockedExternal.header)).toContain("agent-section-external");
+  expect(idsOf(on.dockedExternal.rows)).toContain("external-agent-devbox:claude:s1:100");
+
+  // Flattened rows() also keeps external below Idle.
+  const flatIds = idsOf(docked.agents.rows({}, false));
+  expect(flatIds.indexOf("agent-section-external")).toBeGreaterThan(flatIds.indexOf("agent-section-status-idle"));
+});
+
 
 
 

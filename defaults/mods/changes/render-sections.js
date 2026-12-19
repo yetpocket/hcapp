@@ -269,7 +269,7 @@ function renderVisibleRepoHeader(view, source, count, t) {
     .hover((s) => s.bg(source.active ? t.selected : t.hover))
     .tooltip(source.root)
     .on_click((e, cx) => {
-      if (e?.modifiers?.platform || e?.modifiers?.control) { toggle(cx); return; }
+      if (e?.modifiers?.alt || e?.modifiers?.platform || e?.modifiers?.control) { toggle(cx); return; }
       if (!source.active && typeof view.showRepository === "function") view.showRepository(source.root, cx);
     })
     .on_mouse_down("right", (e, cx) => {
@@ -355,8 +355,7 @@ export function renderResourceGroups(view, t) {
         .px(8)
         .gap(5)
         .items_center()
-        .border_b(1)
-        .border_color(t.border)
+        .when(changesOpen, (e) => e.border_b(1).border_color(t.border))
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
@@ -519,12 +518,12 @@ export function renderRepositoriesSection(view, t) {
   rows.push(
     h_flex()
       .id("scm-section-repositories")
-      .h(26)
+      .h(28)
       .flex_none()
-      .px(6)
+      .px(8)
       .gap(5)
       .items_center()
-      .rounded(6)
+      .when(open, (e) => e.border_b(1).border_color(t.border))
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => {
@@ -565,9 +564,9 @@ export function renderRepositoriesSection(view, t) {
           .items_center()
           .rounded(4)
           .cursor_pointer()
-          .when(selected, (e) => e.bg(t.selected))
-          .hover((s) => s.bg(selected ? t.selected : t.hover))
-          .tooltip(repo.root)
+          .when(visible, (e) => e.bg(t.selected))
+          .hover((s) => s.bg(visible ? t.selected : t.hover))
+          .tooltip(`${repo.root} · Click to show only this repo, Alt+click to multi-select`)
           .on_click((e, cx) => {
             if (typeof view.clickRepo === "function") view.clickRepo(repo.root, e, cx);
             else view.toggleRepoVisible(repo.root, cx);
@@ -586,7 +585,7 @@ export function renderRepositoriesSection(view, t) {
               { size: 11, box: 16 },
             ),
           )
-          .child(icon("folder", 12, selected ? t.accent : visible ? t.muted : t.dim))
+          .child(icon("folder", 12, selected ? t.accent : visible ? t.foreground : t.dim))
           .when(isStarred, (e) => e.child(div().flex_none().text_size(10).text_color(t.blocked).child("★")))
           .child(div().flex_1().min_w(0).truncate().text_size(12.5).when(selected, (e) => e.font_medium()).text_color(visible ? t.foreground : t.muted).child(repo.name))
           .child(
@@ -1006,9 +1005,7 @@ export function renderGraphSection(view, t) {
       .px(8)
       .gap(5)
       .items_center()
-      .border_t(1)
-      .border_b(1)
-      .border_color(t.border)
+      .when(open, (e) => e.border_b(1).border_color(t.border))
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => {

@@ -901,6 +901,85 @@ test("Repositories can be multi-selected and their changes merge into visible so
   expect(h.gitOps).toContainEqual(["--literal-pathspecs", "add", "-A", "--", "x.ts"]);
 });
 
+test("Clicking a repo shows only that repo; Alt+click multi-selects repos for Changes", async () => {
+  const h = await panel();
+  h.view.repos = [
+    { root: "/repo-a", name: "repo-a", branch: "main" },
+    { root: "/repo-b", name: "repo-b", branch: "dev" },
+    { root: "/repo-c", name: "repo-c", branch: "feat" },
+  ];
+  h.view.root = "/repo-a";
+  h.view.visibleRepos = new Set(["/repo-a"]);
+
+  // Alt+click adds /repo-b without dropping /repo-a or switching the active repo.
+  h.view.clickRepo("/repo-b", { modifiers: { alt: true } }, h.cx);
+  expect([...h.view.visibleRepos]).toEqual(["/repo-a", "/repo-b"]);
+  expect(h.view.root).toBe("/repo-a");
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-a", "/repo-b"]);
+
+  // Alt+click adds /repo-c as a third visible repository.
+  h.view.clickRepo("/repo-c", { modifiers: { alt: true } }, h.cx);
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-a", "/repo-b", "/repo-c"]);
+
+  // Alt+click on an already-selected non-active repo hides it from Changes.
+  h.view.clickRepo("/repo-b", { modifiers: { alt: true } }, h.cx);
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-a", "/repo-c"]);
+
+  // Alt+click on the active repo removes it and switches active to another visible repo.
+  h.view.clickRepo("/repo-a", { modifiers: { alt: true } }, h.cx);
+  expect(h.view.root).toBe("/repo-c");
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-c"]);
+
+  // Multi-select again, then plain click on /repo-b: Changes shows ONLY /repo-b.
+  h.view.clickRepo("/repo-a", { modifiers: { alt: true } }, h.cx);
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-c", "/repo-a"]);
+  h.view.clickRepo("/repo-b", { modifiers: {} }, h.cx);
+  expect(h.view.root).toBe("/repo-b");
+  expect([...h.view.visibleRepos]).toEqual(["/repo-b"]);
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-b"]);
+
+  // Plain click on the already-active repo while multi-selected narrows Changes to only it.
+  h.view.clickRepo("/repo-a", { modifiers: { alt: true } }, h.cx);
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-b", "/repo-a"]);
+  h.view.clickRepo("/repo-b", { modifiers: {} }, h.cx);
+  expect(h.view.root).toBe("/repo-b");
+  expect([...h.view.visibleRepos]).toEqual(["/repo-b"]);
+});
+
+test("Split pane sash drag resizes section weights with clamping and persists them", async () => {
+  const h = await panel();
+  h.view.panesHeight = 600;
+  const panes = [
+    { id: "repositories", open: true, headerHeight: 28, autoFitPx: 88 },
+    { id: "changes", open: true, headerHeight: 28, autoFitPx: null },
+    { id: "graph", open: true, headerHeight: 30, autoFitPx: null },
+  ];
+
+  // Dragging Changes/Commits sash moves weight between them without freezing Repositories auto-fit.
+  const beforeChanges = h.view.sectionWeights.changes;
+  const beforeGraph = h.view.sectionWeights.graph;
+  h.view.startPaneDrag("changes", "graph", panes, 300, h.cx);
+  h.view.updatePaneDrag(400, h.cx);
+  expect(h.view.sectionWeights.changes).toBeGreaterThan(beforeChanges);
+  expect(h.view.sectionWeights.graph).toBeLessThan(beforeGraph);
+  expect(h.view.sectionWeights.changes + h.view.sectionWeights.graph).toBeCloseTo(beforeChanges + beforeGraph, 6);
+  expect(h.view.customRepoWeight).toBe(false);
+
+  // Extreme drag clamps so Commits is never squashed to zero.
+  h.view.updatePaneDrag(2000, h.cx);
+  expect(h.view.sectionWeights.graph).toBeGreaterThan(0.05);
+  h.view.finishPaneDrag(h.cx);
+  expect(h.sharedStore.get("changes.sectionWeights")).toMatchObject({
+    changes: h.view.sectionWeights.changes,
+    graph: h.view.sectionWeights.graph,
+    customRepo: false,
+  });
+
+  // Reset restores defaults.
+  h.view.resetPaneWeights(h.cx);
+  expect(h.view.sectionWeights).toEqual({ repositories: 0.24, changes: 0.42, graph: 0.34 });
+});
+
 test("View Changes opens a multi-file diff and steps through the group", async () => {
   const h = await panel({ "/repo-a": [{ raw: " M a.txt\0 M b.txt\0" }] }, {}, false, 50, { centerDiffLayout: true });
   h.view.viewGroupDiff("changes", h.cx);

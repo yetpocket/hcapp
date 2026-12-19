@@ -317,6 +317,49 @@ export function appendExternalTranscriptChunk(state, chunk) {
     : appendClaudeEntries(state, complete);
 }
 
+// Collapses consecutive tool calls into one expandable summary group so raw
+// command/stdout spam never buries the user's messages and assistant replies.
+export function groupPreviewEntries(entries) {
+  const out = [];
+  for (const entry of entries ?? []) {
+    if (!entry) continue;
+    if (entry.kind === "tool") {
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === "tool_group") {
+        prev.tools.push(entry);
+        if (entry.status === "running") prev.running = true;
+        else if (entry.status === "error") prev.errorCount++;
+        else prev.doneCount++;
+      } else {
+        out.push({
+          kind: "tool_group",
+          id: `tg-${entry.id}`,
+          tools: [entry],
+          running: entry.status === "running",
+          doneCount: entry.status === "done" ? 1 : 0,
+          errorCount: entry.status === "error" ? 1 : 0,
+          at: entry.at,
+        });
+      }
+    } else {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+export function previewUserText(text, expanded = false, maxChars = 420, maxLines = 10) {
+  const raw = String(text ?? "");
+  if (expanded) return { text: raw, truncated: false };
+  const lines = raw.split(/\r?\n/);
+  if (raw.length <= maxChars && lines.length <= maxLines) {
+    return { text: raw, truncated: false };
+  }
+  const sliced = lines.slice(0, maxLines).join("\n");
+  const clipped = sliced.length > maxChars ? sliced.slice(0, maxChars).trimEnd() : sliced.trimEnd();
+  return { text: `${clipped}…`, truncated: true };
+}
+
 // POSIX shell script run via:
 //   exec("sh", ["-c", POLL_EXTERNAL_SCRIPT, "external-preview", pid, cwd, hintPath, byteOffset, providerHint, sessionId, configDir], { on: machine, timeout: 15000 })
 // Reads bounded initial tail (<= 512KB) or incremental UTF-8-aligned DELTA chunks from the

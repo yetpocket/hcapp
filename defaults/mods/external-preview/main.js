@@ -10,6 +10,8 @@ import {
   POLL_EXTERNAL_SCRIPT,
   createExternalTranscript,
   appendExternalTranscriptChunk,
+  groupPreviewEntries,
+  previewUserText,
 } from "./transcript.js";
 
 const EXTERNAL_KEY = "external.preview";
@@ -60,6 +62,8 @@ export default class ExternalPreview extends View {
     this.following = true;
     this.wantScrollBottom = false;
     this.lastEntryCount = 0;
+    this.expandedToolGroups = new Set();
+    this.expandedUsers = new Set();
 
     if (!checking() && cx?.timer?.every) {
       cx.timer.every(1000, cx => {
@@ -90,6 +94,8 @@ export default class ExternalPreview extends View {
       this.following = true;
       this.wantScrollBottom = true;
       this.lastEntryCount = 0;
+      this.expandedToolGroups.clear();
+      this.expandedUsers.clear();
     } else if (scope && this.scopeAnchor && scope !== this.scopeAnchor) {
       // User switched to a different tab or space: leave external preview.
       this.exitPreview();
@@ -229,18 +235,22 @@ export default class ExternalPreview extends View {
   syncScroll(entryCount) {
     const content = this.scroll.content_size?.() ?? { height: 0 };
     const viewport = this.scroll.viewport_size?.() ?? { height: 0 };
-    const offsetY = this.scroll.offset?.()?.y ?? 0;
+    const offsetY = Math.max(0, Number(this.scroll.offset?.()?.y) || 0);
     const maxScroll = Math.max(0, (content.height || 0) - (viewport.height || 0));
     if (maxScroll > 0 && !this.wantScrollBottom) {
-      const distFromBottom = maxScroll + offsetY;
+      const distFromBottom = maxScroll - offsetY;
       this.following = distFromBottom <= 36;
     }
     if (entryCount !== this.lastEntryCount) {
       this.lastEntryCount = entryCount;
       if (this.following) this.wantScrollBottom = true;
     }
-    if (this.wantScrollBottom && maxScroll > 0) {
-      this.scroll.set_offset({ x: 0, y: -maxScroll });
+    if (this.wantScrollBottom && entryCount > 0) {
+      if (typeof this.scroll.scroll_to_bottom === "function") {
+        this.scroll.scroll_to_bottom();
+      } else if (maxScroll > 0 && typeof this.scroll.set_offset === "function") {
+        this.scroll.set_offset(0, maxScroll);
+      }
       this.wantScrollBottom = false;
     }
   }
@@ -261,36 +271,80 @@ export default class ExternalPreview extends View {
     return null;
   }
 
+  renderToolRow(t, tool, mono) {
+    const dotColor = tool.status === "error" ? t.blocked : tool.status === "running" ? t.working : t.dim;
+    return v_flex().id(`ext-tool-${tool.id}`).w_full().py(2).gap(2)
+      .child(h_flex().gap(7).items_center().font_family(mono).text_size(11.5)
+        .child(div().flex_none().text_color(dotColor).child("●"))
+        .child(div().flex_none().font_medium().text_color(t.muted).child(tool.name))
+        .when(Boolean(tool.detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(tool.detail))))
+      .when(Boolean(tool.output), el => el.child(
+        div().pl(16).pr(4).font_family(mono).text_size(11).text_color(tool.status === "error" ? t.blocked : t.dim)
+          .whitespace_normal().child(tool.output),
+      ));
+  }
+
   renderEntry(t, entry, mono) {
     if (entry.kind === "user") {
-      return v_flex().id(`ext-row-${entry.id}`).w_full().py(6).px(10).rounded(6).bg(t.surface).border_1().border_color(t.border)
-        .child(h_flex().gap(8).items_start()
-          .child(div().flex_none().font_family(mono).text_size(12.5).font_semibold().text_color(t.accent).child("❯"))
-          .child(div().flex_1().min_w(0).font_family(mono).text_size(12.5).text_color(t.foreground)
-            .child(TextView.markdown(`ext-md-${entry.id}`, entry.text).selectable())));
+      const expanded = this.expandedUsers.has(entry.id);
+      const { text: shownText, truncated } = previewUserText(entry.text, expanded);
+      const showToggle = truncated || expanded;
+      return h_flex().id(`ext-row-${entry.id}`).w_full().max_w(780).justify_end()
+        .child(v_flex().max_w(580).items_end().gap(4)
+          .child(div().w_full().px(14).py(10).rounded(12)
+            .bg(t.accent + "28").border_1().border_color(t.accent + "45")
+            .text_size(13).text_color(t.foreground)
+            .child(TextView.markdown(`ext-md-${entry.id}`, shownText).raw_html(false).selectable()))
+          .when(showToggle, el => el.child(
+            h_flex().id(`ext-user-toggle-${entry.id}`).px(4).py(1).gap(4).items_center()
+              .text_size(11.5).text_color(t.muted).cursor_pointer().hover(s => s.text_color(t.foreground))
+              .on_click((_e, cx) => {
+                if (this.expandedUsers.has(entry.id)) this.expandedUsers.delete(entry.id);
+                else this.expandedUsers.add(entry.id);
+                cx.notify();
+              })
+              .child(svg(`mods/workspace-chrome/chevron-${expanded ? "down" : "right"}.svg`).size(11))
+              .child(expanded ? "收起" : "展开全文"),
+          )));
     }
-    if (entry.kind === "tool") {
-      const dotColor = entry.status === "error" ? t.blocked : entry.status === "running" ? t.working : t.dim;
-      return v_flex().id(`ext-row-${entry.id}`).w_full().px(4).py(2).gap(2)
-        .child(h_flex().gap(7).items_center().font_family(mono).text_size(12)
-          .child(div().flex_none().text_color(dotColor).child("●"))
-          .child(div().flex_none().font_medium().text_color(t.muted).child(entry.name))
-          .when(Boolean(entry.detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(entry.detail))))
-        .when(Boolean(entry.output), el => el.child(
-          div().pl(16).pr(4).font_family(mono).text_size(11.5).text_color(entry.status === "error" ? t.blocked : t.dim)
-            .whitespace_normal().child(entry.output),
+    if (entry.kind === "tool_group") {
+      const expanded = this.expandedToolGroups.has(entry.id);
+      const total = entry.tools.length;
+      const lastRunning = [...entry.tools].reverse().find(tool => tool.status === "running");
+      const summary = entry.running
+        ? `正在运行${lastRunning?.name ? ` ${lastRunning.name}` : "命令"} · 已完成 ${entry.doneCount} 步`
+        : entry.errorCount > 0
+          ? `已工作 ${total} 步 · ${entry.errorCount} 项出错`
+          : `已工作 ${total} 步`;
+      return v_flex().id(`ext-row-${entry.id}`).w_full().max_w(780).gap(4)
+        .child(h_flex().id(`ext-tg-toggle-${entry.id}`).py(4).px(2).gap(6).items_center()
+          .text_size(12.5).text_color(t.muted).cursor_pointer().hover(s => s.text_color(t.foreground))
+          .on_click((_e, cx) => {
+            if (this.expandedToolGroups.has(entry.id)) this.expandedToolGroups.delete(entry.id);
+            else this.expandedToolGroups.add(entry.id);
+            cx.notify();
+          })
+          .when(entry.running, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)))
+          .child(div().child(summary))
+          .child(svg(`mods/workspace-chrome/chevron-${expanded ? "down" : "right"}.svg`).size(11)))
+        .when(expanded, el => el.child(
+          v_flex().ml(6).pl(12).py(2).gap(4).border_l(1).border_color(t.border)
+            .children(entry.tools.map(tool => this.renderToolRow(t, tool, mono))),
         ));
     }
+    if (entry.kind === "tool") {
+      return div().w_full().max_w(780).child(this.renderToolRow(t, entry, mono));
+    }
     if (entry.kind === "system" || entry.kind === "error") {
-      return div().id(`ext-row-${entry.id}`).w_full().px(4).py(3)
+      return div().id(`ext-row-${entry.id}`).w_full().max_w(780).px(4).py(3)
         .font_family(mono).text_size(11.5)
         .text_color(entry.kind === "error" ? t.blocked : t.dim)
         .child(`─ ${entry.text}`);
     }
     // assistant
-    return div().id(`ext-row-${entry.id}`).w_full().px(4).py(4)
-      .font_family(mono).text_size(12.5).text_color(t.foreground)
-      .child(TextView.markdown(`ext-md-${entry.id}`, entry.text).selectable());
+    return div().id(`ext-row-${entry.id}`).w_full().max_w(780).px(2).py(4)
+      .text_size(13).text_color(t.foreground)
+      .child(TextView.markdown(`ext-md-${entry.id}`, entry.text).raw_html(false).selectable());
   }
 
   render(cx) {
@@ -315,6 +369,7 @@ export default class ExternalPreview extends View {
 
     const sync = this.syncByKey.get(ext.key) ?? null;
     const entries = sync?.transcript?.entries ?? [];
+    const grouped = groupPreviewEntries(entries);
     const loading = !sync?.hasLoaded && entries.length === 0;
     const machineLabel = ext.machine ?? "This computer";
     const providerLabel = ext.provider === "codex" ? "Codex" : "Claude Code";
@@ -350,9 +405,9 @@ export default class ExternalPreview extends View {
             .tooltip("关闭只读预览并返回终端")
             .on_click(() => this.exitPreview())
             .child(svg("mods/workspace-chrome/x.svg").size(13)))))
-      // Read-only terminal content viewport
+      // Read-only conversation viewport
       .child(div().relative().flex_1().min_h(0).w_full()
-        .child(v_flex().id("external-preview-viewport").size_full().px(18).py(14).gap(6)
+        .child(v_flex().id("external-preview-viewport").size_full().px(20).py(16).gap(10).items_center()
           .overflow_y_scroll().track_scroll(this.scroll)
           .when(loading, el => el.child(
             h_flex().flex_1().items_center().justify_center().gap(8).py(32).text_size(12.5).text_color(t.muted)
@@ -362,13 +417,11 @@ export default class ExternalPreview extends View {
           .when(!loading && entries.length === 0, el => el.child(
             v_flex().flex_1().items_center().justify_center().py(32).gap(8)
               .child(providerIcon(ext.provider, 24))
-              .child(div().text_size(13).text_color(t.muted).child("该外部终端会话暂无可展示的输出记录"))
-              .child(div().text_size(12).text_color(t.dim).child("点击下方「接管到新终端」可在 Herdr 中打开实时终端并继续")),
+              .child(div().text_size(13).text_color(t.muted).child("该外部终端会话暂无可展示的对话记录"))
+              .child(div().text_size(12).text_color(t.dim).child("点击下方「接管」可在 Herdr 中打开实时终端并继续")),
           ))
-          .when(entries.length > 0, el => el
-            .child(div().pb(6).font_family(mono).text_size(11.5).text_color(t.dim)
-              .child(`# ${providerLabel} · ${pathText || ext.cwd} · PID ${ext.pid}`))
-            .children(entries.map(entry => this.renderEntry(t, entry, mono)))))
+          .when(grouped.length > 0, el => el
+            .children(grouped.map(entry => this.renderEntry(t, entry, mono)))))
         .child(Scrollbar.vertical("external-preview-viewport").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8)))
       // Bottom takeover bar
       .child(h_flex().id("external-preview-takeover-bar").w_full().px(18).py(12).gap(12).flex_none()
@@ -380,13 +433,13 @@ export default class ExternalPreview extends View {
           .child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.dim)
             .child(div().truncate().child(pathText || ext.cwd || ""))
             .when(Boolean(modelLabel), el => el.child(div().flex_none().child(`· ${modelLabel}`)))))
-        .child(h_flex().id("external-preview-takeover").h(32).px(14).gap(6).flex_none()
+        .child(h_flex().id("external-preview-takeover").h(30).px(16).flex_none()
           .items_center().justify_center().rounded(8)
-          .bg(t.accent).text_size(12.5).font_medium().text_color("#ffffff")
-          .cursor_pointer().hover(s => s.opacity(0.9))
+          .bg(t.raised).border_1().border_color(t.input)
+          .text_size(12.5).font_medium().text_color(t.foreground)
+          .cursor_pointer().hover(s => s.bg(t.selected))
           .tooltip("安全停止原终端进程并在新的终端 Tab 中继续此会话")
           .on_click(() => this.openTakeover(ext))
-          .child(svg("mods/external-preview/terminal.svg").size(13).text_color("#ffffff"))
-          .child("接管到新终端")));
+          .child("接管")));
   }
 }

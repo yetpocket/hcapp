@@ -536,6 +536,8 @@ export default class extends View {
           this.view.ensureExtraComposer(this.view.sourceFor("/fixture/other"));
           cx.notify();
         }
+        else if (cmd === "collapse-commits") { this.view.sections.graph = false; cx.notify(); }
+        else if (cmd === "expand-commits") { this.view.sections.graph = true; cx.notify(); }
         else if (cmd === "noop") { setShared("debug.tick", Date.now()); cx.notify(); }
       }
     });
@@ -641,6 +643,18 @@ export default class extends View {
     assert!(commits_scroller.contains("overflow_y_scroll"), "{commits_scroller}");
     let file_row = tree.lines().find(|line| line.contains("scm-file-changes-src/both.rs")).expect("a file row in the flat list");
     assert!(file_row.contains(".pl[Number(25.0)]"), "list-view file names line up with the group label: {file_row}");
+
+    // Collapsing Commits gives Changes full flex_1 so the collapsed Commits header sits flush at the bottom.
+    cmd_tx.try_send("collapse-commits".into()).unwrap();
+    visual.run_until_parked();
+    let collapsed_tree = draw(&mut visual);
+    let changes_pane = collapsed_tree.lines().find(|line| line.contains("\"scm-pane-changes\"")).expect("changes pane");
+    let graph_pane = collapsed_tree.lines().find(|line| line.contains("\"scm-pane-graph\"")).expect("graph pane");
+    assert!(changes_pane.contains(".flex_1"), "Changes must take full remaining height when Commits is collapsed: {changes_pane}");
+    assert!(graph_pane.contains(".flex_none"), "Collapsed Commits header must stay pinned at the bottom: {graph_pane}");
+    cmd_tx.try_send("expand-commits".into()).unwrap();
+    visual.run_until_parked();
+    draw(&mut visual);
 
     for (cmd, expected) in [
         ("tree", "src"),
@@ -1034,7 +1048,13 @@ fn sheet_side_docks_idle_agents_at_bottom_when_toggle_enabled(cx: &mut TestAppCo
     docked_vals.insert("layoutOptions".into(), json!({"dock_idle": true}));
     let docked = describe_with_values(
         cx, &staged, "mods/sheet-side", docked_vals,
-        Some("this.agents.idleOpen = true;"),
+        Some(r#"
+            this.agents.idleOpen = true;
+            this.agents.externalAgents = [{
+                key: "devbox:claude:s1:100", provider: "claude", machine: "devbox",
+                pid: 100, sessionId: "s1", cwd: "/repo", title: "External task", status: "idle"
+            }];
+        "#),
     ).unwrap();
     assert!(docked.contains("sheet-agents-idle-dock"), "{docked}");
     assert!(docked.contains("sheet-agents-idle-list"), "{docked}");
@@ -1042,6 +1062,7 @@ fn sheet_side_docks_idle_agents_at_bottom_when_toggle_enabled(cx: &mut TestAppCo
     assert!(docked.find("sheet-agents").unwrap() < docked.find("sheet-agents-idle-dock").unwrap(), "{docked}");
     assert!(docked.find("agent-section-status-working").unwrap() < docked.find("sheet-agents-idle-dock").unwrap(), "{docked}");
     assert!(docked.find("sheet-agents-idle-dock").unwrap() < docked.find("agent-section-status-idle").unwrap(), "{docked}");
+    assert!(docked.find("agent-section-status-idle").unwrap() < docked.find("agent-section-external").unwrap(), "external agents must render below Idle even when Idle is docked: {docked}");
 
     // Real VisualTestContext layout check: 1 Done agent + 6 Idle agents in a 700px sidebar ->
     // #sheet-agents-idle-dock must expand to full ~286px (showing all 6 rows, NOT clipped or capped!).
@@ -2051,8 +2072,8 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
                 provider: "claude",
                 model: "claude-opus-4-6",
                 entries: [
-                    { id: "u1", kind: "user", text: "你好", at: 1700000000000 },
-                    { id: "t1", kind: "tool", name: "Bash", detail: "git status", output: "", status: "done", at: 1700000000500 },
+                    { id: "u1", kind: "user", text: "<user_message>\n你好\n</user_message>\n<sender name=\"测试\" />", at: 1700000000000 },
+                    { id: "t1", kind: "tool", name: "Bash", detail: "git status", output: "raw stdout", status: "done", at: 1700000000500 },
                     { id: "a1", kind: "assistant", text: "你好！有什么可以帮你的吗？", at: 1700000001000 }
                 ]
             }
@@ -2060,11 +2081,16 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     "#;
     let preview_tree = describe_with_values(cx, &staged, "mods/external-preview", preview_values, Some(preview_setup)).unwrap();
     assert!(preview_tree.contains("external-preview-header"), "{preview_tree}");
+    assert!(preview_tree.contains("<user_message>"), "user message XML tags must remain visible: {preview_tree}");
+    assert!(preview_tree.contains(":raw_html[Bool(false)]"), "markdown must keep literal XML tags: {preview_tree}");
+    assert!(preview_tree.contains("已工作 1 步"), "tool calls must collapse into a summary row by default: {preview_tree}");
+    assert!(!preview_tree.contains("raw stdout"), "collapsed tool output must not flood the timeline: {preview_tree}");
     assert!(preview_tree.contains("你好！有什么可以帮你的吗？"), "{preview_tree}");
     assert!(preview_tree.contains("external-preview-takeover-bar"), "{preview_tree}");
     assert!(preview_tree.contains("external-preview-takeover"), "{preview_tree}");
     assert!(preview_tree.contains("在外部终端中的 Claude Code"), "{preview_tree}");
-    assert!(preview_tree.contains("接管到新终端"), "{preview_tree}");
+    assert!(preview_tree.contains("\"接管\""), "{preview_tree}");
+    assert!(!preview_tree.contains("接管到新终端"), "{preview_tree}");
 
     // Tab bar shows the external preview tab as active with a close button and no Chat/Terminal toggle.
     let mut tabs_values = fixture(true, props(), updates("current", "current"));

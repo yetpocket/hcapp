@@ -122,7 +122,26 @@ export default class Changes extends View {
     this.allowNoVerify = typeof shared === "function" && shared("changes.allowNoVerify") === true;
     this.smartCommit = typeof shared === "function" && shared("changes.smartCommit") === true;
     this.commitBodies = new Map();
-    this.listScroll = typeof ScrollHandle !== "undefined" && typeof ScrollHandle.new === "function" ? ScrollHandle.new() : null;
+    const newScroll = () => (typeof ScrollHandle !== "undefined" && typeof ScrollHandle.new === "function" ? ScrollHandle.new() : null);
+    this.repoScroll = newScroll();
+    this.changesScroll = newScroll();
+    this.graphScroll = newScroll();
+    this.listScroll = this.changesScroll;
+    const savedWeights = typeof shared === "function" ? shared("changes.sectionWeights") : null;
+    const validWeights = Boolean(
+      savedWeights && typeof savedWeights === "object"
+      && Number(savedWeights.repositories) > 0 && Number(savedWeights.changes) > 0 && Number(savedWeights.graph) > 0,
+    );
+    this.customRepoWeight = Boolean(validWeights && savedWeights.customRepo === true);
+    this.sectionWeights = validWeights
+      ? {
+          repositories: Number(savedWeights.repositories),
+          changes: Number(savedWeights.changes),
+          graph: Number(savedWeights.graph),
+        }
+      : { repositories: 0.24, changes: 0.42, graph: 0.34 };
+    this.panesHeight = 0;
+    this.paneDrag = null;
     this.files = [];
     this.groups = { merge: [], staged: [], changes: [] };
     this.rows = [];
@@ -1045,8 +1064,6 @@ export default class Changes extends View {
     });
   }
 
-  // VS Code's Repositories view: a click selects a repository; clicking the
-  // active one again puts it away when another stays visible.
   // Worktrees and "Show in Changes & Commits" make a repository visible first.
   showRepository(root, cx) {
     if (!root) return;
@@ -1058,52 +1075,61 @@ export default class Changes extends View {
     cx.notify();
   }
 
+  deleteVisibleRepo(root) {
+    for (const candidate of [...this.visibleRepos]) {
+      if (sameRoot(candidate, root, this.on)) this.visibleRepos.delete(candidate);
+    }
+  }
+
+  // Plain click shows only the clicked repository under Changes and makes it
+  // the active repository for Commits.
+  selectOnlyRepository(root, cx) {
+    if (!root) return;
+    this.storeActiveSnapshot();
+    const alreadyActive = sameRoot(root, this.root, this.on);
+    this.visibleRepos = new Set([root]);
+    this.persistVisibleRepos();
+    if (!alreadyActive) {
+      this.selectRepository(root, cx);
+    }
+    this.refreshVisibleRepos(cx);
+    cx.notify();
+  }
+
+  // Alt+click (and Cmd/Ctrl+click) multi-selects repositories for Changes;
+  // a plain click narrows Changes to only the clicked repository.
   clickRepo(root, event, cx) {
     const modifiers = event?.modifiers ?? {};
-    if (modifiers.platform || modifiers.control) {
-      // Modifier-click changes visibility without replacing the active repo
-      // when an alternative is already shown.
-      this.storeActiveSnapshot();
-      if (sameRoot(root, this.root, this.on)) {
-        const next = this.nextVisibleRoot(root);
-        if (next) {
-          this.visibleRepos.delete(root);
-          this.selectRepository(next, cx);
-        }
-      } else if (this.visibleRepos.has(root)) {
-        this.visibleRepos.delete(root);
-      } else {
-        this.visibleRepos.add(root);
-      }
-      this.persistVisibleRepos();
-      this.refreshVisibleRepos(cx);
-      cx.notify();
+    if (modifiers.alt || modifiers.platform || modifiers.control) {
+      this.toggleRepoVisible(root, cx, { keepActive: true });
       return;
     }
-    this.toggleRepoVisible(root, cx);
+    this.selectOnlyRepository(root, cx);
   }
 
   nextVisibleRoot(exclude = null) {
     const known = new Set((this.repos ?? []).map((r) => r.root));
-    return [...this.visibleRepos].find((r) => r !== exclude && (known.has(r) || this.repoSnapshots.has(r))) ?? null;
+    return [...this.visibleRepos].find((r) =>
+      (!exclude || !sameRoot(r, exclude, this.on)) && (known.has(r) || this.repoSnapshots.has(r)),
+    ) ?? null;
   }
 
-  toggleRepoVisible(root, cx) {
+  toggleRepoVisible(root, cx, { keepActive = false } = {}) {
     if (!root) return;
     if (sameRoot(root, this.root, this.on)) {
       const next = this.nextVisibleRoot(root);
       if (next) {
-        this.visibleRepos.delete(root);
+        this.deleteVisibleRepo(root);
         this.storeActiveSnapshot();
         this.selectRepository(next, cx);
       }
-    } else if (this.visibleRepos.has(root)) {
-      this.storeActiveSnapshot();
-      this.selectRepository(root, cx);
+    } else if (this.isRepoVisible(root)) {
+      this.deleteVisibleRepo(root);
     } else {
       this.storeActiveSnapshot();
+      if (this.root && !this.isRepoVisible(this.root)) this.visibleRepos.add(this.root);
       this.visibleRepos.add(root);
-      this.selectRepository(root, cx);
+      if (!keepActive || !this.root) this.selectRepository(root, cx);
     }
     this.persistVisibleRepos();
     this.refreshVisibleRepos(cx);
@@ -2030,6 +2056,14 @@ export default class Changes extends View {
     return at;
   }
 
+  scrollToNavRow(row) {
+    if (!row || row.rowIndex < 0) return;
+    const handle = row.section === "repo" ? this.repoScroll
+      : row.section === "graph" ? this.graphScroll
+      : this.changesScroll;
+    handle?.scroll_to_item(row.rowIndex);
+  }
+
   moveFocus(delta, cx) {
     if (!this.navRows.length) return false;
     let at = this.navIndex();
@@ -2037,7 +2071,7 @@ export default class Changes extends View {
     const next = Math.max(0, Math.min(this.navRows.length - 1, at + delta));
     const row = this.navRows[next];
     this.focusRowKey = row.key;
-    this.listScroll?.scroll_to_item(row.rowIndex);
+    this.scrollToNavRow(row);
     cx.notify();
     return true;
   }
@@ -2055,7 +2089,7 @@ export default class Changes extends View {
     } else if (row.type === "commit") {
       this.openCommitDiff(row.commit, cx);
     } else if (row.type === "repo") {
-      this.toggleRepoVisible(row.root, cx);
+      this.selectOnlyRepository(row.root, cx);
     } else if (row.type === "commit-file") {
       this.openCommitFileDiff(row.commit, row.path, cx, row.source);
     }
@@ -2065,7 +2099,12 @@ export default class Changes extends View {
 
   toggleFocusedSelection(cx) {
     const row = this.navRows[this.navIndex()];
-    if (!row || row.type !== "file") return false;
+    if (!row) return false;
+    if (row.type === "repo") {
+      this.toggleRepoVisible(row.root, cx, { keepActive: true });
+      return true;
+    }
+    if (row.type !== "file") return false;
     const key = this.fileKey(row.item, row.group, row.source);
     if (this.selectedFiles.has(key)) this.selectedFiles.delete(key);
     else this.selectedFiles.add(key);
@@ -3357,6 +3396,255 @@ export default class Changes extends View {
       );
   }
 
+  persistSectionWeights() {
+    try { setShared?.("changes.sectionWeights", { ...this.sectionWeights, customRepo: this.customRepoWeight }); } catch {}
+  }
+
+  resetPaneWeights(cx) {
+    this.sectionWeights = { repositories: 0.24, changes: 0.42, graph: 0.34 };
+    this.customRepoWeight = false;
+    this.paneDrag = null;
+    this.persistSectionWeights();
+    cx.notify();
+  }
+
+  startPaneDrag(upper, lower, panes, y, cx) {
+    const collapsedPx = panes.filter((p) => !p.open).reduce((sum, p) => sum + (p.headerHeight ?? 28), 0);
+    const openPanes = panes.filter((p) => p.open);
+    const sashPx = Math.max(0, openPanes.length - 1) * 4;
+    const totalAvail = Math.max(160, (this.panesHeight || 600) - collapsedPx - sashPx);
+
+    const touchesRepo = upper === "repositories" || lower === "repositories";
+    const repoPane = openPanes.find((p) => p.id === "repositories");
+    let flexAvail = totalAvail;
+    if (touchesRepo && repoPane?.autoFitPx) {
+      // Snapshot the current auto-fit pixel height into a weight so dragging
+      // starts smoothly with no jump.
+      const repoW = Math.max(0.1, Math.min(0.6, repoPane.autoFitPx / totalAvail));
+      const others = openPanes.filter((p) => p.id !== "repositories");
+      const otherSum = others.reduce((s, p) => s + (this.sectionWeights[p.id] ?? 0.33), 0) || 1;
+      const nextWeights = { ...this.sectionWeights, repositories: repoW };
+      for (const p of others) {
+        nextWeights[p.id] = ((this.sectionWeights[p.id] ?? 0.33) / otherSum) * (1 - repoW);
+      }
+      this.sectionWeights = nextWeights;
+      this.customRepoWeight = true;
+    } else if (!touchesRepo && repoPane?.autoFitPx) {
+      flexAvail = Math.max(160, totalAvail - repoPane.autoFitPx);
+    }
+
+    const flexPanes = openPanes.filter((p) => p.id !== "repositories" || !p.autoFitPx || touchesRepo);
+    const totalWeight = flexPanes.reduce((s, p) => s + (this.sectionWeights[p.id] ?? 0.33), 0) || 1;
+    this.paneDrag = {
+      upper,
+      lower,
+      startY: y,
+      startUpper: this.sectionWeights[upper] ?? 0.33,
+      startLower: this.sectionWeights[lower] ?? 0.33,
+      totalWeight,
+      availPx: flexAvail,
+    };
+    cx.notify();
+  }
+
+  updatePaneDrag(y, cx) {
+    const drag = this.paneDrag;
+    if (!drag) return;
+    const dy = y - drag.startY;
+    const dw = (dy / Math.max(120, drag.availPx)) * drag.totalWeight;
+    const sum = drag.startUpper + drag.startLower;
+    const minW = Math.min(sum * 0.45, (72 / Math.max(120, drag.availPx)) * drag.totalWeight);
+    const nextUpper = Math.max(minW, Math.min(sum - minW, drag.startUpper + dw));
+    const nextLower = sum - nextUpper;
+    this.sectionWeights = {
+      ...this.sectionWeights,
+      [drag.upper]: nextUpper,
+      [drag.lower]: nextLower,
+    };
+    cx.notify();
+  }
+
+  finishPaneDrag(cx) {
+    if (!this.paneDrag) return;
+    this.paneDrag = null;
+    this.persistSectionWeights();
+    cx.notify();
+  }
+
+  renderSplitPanes(t, repoRows, resourceRows, graphRows, centerDiff) {
+    const panes = [];
+    if (repoRows && repoRows.length > 0) {
+      const open = this.sections.repositories !== false;
+      const body = repoRows.slice(1);
+      let autoFitPx = null;
+      if (open && !this.customRepoWeight && body.length > 0) {
+        const raw = 28 + body.length * 28 + 6;
+        const cap = this.panesHeight > 0 ? Math.max(84, Math.floor(this.panesHeight * 0.28)) : 146;
+        if (raw <= cap) autoFitPx = raw;
+      }
+      panes.push({
+        id: "repositories",
+        scrollId: "changes-repos-list",
+        scroll: this.repoScroll,
+        open,
+        header: repoRows[0],
+        headerHeight: 28,
+        body,
+        autoFitPx,
+      });
+    }
+
+    const changesHasHeader = Boolean(this.root && resourceRows.length > 0);
+    const changesOpen = !changesHasHeader || this.sections.changesView !== false;
+    const changesBody = changesHasHeader ? resourceRows.slice(1) : resourceRows;
+    if (this.limited && changesOpen) {
+      changesBody.push(div().px(10).py(4).text_size(10.5).text_color(t.dim).child("Showing the first 1,000 changed files"));
+    }
+    panes.push({
+      id: "changes",
+      scrollId: "changes-list",
+      scroll: this.changesScroll,
+      open: changesOpen,
+      header: changesHasHeader ? resourceRows[0] : null,
+      headerHeight: 28,
+      body: changesBody,
+      autoFitPx: null,
+    });
+
+    if (graphRows && graphRows.length > 0) {
+      panes.push({
+        id: "graph",
+        scrollId: "changes-commits-list",
+        scroll: this.graphScroll,
+        open: this.sections.graph !== false,
+        header: graphRows[0],
+        headerHeight: 30,
+        body: graphRows.slice(1),
+        autoFitPx: null,
+      });
+    }
+
+    const openCount = panes.filter((p) => p.open).length;
+    const flexPanes = openCount === 1
+      ? panes.filter((p) => p.open)
+      : panes.filter((p) => p.open && !p.autoFitPx);
+    const flexWeightSum = flexPanes.reduce((sum, p) => sum + (this.sectionWeights[p.id] ?? 0.33), 0) || 1;
+    const children = [];
+    let lastOpenId = null;
+
+    for (let i = 0; i < panes.length; i++) {
+      const pane = panes[i];
+      const hasAbove = i > 0;
+      const canResize = hasAbove && pane.open && lastOpenId !== null;
+
+      if (canResize) {
+        const upperId = lastOpenId;
+        const lowerId = pane.id;
+        const activeDrag = this.paneDrag?.upper === upperId && this.paneDrag?.lower === lowerId;
+        children.push(
+          div()
+            .id(`scm-sash-${upperId}-${lowerId}`)
+            .h(4)
+            .flex_none()
+            .cursor_row_resize()
+            .flex()
+            .items_center()
+            .when(activeDrag, (e) => e.bg(t.accent + "44"))
+            .hover((s) => s.bg(t.accent + "33"))
+            .on_mouse_down("left", (e, cx) => {
+              cx.stop_propagation();
+              if (e.click_count === 2) {
+                this.resetPaneWeights(cx);
+                return;
+              }
+              this.startPaneDrag(upperId, lowerId, panes, e.position?.y ?? 0, cx);
+            })
+            .child(div().w_full().h(1).bg(activeDrag ? t.accent : t.border)),
+        );
+      }
+
+      const needsTopBorder = hasAbove && !canResize;
+      if (!pane.open) {
+        children.push(
+          v_flex()
+            .id(`scm-pane-${pane.id}`)
+            .flex_none()
+            .when(needsTopBorder, (e) => e.border_t(1).border_color(t.border))
+            .when(Boolean(pane.header), (e) => e.child(pane.header)),
+        );
+        continue;
+      }
+
+      let paneBox = v_flex()
+        .id(`scm-pane-${pane.id}`)
+        .min_h(openCount > 1 ? 64 : 0)
+        .overflow_hidden()
+        .when(needsTopBorder, (e) => e.border_t(1).border_color(t.border));
+
+      if (openCount === 1 || (flexPanes.length === 1 && !pane.autoFitPx)) {
+        paneBox = paneBox.flex_1();
+      } else if (pane.autoFitPx) {
+        paneBox = paneBox.flex_none().h(pane.autoFitPx);
+      } else {
+        // Scale flex-grow so the active flex panes always sum to 100 (>= 1.0):
+        // in CSS/Taffy flexbox, a total flex-grow < 1 leaves unused blank space
+        // below the last pane (e.g. under a collapsed Commits header).
+        const normalized = ((this.sectionWeights[pane.id] ?? 0.33) / flexWeightSum) * 100;
+        paneBox = paneBox.flex_grow(normalized).flex_shrink_1().flex_basis(0);
+      }
+
+      paneBox = paneBox
+        .when(Boolean(pane.header), (e) => e.child(pane.header))
+        .child(
+          div()
+            .flex_1()
+            .min_h(0)
+            .relative()
+            .overflow_hidden()
+            .child(
+              v_flex()
+                .id(pane.scrollId)
+                .absolute()
+                .inset_0()
+                .overflow_y_scroll()
+                .pb(6)
+                .when(Boolean(pane.scroll), (e) => e.track_scroll(pane.scroll))
+                .children(pane.body),
+            )
+            .child(Scrollbar.vertical(pane.scrollId).viewport_from_layout().absolute().inset_0()),
+        );
+
+      children.push(paneBox);
+      lastOpenId = pane.id;
+    }
+
+    return v_flex()
+      .id("changes-panes")
+      .flex_1()
+      .min_h(80)
+      .overflow_hidden()
+      .when(!centerDiff, (e) => e.border_b(1).border_color(t.border))
+      .on_size_change((size, cx) => {
+        const h = Math.round(size?.height ?? 0);
+        if (h > 0 && Math.abs(h - this.panesHeight) >= 2) {
+          this.panesHeight = h;
+          cx.notify();
+        }
+      })
+      .on_window_mouse_move((e, cx) => {
+        if (!this.paneDrag) return;
+        if (e.pressed_button !== "left") {
+          this.finishPaneDrag(cx);
+          return;
+        }
+        this.updatePaneDrag(e.position?.y ?? this.paneDrag.startY, cx);
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (this.paneDrag) this.finishPaneDrag(cx);
+      })
+      .children(children);
+  }
+
   render(cx) {
     if (this._diffView) return this._diffView.render(cx);
 
@@ -3383,14 +3671,14 @@ export default class Changes extends View {
     this.navSection = "graph";
     const graphRows = renderGraphSection(this, t);
     this.navSection = null;
-    // ScrollHandle addresses direct children of the scroller. Shift each
-    // section's local row index by the rows that come before it.
-    const sectionBase = {
-      repo: 0,
-      resource: repoRows?.length ?? 0,
-      graph: (repoRows?.length ?? 0) + resourceRows.length + (this.limited ? 1 : 0),
+    // Each pane pins its header above its own scroller, so body child indices
+    // inside that scroller are shifted down by 1 when a header is present.
+    const pinnedOffset = {
+      repo: repoRows?.length ? 1 : 0,
+      resource: (this.root && resourceRows.length) ? 1 : 0,
+      graph: graphRows?.length ? 1 : 0,
     };
-    for (const row of this.navRows) row.rowIndex += sectionBase[row.section] ?? 0;
+    for (const row of this.navRows) row.rowIndex -= pinnedOffset[row.section] ?? 0;
     const popover = renderPopover(this, t);
     const confirmModal = renderConfirmModal(this, t);
 
@@ -3451,8 +3739,8 @@ export default class Changes extends View {
         }
         if (e.key === "down") { if (this.moveFocus(1, cx)) cx.stop_propagation(); }
         else if (e.key === "up") { if (this.moveFocus(-1, cx)) cx.stop_propagation(); }
-        else if (e.key === "home" && this.navRows.length) { this.focusRowKey = this.navRows[0].key; this.listScroll?.scroll_to_item(this.navRows[0].rowIndex); cx.stop_propagation(); cx.notify(); }
-        else if (e.key === "end" && this.navRows.length) { const last = this.navRows[this.navRows.length - 1]; this.focusRowKey = last.key; this.listScroll?.scroll_to_item(last.rowIndex); cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "home" && this.navRows.length) { this.focusRowKey = this.navRows[0].key; this.scrollToNavRow(this.navRows[0]); cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "end" && this.navRows.length) { const last = this.navRows[this.navRows.length - 1]; this.focusRowKey = last.key; this.scrollToNavRow(last); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "enter") { if (this.activateFocusedRow(cx)) cx.stop_propagation(); }
         else if (e.key === "space" || e.key === " ") { if (this.toggleFocusedSelection(cx)) cx.stop_propagation(); }
         else if (e.key === "right") { if (this.expandFocusedRow(true, cx)) cx.stop_propagation(); }
@@ -3519,29 +3807,7 @@ export default class Changes extends View {
         ),
       )
       .when(centerDiff || !this.diffExpanded, (el) =>
-        el.child(
-          div()
-            .flex_1()
-            .min_h(80)
-            .relative()
-            .when(!centerDiff, (e) => e.border_b(1).border_color(t.border))
-            .child(
-              v_flex()
-                .id("changes-list")
-                .absolute()
-                .inset_0()
-                .overflow_y_scroll()
-                .pb(6)
-                .when(Boolean(this.listScroll), (e) => e.track_scroll(this.listScroll))
-                .when(Boolean(repoRows), (e) => e.children(repoRows))
-                .children(resourceRows)
-                .when(this.limited, (e) =>
-                  e.child(div().px(10).py(4).text_size(10.5).text_color(t.dim).child("Showing the first 1,000 changed files")),
-                )
-                .when(Boolean(graphRows), (e) => e.children(graphRows)),
-            )
-            .child(Scrollbar.vertical("changes-list").absolute().inset_0()),
-        ),
+        el.child(this.renderSplitPanes(t, repoRows, resourceRows, graphRows, centerDiff)),
       )
       .when(!centerDiff, (el) => el.child(renderDiffPane(this, t, size, rowHeight, charWidth)))
       .when(Boolean(popover), (el) => el.child(popover))

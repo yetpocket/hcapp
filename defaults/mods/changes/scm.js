@@ -152,7 +152,105 @@ export function gitignorePattern(relPath) {
   return `/${escaped}`;
 }
 
-// Pairs unified diff rows into VS Code-style side-by-side rows (original left, modified right).
+function tokenizeWords(text) {
+  const tokens = [];
+  const re = /\w+|\s+|[=!<>]=*|[&|?]{2}|=>|->|::|\.\.|[^\w\s]/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    tokens.push({ text: m[0], start: m.index, end: m.index + m[0].length });
+  }
+  return tokens;
+}
+
+function mergeRanges(ranges) {
+  if (!ranges.length) return [];
+  const out = [{ start: ranges[0].start, end: ranges[0].end }];
+  for (let i = 1; i < ranges.length; i++) {
+    const prev = out[out.length - 1];
+    if (ranges[i].start <= prev.end) prev.end = Math.max(prev.end, ranges[i].end);
+    else out.push({ start: ranges[i].start, end: ranges[i].end });
+  }
+  return out;
+}
+
+// Computes intraline word/token diff ranges between a removed line and an added line.
+// Returns `{ oldRanges, newRanges }` as merged `{ start, end }` char offsets.
+export function computeWordDiff(oldText, newText) {
+  if (!oldText || !newText || oldText === newText) return { oldRanges: [], newRanges: [] };
+  const a = tokenizeWords(oldText);
+  const b = tokenizeWords(newText);
+  if (!a.length || !b.length) return { oldRanges: [], newRanges: [] };
+
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix].text === b[prefix].text) prefix++;
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix].text === b[b.length - 1 - suffix].text
+  ) {
+    suffix++;
+  }
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  if (!midA.length && !midB.length) return { oldRanges: [], newRanges: [] };
+
+  const matchedA = new Uint8Array(midA.length);
+  const matchedB = new Uint8Array(midB.length);
+
+  if (midA.length * midB.length <= 16_000) {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (midA[i].text === midB[j].text) dp[i][j] = dp[i + 1][j + 1] + 1;
+        else dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+    let i = 0, j = 0;
+    while (i < m && j < n) {
+      if (midA[i].text === midB[j].text) {
+        matchedA[i] = 1;
+        matchedB[j] = 1;
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        i++;
+      } else {
+        j++;
+      }
+    }
+  }
+
+  // Only highlight word-level changes when the two lines actually share meaningful content;
+  // completely unrelated replacement lines look cleaner with uniform line tint.
+  let sharedChars = 0;
+  const countNonWs = (tok) => (tok.text.trim() ? tok.text.length : 0);
+  for (let i = 0; i < prefix; i++) sharedChars += countNonWs(a[i]);
+  for (let i = 0; i < suffix; i++) sharedChars += countNonWs(a[a.length - 1 - i]);
+  for (let i = 0; i < midA.length; i++) if (matchedA[i]) sharedChars += countNonWs(midA[i]);
+
+  const aNonWs = oldText.replace(/\s+/g, "").length;
+  const bNonWs = newText.replace(/\s+/g, "").length;
+  const base = Math.max(1, Math.min(aNonWs, bNonWs));
+  if (sharedChars / base < 0.25) return { oldRanges: [], newRanges: [] };
+
+  const oldRaw = [];
+  for (let i = 0; i < midA.length; i++) {
+    if (!matchedA[i]) oldRaw.push({ start: midA[i].start, end: midA[i].end });
+  }
+  const newRaw = [];
+  for (let j = 0; j < midB.length; j++) {
+    if (!matchedB[j]) newRaw.push({ start: midB[j].start, end: midB[j].end });
+  }
+  return { oldRanges: mergeRanges(oldRaw), newRanges: mergeRanges(newRaw) };
+}
+
+// Pairs unified diff rows into VS Code-style side-by-side rows (original left, modified right)
+// and annotates paired modified lines with intraline word-diff ranges for both split and inline views.
 export function buildSideBySideRows(rows) {
   const out = [];
   let i = 0;
@@ -181,10 +279,17 @@ export function buildSideBySideRows(rows) {
       for (let j = 0; j < n; j++) {
         const d = dels[j];
         const a = adds[j];
+        let oldRanges = [];
+        let newRanges = [];
+        if (d && a) {
+          ({ oldRanges, newRanges } = computeWordDiff(d.text, a.text));
+          d.changes = oldRanges;
+          a.changes = newRanges;
+        }
         out.push({
           kind: "pair",
-          left: d ? { kind: "-", num: d.oldNum, text: d.text } : null,
-          right: a ? { kind: "+", num: a.newNum, text: a.text } : null,
+          left: d ? { kind: "-", num: d.oldNum, text: d.text, changes: oldRanges } : null,
+          right: a ? { kind: "+", num: a.newNum, text: a.text, changes: newRanges } : null,
         });
       }
       continue;

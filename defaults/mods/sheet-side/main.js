@@ -206,11 +206,12 @@ export default class SheetSide extends View {
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       () => openOverlay({ mod: "agents", kind: "popup", width: 210, height: 185, props: { sortMenu: true } }));
-    const { main: rows, dockedIdle } = folded
-      ? { main: [], dockedIdle: null }
+    const { main: rows, dockedIdle, dockedExternal } = folded
+      ? { main: [], dockedIdle: null, dockedExternal: null }
       : this.agents.splitRows(t, narrow, cx, width);
     const hasAny = agents().length > 0 || this.agents.externalCount() > 0;
-    const idleRowCount = dockedIdle ? 1 + (dockedIdle.open ? dockedIdle.rows.length : 0) : 0;
+    const idleRowCount = (dockedIdle ? 1 + (dockedIdle.open ? dockedIdle.rows.length : 0) : 0)
+      + (dockedExternal ? 1 + (dockedExternal.open ? dockedExternal.rows.length : 0) : 0);
     // Fit content: the rows it shows, plus the heading (or the empty note).
     if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + idleRowCount + (!hasAny ? 3 : 1));
     return v_flex().size_full().min_h(0).text_size(13)
@@ -241,7 +242,15 @@ export default class SheetSide extends View {
                 .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
                 .overflow_y_scrollbar().mode("hover")
                 .children(dockedIdle.rows),
-            )));
+            ))
+            .when(dockedExternal !== null, dockEl => dockEl
+              .child(dockedExternal.header)
+              .when(dockedExternal.open && dockedExternal.rows.length > 0, extListEl => extListEl.child(
+                v_flex().id("sheet-agents-external-list").flex_shrink_1().min_h(0).overflow_hidden()
+                  .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+                  .overflow_y_scrollbar().mode("hover")
+                  .children(dockedExternal.rows),
+              ))));
       })
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")

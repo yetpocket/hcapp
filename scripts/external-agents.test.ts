@@ -265,5 +265,21 @@ test("external-preview transcript parser extracts Claude and Codex entries and h
     ["assistant", "Working tree is clean."],
   ]);
   expect(codex.entries[1].output).toBe("clean");
+
+  // Consecutive tool calls collapse into one tool_group; XML-wrapped user messages stay intact.
+  const { groupPreviewEntries, previewUserText } = await import("../defaults/mods/external-preview/transcript.js");
+  const grouped = groupPreviewEntries([
+    { id: "u1", kind: "user", text: '<user_message>\n你好\n</user_message>\n<sender name="测试" />', at: 1 },
+    { id: "t1", kind: "tool", name: "Bash", detail: "ps", status: "done", at: 2 },
+    { id: "t2", kind: "tool", name: "Bash", detail: "tmux ls", status: "running", at: 3 },
+    { id: "a1", kind: "assistant", text: "BOTMUX_NOTHING_TO_SEND", at: 4 },
+  ]);
+  expect(grouped.map((g: any) => g.kind)).toEqual(["user", "tool_group", "assistant"]);
+  expect(grouped[1]).toMatchObject({ kind: "tool_group", running: true, doneCount: 1, errorCount: 0 });
+  expect(grouped[1].tools).toHaveLength(2);
+
+  const longPrompt = "line\n".repeat(15);
+  expect(previewUserText(longPrompt, false).truncated).toBe(true);
+  expect(previewUserText(longPrompt, true)).toEqual({ text: longPrompt, truncated: false });
 });
 

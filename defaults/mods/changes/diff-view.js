@@ -11,7 +11,219 @@ import { icon, iconBtn } from "./render-sections.js";
 import { renderPopover, renderConfirmModal } from "./render-popovers.js";
 
 const rowHeight = (size) => Math.ceil(size * 1.8) + 2;
-const charWidth = (size) => size * 0.64;
+const charWidth = (size) => size * 0.68;
+const alpha = (hex, aa) => (typeof hex === "string" && hex.startsWith("#") && hex.length === 7 ? hex + aa : hex);
+
+const KEYWORDS_BY_LANG = {
+  js: new Set([
+    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+    "delete", "do", "else", "export", "extends", "finally", "for", "from", "function", "if", "import",
+    "in", "instanceof", "let", "new", "of", "return", "static", "super", "switch", "this", "throw",
+    "try", "typeof", "var", "void", "while", "with", "yield", "interface", "type", "enum", "implements",
+    "private", "protected", "public", "readonly", "as", "is", "keyof", "satisfies",
+  ]),
+  rust: new Set([
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+    "return", "self", "Self", "static", "struct", "super", "trait", "type", "unsafe", "use", "where", "while",
+  ]),
+  py: new Set([
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield", "match", "case",
+  ]),
+  go: new Set([
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for",
+    "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select",
+    "struct", "switch", "type", "var",
+  ]),
+  clike: new Set([
+    "abstract", "auto", "bool", "break", "case", "catch", "char", "class", "const", "continue",
+    "default", "do", "double", "else", "enum", "extern", "final", "finally", "float", "for", "fun",
+    "goto", "if", "implements", "import", "inline", "int", "interface", "let", "long", "namespace",
+    "new", "override", "package", "private", "protected", "public", "return", "short", "signed",
+    "sizeof", "static", "struct", "super", "switch", "template", "this", "throw", "throws", "try",
+    "typedef", "typename", "union", "unsigned", "using", "val", "var", "virtual", "void", "volatile", "while",
+  ]),
+  sh: new Set([
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in",
+    "function", "return", "exit", "local", "export", "readonly", "set", "unset", "shift", "source",
+  ]),
+  sql: new Set([
+    "select", "from", "where", "join", "left", "right", "inner", "outer", "on", "group", "by", "order",
+    "having", "limit", "offset", "insert", "into", "values", "update", "set", "delete", "create",
+    "table", "index", "drop", "alter", "as", "and", "or", "not", "null", "is", "in", "distinct", "case", "when", "then", "else", "end",
+  ]),
+};
+
+const LITERALS = new Set(["true", "false", "null", "undefined", "NaN", "Infinity", "None", "True", "False", "nil"]);
+
+function detectLang(filePath) {
+  const name = String(filePath ?? "").toLowerCase();
+  const ext = name.includes(".") ? name.split(".").pop() : "";
+  if (["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"].includes(ext)) return "js";
+  if (ext === "rs") return "rust";
+  if (ext === "py") return "py";
+  if (ext === "go") return "go";
+  if (["c", "h", "cc", "cpp", "hpp", "java", "kt", "kts", "swift", "cs", "m", "mm"].includes(ext)) return "clike";
+  if (["sh", "bash", "zsh", "fish"].includes(ext) || name.endsWith("dockerfile") || name.endsWith("justfile")) return "sh";
+  if (ext === "json" || ext === "jsonc") return "json";
+  if (ext === "sql") return "sql";
+  if (["yml", "yaml", "toml", "ini"].includes(ext)) return "config";
+  if (["css", "scss", "less"].includes(ext)) return "css";
+  if (["html", "htm", "xml", "svg"].includes(ext)) return "html";
+  return "plain";
+}
+
+function tokenizeCodeLine(line, lang) {
+  if (!line || line.length > 1500 || lang === "plain") {
+    return line ? [{ start: 0, end: line.length, kind: "plain" }] : [];
+  }
+  const tokens = [];
+  const push = (start, end, kind) => {
+    if (end <= start) return;
+    const prev = tokens[tokens.length - 1];
+    if (prev && prev.kind === kind && prev.end === start) prev.end = end;
+    else tokens.push({ start, end, kind });
+  };
+
+  const kw = KEYWORDS_BY_LANG[lang] ?? null;
+  const hashComment = lang === "py" || lang === "sh" || lang === "config";
+  const slashComment = lang === "js" || lang === "rust" || lang === "go" || lang === "clike" || lang === "css" || lang === "json";
+  const sqlComment = lang === "sql";
+  const n = line.length;
+  let i = 0;
+
+  while (i < n) {
+    const ch = line[i];
+    const next = line[i + 1];
+
+    // Comments
+    if ((slashComment && ch === "/" && next === "/") || (hashComment && ch === "#") || (sqlComment && ch === "-" && next === "-")) {
+      push(i, n, "comment");
+      break;
+    }
+    if (slashComment && ch === "/" && next === "*") {
+      const end = line.indexOf("*/", i + 2);
+      const stop = end >= 0 ? end + 2 : n;
+      push(i, stop, "comment");
+      i = stop;
+      continue;
+    }
+
+    // Strings
+    if (ch === '"' || ch === "'" || (ch === "`" && (lang === "js" || lang === "go" || lang === "sh"))) {
+      let j = i + 1;
+      while (j < n) {
+        if (line[j] === "\\" && j + 1 < n) { j += 2; continue; }
+        if (line[j] === ch) { j++; break; }
+        j++;
+      }
+      // In JSON, `"key":` is a property name rather than a value string.
+      if (lang === "json") {
+        let k = j;
+        while (k < n && line[k] === " ") k++;
+        push(i, j, line[k] === ":" ? "type" : "string");
+      } else {
+        push(i, j, "string");
+      }
+      i = j;
+      continue;
+    }
+
+    // HTML/XML tags
+    if (lang === "html" && ch === "<") {
+      let j = i + 1;
+      if (line[j] === "/") j++;
+      while (j < n && /[A-Za-z0-9_:-]/.test(line[j])) j++;
+      if (j > i + 1) {
+        push(i, j, "keyword");
+        i = j;
+        continue;
+      }
+    }
+
+    // Numbers
+    if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
+      let j = i + 1;
+      while (j < n && /[0-9a-fA-FxXoObB._]/.test(line[j])) j++;
+      push(i, j, "number");
+      i = j;
+      continue;
+    }
+
+    // Identifiers, keywords, types, function calls
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(line[j])) j++;
+      const word = line.slice(i, j);
+      const lookup = lang === "sql" ? word.toLowerCase() : word;
+      let kind = "plain";
+      if (kw?.has(lookup)) kind = "keyword";
+      else if (LITERALS.has(word)) kind = "number";
+      else if (line[j] === "(") kind = "function";
+      else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && word.length > 1) kind = "type";
+      push(i, j, kind);
+      i = j;
+      continue;
+    }
+
+    push(i, i + 1, "plain");
+    i++;
+  }
+
+  return tokens;
+}
+
+function buildDisplayRuns(text, lang, changeRanges) {
+  if (!text) return [];
+  const tokens = tokenizeCodeLine(text, lang);
+  const ranges = Array.isArray(changeRanges) && changeRanges.length ? changeRanges : null;
+  if (!ranges) {
+    return tokens.map((tok) => ({ text: text.slice(tok.start, tok.end), kind: tok.kind, changed: false }));
+  }
+
+  const cuts = new Set([0, text.length]);
+  for (const tok of tokens) { cuts.add(tok.start); cuts.add(tok.end); }
+  for (const r of ranges) { cuts.add(Math.max(0, r.start)); cuts.add(Math.min(text.length, r.end)); }
+  const pts = [...cuts].sort((a, b) => a - b);
+
+  const runs = [];
+  let ti = 0;
+  let ri = 0;
+  for (let p = 0; p < pts.length - 1; p++) {
+    const start = pts[p];
+    const end = pts[p + 1];
+    if (end <= start) continue;
+    while (ti < tokens.length && tokens[ti].end <= start) ti++;
+    while (ri < ranges.length && ranges[ri].end <= start) ri++;
+    const kind = ti < tokens.length && tokens[ti].start <= start ? tokens[ti].kind : "plain";
+    const changed = ri < ranges.length && ranges[ri].start <= start;
+    const prev = runs[runs.length - 1];
+    const slice = text.slice(start, end);
+    if (prev && prev.kind === kind && prev.changed === changed) prev.text += slice;
+    else runs.push({ text: slice, kind, changed });
+  }
+  return runs;
+}
+
+function tokenColor(t, kind) {
+  switch (kind) {
+    case "comment": return t.dim;
+    case "string": return t.ansi3 ?? t.foreground;
+    case "keyword": return t.ansi5 ?? t.foreground;
+    case "function": return t.ansi4 ?? t.foreground;
+    case "type": return t.ansi6 ?? t.foreground;
+    case "number": return t.ansi3 ?? t.foreground;
+    default: return t.foreground;
+  }
+}
+
+function splitHunkHeader(text) {
+  const m = /^(@@[^@]*@@)(.*)$/.exec(String(text ?? ""));
+  if (!m) return { range: String(text ?? ""), context: "" };
+  return { range: m[1], context: m[2] ?? "" };
+}
 
 const targetSig = (t) => (t ? JSON.stringify([t.root ?? null, t.on ?? null, t.kind, t.path ?? null, t.hash ?? null, t.ref ?? null, t.parent ?? null, Boolean(t.fresh)]) : "");
 
@@ -144,6 +356,18 @@ export class CenterDiffView {
         this._docSig = `${loadSig}#${this._docVersion}`;
         this.rows = doc.rows ?? [];
         this.splitRows = buildSideBySideRows(this.rows);
+        const lang = detectLang(target.path || target.label || "");
+        for (const r of this.rows) {
+          if (r.kind === "+" || r.kind === "-" || r.kind === " ") {
+            r.runs = buildDisplayRuns(r.text, lang, r.changes);
+          }
+        }
+        for (const sr of this.splitRows) {
+          if (sr.kind === "pair") {
+            if (sr.left) sr.left.runs = buildDisplayRuns(sr.left.text, lang, sr.left.changes);
+            if (sr.right) sr.right.runs = buildDisplayRuns(sr.right.text, lang, sr.right.changes);
+          }
+        }
         this.longest = Math.max(0, ...this.rows.map((r) => displayColumns(r.text)));
         const maxNum = Math.max(0, ...this.rows.map((r) => Math.max(r.oldNum ?? 0, r.newNum ?? 0, r.number ?? 0)));
         this.gutterChars = Math.max(3, String(maxNum).length);
@@ -404,17 +628,30 @@ export class CenterDiffView {
     const isSplit = this.layoutMode === "split";
     const activeRows = isSplit ? this.splitRows : this.rows;
 
-    const renderHunkBar = (row) =>
-      h_flex()
+    const renderHunkBar = (row) => {
+      const { range, context } = splitHunkHeader(row.text);
+      return h_flex()
         .w_full()
         .px(12)
         .h(rowH)
         .flex_none()
         .gap(8)
         .items_center()
-        .bg(t.raised)
+        .bg(alpha(t.ansi4, "1a") ?? t.raised)
+        .border_t(1)
+        .border_b(1)
+        .border_color(t.border)
         .when(canHunkStage || canHunkUnstage, (e) => e.cursor_pointer())
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(row.text))
+        .child(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(8)
+            .items_center()
+            .overflow_hidden()
+            .child(div().flex_none().font_medium().text_color(t.ansi4 ?? t.dim).child(range))
+            .when(Boolean(context?.trim()), (e) => e.child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(context.trim()))),
+        )
         .when(canHunkStage, (e) =>
           e
             .child(div().flex_none().px(7).py(1).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(10.5).text_color(t.ansi2).child("+ Stage Hunk"))
@@ -423,26 +660,99 @@ export class CenterDiffView {
         .when(canHunkUnstage, (e) =>
           e.child(div().flex_none().px(7).py(1).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(10.5).text_color(t.blocked).child("− Unstage Hunk")),
         );
+    };
+
+    const renderCodeRuns = (text, runs, hlBg, isContext) => {
+      if (!runs || runs.length === 0) {
+        return div().whitespace_nowrap().text_color(t.foreground).when(isContext, (e) => e.opacity(0.84)).child(text);
+      }
+      if (runs.length === 1 && !runs[0].changed) {
+        return div().whitespace_nowrap().text_color(tokenColor(t, runs[0].kind)).when(isContext, (e) => e.opacity(0.84)).child(runs[0].text);
+      }
+      return h_flex()
+        .items_center()
+        .whitespace_nowrap()
+        .when(isContext, (e) => e.opacity(0.84))
+        .children(
+          runs.map((run) =>
+            div()
+              .flex_none()
+              .whitespace_nowrap()
+              .text_color(tokenColor(t, run.kind))
+              .when(run.changed && Boolean(hlBg), (e) => e.bg(hlBg).rounded(2))
+              .child(run.text),
+          ),
+        );
+    };
+
+    const addRowBg = alpha(t.ansi2, "26");
+    const addGutterBg = alpha(t.ansi2, "3c");
+    const addGutterBorder = alpha(t.ansi2, "44");
+    const addWordBg = alpha(t.ansi2, "62");
+
+    const delRowBg = alpha(t.ansi1, "28");
+    const delGutterBg = alpha(t.ansi1, "3e");
+    const delGutterBorder = alpha(t.ansi1, "44");
+    const delWordBg = alpha(t.ansi1, "66");
 
     const renderSplitCell = (cell, side) => {
       if (!cell) {
-        return h_flex().flex_1().min_w(0).h_full().bg(t.surface);
+        return h_flex()
+          .flex_1()
+          .min_w(0)
+          .h_full()
+          .bg(t.surface)
+          .when(side === "right", (e) => e.border_l(1).border_color(t.border))
+          .child(div().w(3).h_full().flex_none().bg(t.border));
       }
       const isDel = cell.kind === "-";
       const isAdd = cell.kind === "+";
+      const isCtx = !isDel && !isAdd;
+      const gutterBg = isAdd ? addGutterBg : isDel ? delGutterBg : t.surface;
+      const gutterBorder = isAdd ? addGutterBorder : isDel ? delGutterBorder : t.border;
+      const numColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
+      const hlBg = isAdd ? addWordBg : isDel ? delWordBg : null;
       return h_flex()
         .flex_1()
         .min_w(0)
         .h_full()
-        .px(8)
-        .gap(8)
         .items_center()
-        .when(isDel, (e) => e.bg(t.ansi1 + "1a"))
-        .when(isAdd, (e) => e.bg(t.ansi2 + "1a"))
+        .overflow_hidden()
+        .when(isDel, (e) => e.bg(delRowBg))
+        .when(isAdd, (e) => e.bg(addRowBg))
         .when(side === "right", (e) => e.border_l(1).border_color(t.border))
-        .child(div().w(gutterW).flex_none().text_right().text_color(t.dim).child(cell.num === undefined ? "" : String(cell.num)))
-        .child(div().w(10).flex_none().text_center().text_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim).child(isAdd ? "+" : isDel ? "−" : " "))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(cell.text));
+        .child(
+          div()
+            .w(3)
+            .h_full()
+            .flex_none()
+            .when(isAdd, (e) => e.bg(t.ansi2))
+            .when(isDel, (e) => e.bg(t.ansi1))
+            .when(isCtx, (e) => e.bg(t.surface)),
+        )
+        .child(
+          h_flex()
+            .h_full()
+            .flex_none()
+            .items_center()
+            .pl(5)
+            .pr(6)
+            .gap(6)
+            .border_r(1)
+            .border_color(gutterBorder)
+            .bg(gutterBg)
+            .child(div().w(gutterW).flex_none().text_right().text_color(numColor).child(cell.num === undefined ? "" : String(cell.num)))
+            .child(div().w(10).flex_none().text_center().font_semibold().text_color(numColor).child(isAdd ? "+" : isDel ? "−" : " ")),
+        )
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .pl(8)
+            .pr(8)
+            .overflow_hidden()
+            .child(renderCodeRuns(cell.text, cell.runs, hlBg, isCtx)),
+        );
     };
 
     const renderSplitRow = (row) => {
@@ -460,21 +770,53 @@ export class CenterDiffView {
 
     const renderInlineRow = (row) => {
       if (row.kind === "@") return renderHunkBar(row);
-      const sign = row.kind === "+" ? "+" : row.kind === "-" ? "−" : " ";
-      const signColor = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
+      const isAdd = row.kind === "+";
+      const isDel = row.kind === "-";
+      const isCtx = !isAdd && !isDel;
+      const sign = isAdd ? "+" : isDel ? "−" : " ";
+      const signColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
+      const gutterBg = isAdd ? addGutterBg : isDel ? delGutterBg : t.surface;
+      const gutterBorder = isAdd ? addGutterBorder : isDel ? delGutterBorder : t.border;
+      const hlBg = isAdd ? addWordBg : isDel ? delWordBg : null;
       return h_flex()
         .w_full()
         .h(rowH)
         .flex_none()
-        .px(10)
-        .gap(8)
         .items_center()
-        .when(row.kind === "+", (e) => e.bg(t.ansi2 + "1a"))
-        .when(row.kind === "-", (e) => e.bg(t.ansi1 + "1a"))
-        .child(div().w(gutterW).flex_none().text_right().text_color(t.dim).child(row.oldNum === undefined ? "" : String(row.oldNum)))
-        .child(div().w(gutterW).flex_none().text_right().text_color(t.dim).child(row.newNum === undefined ? "" : String(row.newNum)))
-        .child(div().w(10).flex_none().text_center().text_color(signColor).child(sign))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(row.text));
+        .when(isAdd, (e) => e.bg(addRowBg))
+        .when(isDel, (e) => e.bg(delRowBg))
+        .child(
+          div()
+            .w(3)
+            .h_full()
+            .flex_none()
+            .when(isAdd, (e) => e.bg(t.ansi2))
+            .when(isDel, (e) => e.bg(t.ansi1))
+            .when(isCtx, (e) => e.bg(t.surface)),
+        )
+        .child(
+          h_flex()
+            .h_full()
+            .flex_none()
+            .items_center()
+            .pl(5)
+            .pr(8)
+            .gap(8)
+            .border_r(1)
+            .border_color(gutterBorder)
+            .bg(gutterBg)
+            .child(div().w(gutterW).flex_none().text_right().text_color(isDel ? t.ansi1 : t.dim).child(row.oldNum === undefined ? "" : String(row.oldNum)))
+            .child(div().w(gutterW).flex_none().text_right().text_color(isAdd ? t.ansi2 : t.dim).child(row.newNum === undefined ? "" : String(row.newNum)))
+            .child(div().w(10).flex_none().text_center().font_semibold().text_color(signColor).child(sign)),
+        )
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .pl(10)
+            .pr(16)
+            .child(renderCodeRuns(row.text, row.runs, hlBg, isCtx)),
+        );
     };
 
     const layoutSeg = (mode, label) => {
@@ -693,7 +1035,7 @@ export class CenterDiffView {
                 .child(
                   div()
                     .w_full()
-                    .min_w(Math.max(480, this.longest * charWidth(size) * 2 + gutterW * 2 + 80))
+                    .min_w(Math.max(640, Math.ceil(this.longest * charWidth(size) * 2 + gutterW * 2 + 180)))
                     .h_full()
                     .child(listEl),
                 ),
@@ -708,7 +1050,7 @@ export class CenterDiffView {
                 .child(
                   div()
                     .w_full()
-                    .min_w(Math.max(400, this.longest * charWidth(size) + gutterW * 2 + 40))
+                    .min_w(Math.max(480, Math.ceil(this.longest * charWidth(size) + gutterW * 2 + 120)))
                     .h_full()
                     .child(listEl),
                 ),
