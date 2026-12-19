@@ -298,11 +298,12 @@ async function panel(
   reads: Record<string, Answer<{ text: string }>[]> = {},
   both = false,
   startDelay = 50,
-  extra: { hasHead?: boolean; diff?: Record<string, string>; lastCommitMsg?: string; centerDiffLayout?: boolean; openDiffTab?: string } = {},
+  extra: { hasHead?: boolean; diff?: Record<string, string>; lastCommitMsg?: string; centerDiffLayout?: boolean; openDiffTab?: string; initialShared?: Record<string, unknown>; machine?: string | null; cwd?: string } = {},
 ) {
-  const at = { cwd: "/repo-a", active: true };
+  const at = { cwd: extra.cwd ?? "/repo-a", machine: extra.machine ?? null as string | null, active: true };
   const directoryEntries = new Set(["a.txt"]);
   const asked: string[] = [];
+  const askedOn: { cwd: string; on: string | null }[] = [];
   const gitOps: string[][] = [];
   const opsCwd: { cwd: string; args: string[] }[] = [];
   const patches: { args: string[]; stdin: string }[] = [];
@@ -311,15 +312,21 @@ async function panel(
   let now = 1;
   const sleepers: { at: number, wake: () => void }[] = [];
   const watches = new Set<(paths: string[]) => void>();
-  const sharedStore = new Map<string, unknown>();
+  const sharedStore = new Map<string, unknown>(Object.entries(extra.initialShared ?? {}));
 
-  const execMock = async (command: string, args: string[], { cwd }: { cwd: string }) => {
+  const execMock = async (command: string, args: string[], { cwd, on }: { cwd: string; on?: string | null }) => {
     if (command === "sh") return { code: 0, stdout: [...directoryEntries].map(entry => `f\0${entry}\0`).join(""), stderr: "" };
-    const repo = /^\/repo-[ab]/.exec(cwd)?.[0];
-    if (!repo) return { code: 128, stdout: "", stderr: "not a git repository" };
+    const repo = (on ?? null) === null
+      ? /^\/repo-[ab]/.exec(cwd)?.[0]
+      : /^\/remote-[ab]/.exec(cwd)?.[0];
+    if (!repo) {
+      if (args.includes("status")) askedOn.push({ cwd, on: on ?? null });
+      return { code: 128, stdout: "", stderr: "not a git repository" };
+    }
     if (args.includes("--show-toplevel")) return { code: 0, stdout: `${repo}\n`, stderr: "" };
     if (args.includes("status")) {
       asked.push(repo);
+      askedOn.push({ cwd: repo, on: on ?? null });
       const answer = statuses[repo]?.shift() ?? { files: [`${repo.slice(-1)}.txt`] };
       await answer.wait;
       if (answer.fail) return { code: 128, stdout: "", stderr: "fatal: bad object HEAD" };
@@ -392,7 +399,7 @@ async function panel(
   const layoutMock = () => extra.centerDiffLayout
     ? { root: { id: "work-mode", type: "stack", active: "main", children: [{ id: "main" }, { id: "external-preview" }, { id: "diff" }] } }
     : { root: { id: "standalone", type: "block" } };
-  const spacesMock = () => [{ active: true, folder: at.cwd, machine: null, tabs: extra.openDiffTab ? [{ id: extra.openDiffTab, name: "Changes", active: true }] : [] }];
+  const spacesMock = () => [{ active: true, folder: at.cwd, machine: at.machine, tabs: extra.openDiffTab ? [{ id: extra.openDiffTab, name: "Changes", active: true }] : [] }];
   const panesMock = () => extra.openDiffTab
     ? [{ pane: "p-diff", terminal: null, mod: "changes", tab: extra.openDiffTab, title: "changes", name: "Changes", focused: true, zoomed: false }]
     : [];
@@ -492,7 +499,7 @@ async function panel(
   files?.init({}, cx);
   await settled();
   await wait(startDelay);
-  const show = async (cwd: string) => { at.cwd = cwd; view.refresh(cx); await settled(); await wait(50); };
+  const show = async (cwd: string, machine: string | null = at.machine) => { at.cwd = cwd; at.machine = machine; view.refresh(cx); await settled(); await wait(50); };
   const edit = async (name = "a.txt") => {
     now++;
     directoryEntries.add(name);
@@ -502,7 +509,7 @@ async function panel(
     await settled();
   };
   return {
-    view, files, cx, show, asked, gitOps, opsCwd, patches, commandsRun, sharedStore, CenterDiffView, edit, at,
+    view, files, cx, show, asked, askedOn, gitOps, opsCwd, patches, commandsRun, sharedStore, CenterDiffView, edit, at,
     wait,
     poll: async () => { for (const tick of ticks) tick(cx); await settled(); await wait(50); },
     paths: () => view.files.map((f: { path: string }) => f.path),
@@ -881,7 +888,7 @@ test("Repositories can be multi-selected and their changes merge into visible so
   // Selecting a second repository makes it visible and active.
   h.view.toggleRepoVisible("/repo-b", h.cx);
   expect(h.view.visibleRepos.has("/repo-b")).toBe(true);
-  expect(h.sharedStore.get("changes.visibleRepos")).toEqual(expect.arrayContaining(["/repo-a", "/repo-b"]));
+  expect((h.sharedStore.get("changes.visibleRepos") as Record<string, string[]>)[h.view._visibleScope]).toEqual(expect.arrayContaining(["/repo-a", "/repo-b"]));
   expect(h.view.root).toBe("/repo-b");
 
   // Non-active repos keep their own groups; the active one uses the live panel.
@@ -893,7 +900,7 @@ test("Repositories can be multi-selected and their changes merge into visible so
   // Clicking the active repository again puts it away when another stays visible.
   h.view.toggleRepoVisible("/repo-a", h.cx);
   expect(h.view.visibleRepos.has("/repo-a")).toBe(false);
-  expect(h.sharedStore.get("changes.visibleRepos")).toEqual(["/repo-b"]);
+  expect((h.sharedStore.get("changes.visibleRepos") as Record<string, string[]>)[h.view._visibleScope]).toEqual(["/repo-b"]);
 
   // Actions from a non-active repository run in that repository.
   h.view.stagePaths(["x.ts"], h.cx, { root: "/repo-b", on: null, hasHead: true, active: false });
@@ -1174,3 +1181,65 @@ test("A retained secondary composer picks up its repository draft when untouched
   expect(composer.message).toBe("new B");
   expect(composer.input.value()).toBe("new B");
 });
+
+test("Switching from a local space to a remote space does not leak local visibleRepos onto the remote machine", async () => {
+  const h = await panel();
+  expect(h.view.root).toBe("/repo-a");
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-a"]);
+
+  h.askedOn.length = 0;
+  await h.show("/remote-a", "devbox");
+  expect(h.view.root).toBe("/remote-a");
+  expect(h.view.on).toBe("devbox");
+  // Local /repo-a must never be queried on the remote machine or shown with an error.
+  expect(h.askedOn).toEqual([{ cwd: "/remote-a", on: "devbox" }]);
+  expect(h.view.visibleSources().map((s: any) => [s.root, s.error ?? null])).toEqual([["/remote-a", null]]);
+
+  // Legacy unscoped shared arrays are also ignored when opening a remote space.
+  const remote = await panel({}, {}, false, 50, {
+    cwd: "/remote-a",
+    machine: "devbox",
+    initialShared: { "changes.visibleRepos": ["/repo-a"] },
+  });
+  expect(remote.askedOn).toEqual([{ cwd: "/remote-a", on: "devbox" }]);
+  expect(remote.view.visibleSources().map((s: any) => [s.root, s.error ?? null])).toEqual([["/remote-a", null]]);
+});
+
+test("Switching spaces on the same machine isolates each space's visible repositories and restores multi-selection", async () => {
+  const h = await panel();
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-a"]);
+
+  // Multi-select /repo-b in Space A.
+  h.view.repos = [
+    { root: "/repo-a", name: "repo-a", branch: "main" },
+    { root: "/repo-b", name: "repo-b", branch: "dev" },
+  ];
+  h.view.clickRepo("/repo-b", { modifiers: { alt: true } }, h.cx);
+  await settled();
+  await h.wait(50);
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-a", "/repo-b"]);
+
+  // Switching to Space B shows only Space B's repo, not Space A's selection.
+  await h.show("/repo-b", null);
+  expect(h.view.root).toBe("/repo-b");
+  expect(h.view.visibleSources().map((s: any) => s.root)).toEqual(["/repo-b"]);
+
+  // Switching back to Space A restores its multi-selection.
+  await h.show("/repo-a", null);
+  expect(h.view.root).toBe("/repo-a");
+  expect([...h.view.visibleRepos]).toEqual(["/repo-a", "/repo-b"]);
+});
+
+test("Secondary repository snapshot failures report the git stderr detail", async () => {
+  const h = await panel({ "/repo-b": [{ fail: true }] });
+  h.view.repos = [
+    { root: "/repo-a", name: "repo-a", branch: "main" },
+    { root: "/repo-b", name: "repo-b", branch: "dev" },
+  ];
+  h.view.clickRepo("/repo-b", { modifiers: { alt: true } }, h.cx);
+  await settled();
+  await h.wait(60);
+  const secondary = h.view.visibleSources().find((s: any) => s.root === "/repo-b");
+  expect(secondary?.error).toContain("bad object HEAD");
+});
+

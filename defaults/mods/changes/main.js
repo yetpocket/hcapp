@@ -64,6 +64,17 @@ const key = () => {
   const { cwd, on } = location();
   return JSON.stringify({ cwd, on });
 };
+// Visible repositories belong to one space on one machine, never leaking
+// local paths onto remote machines or piling up when switching spaces.
+function visibleScope(loc = location()) {
+  const on = loc.on ?? null;
+  const space = typeof spaces === "function" ? (spaces() ?? []).find((s) => s.active) : null;
+  if (space && (space.machine ?? null) === on) {
+    if (space.id) return JSON.stringify([on, "space", space.id]);
+    if (space.folder) return JSON.stringify([on, "folder", rootKey(space.folder, on)]);
+  }
+  return JSON.stringify([on, "cwd", rootKey(loc.cwd || "", on)]);
+}
 
 // Every action and cache entry is owned by one repository on one machine.
 // `root` alone is not unique across remote machines, and a path captured
@@ -166,8 +177,11 @@ export default class Changes extends View {
     this.collapsedDirs = new Set();
     this.repos = [];
     this.selectedRepoRoot = null;
-    const savedVisible = typeof shared === "function" ? shared("changes.visibleRepos") : null;
-    this.visibleRepos = new Set(Array.isArray(savedVisible) ? savedVisible.filter((r) => typeof r === "string") : []);
+    const initialLoc = location();
+    this.on = initialLoc.on ?? null;
+    this._visibleScope = visibleScope(initialLoc);
+    this.visibleRepos = this.loadVisibleReposFor(this._visibleScope);
+    this._seededVisible = false;
     this.repoSnapshots = new Map();
     this.expandedRepos = new Set();
     this.expandedRepoSubs = new Set();
@@ -468,12 +482,28 @@ export default class Changes extends View {
   }
 
   refresh(cx, force = false) {
-    const { cwd, on, branch: liveBranch } = location(), next = key();
+    const loc = location();
+    const { cwd, on, branch: liveBranch } = loc, next = key();
     const visiting = next !== this.context?.key;
     if (visiting) {
+      const prevOn = this.on ?? null;
+      const nextOn = on ?? null;
+      const nextScope = visibleScope(loc);
       this.saveDraft();
       this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0, metaAt: 0, reposAt: 0 };
+      this.on = nextOn;
+      if (nextOn !== prevOn) {
+        this.repoSnapshots.clear();
+        this.repoDetails.clear();
+        this.expandedRepos.clear();
+        this.expandedRepoSubs.clear();
+      }
+      if (nextScope !== this._visibleScope) {
+        this._visibleScope = nextScope;
+        this.visibleRepos = this.loadVisibleReposFor(nextScope);
+      }
+      this._seededVisible = false;
       this.root = null;
       this.selectedRepoRoot = null;
       this.repos = [];
@@ -598,12 +628,19 @@ export default class Changes extends View {
         if (!fresh()) return;
 
         this.root = root;
-        this.on = on;
+        this.on = on ?? null;
         this.hasHead = hasHead;
         // VS Code shows the repository you opened; others join by selection.
-        if (!this.visibleRepos.size || !this._seededVisible) {
-          this.visibleRepos.add(root);
+        if (!this._seededVisible) {
+          if (this.visibleRepos.size <= 1 && !this.isRepoVisible(root)) {
+            this.visibleRepos = new Set([root]);
+          } else if (!this.isRepoVisible(root)) {
+            this.visibleRepos.add(root);
+          }
           this._seededVisible = true;
+          this.persistVisibleRepos();
+        } else if (!this.visibleRepos.size) {
+          this.visibleRepos.add(root);
           this.persistVisibleRepos();
         }
         this.refreshVisibleRepos(cx);
@@ -825,6 +862,7 @@ export default class Changes extends View {
       this.flash("Open Repository picks a folder on this computer; switch to a local space", cx);
       return;
     }
+    const context = this.context, visit = key();
     cx.spawn(async (cx) => {
       try {
         const folder = await pickFolder({ prompt: "Open Repository" });
@@ -834,6 +872,7 @@ export default class Changes extends View {
           this.flash(`${folder} is not a Git repository`, cx);
           return;
         }
+        if (this.context !== context || key() !== visit || (this.on ?? null) !== null) return;
         const root = top.stdout.trim();
         this.visibleRepos.add(root);
         this.persistVisibleRepos();
@@ -1005,14 +1044,26 @@ export default class Changes extends View {
     cx.notify();
   }
 
+  loadVisibleReposFor(scope) {
+    const raw = typeof shared === "function" ? shared("changes.visibleRepos") : null;
+    // Ignore legacy unscoped arrays so local paths never leak onto remote machines.
+    if (!raw || Array.isArray(raw) || typeof raw !== "object") return new Set();
+    const list = raw[scope];
+    return new Set(Array.isArray(list) ? list.filter((r) => typeof r === "string" && r) : []);
+  }
+
   persistVisibleRepos() {
-    try { setShared?.("changes.visibleRepos", [...this.visibleRepos]); } catch {}
+    const scope = this._visibleScope ?? visibleScope();
+    const raw = typeof shared === "function" ? shared("changes.visibleRepos") : null;
+    const map = raw && !Array.isArray(raw) && typeof raw === "object" ? { ...raw } : {};
+    map[scope] = [...this.visibleRepos];
+    try { setShared?.("changes.visibleRepos", map); } catch {}
   }
 
   // A source is one visible repository: the active one, or another repo's
   // snapshot loaded in the background for the multi-repository Changes list.
   sourceFor(root) {
-    const repo = (this.repos ?? []).find((r) => r.root === root);
+    const repo = (this.repos ?? []).find((r) => sameRoot(r.root, root, this.on));
     if (sameRoot(root, this.root, this.on)) {
       return {
         root: this.root, on: this.on, hasHead: this.hasHead, active: true,
@@ -1041,11 +1092,11 @@ export default class Changes extends View {
   visibleSources() {
     const roots = [...this.visibleRepos];
     if (this.root && !roots.some((root) => sameRoot(root, this.root, this.on))) roots.push(this.root);
-    const known = new Set((this.repos ?? []).map((r) => r.root));
+    const known = new Set((this.repos ?? []).map((r) => rootKey(r.root, this.on)));
     const seen = new Set();
     const out = [];
     for (const root of roots) {
-      if (!(sameRoot(root, this.root, this.on) || known.has(root) || this.repoSnapshots.has(root))) continue;
+      if (!(sameRoot(root, this.root, this.on) || known.has(rootKey(root, this.on)) || this.repoSnapshots.has(root))) continue;
       const source = this.sourceFor(root);
       const id = sourceId(source);
       if (seen.has(id)) continue;
@@ -1137,31 +1188,40 @@ export default class Changes extends View {
   }
 
   refreshVisibleRepos(cx) {
-    const on = this.on, context = this.context;
+    const on = this.on ?? null, context = this.context;
     for (const root of this.visibleRepos) {
-      if (sameRoot(root, this.root, this.on)) continue;
+      if (sameRoot(root, this.root, on)) continue;
       this.ensureExtraComposer(this.sourceFor(root));
       const previous = this.repoSnapshots.get(root);
       // A load for another machine must not block this machine's request forever.
-      if (previous?.loading && (previous.on ?? null) === (on ?? null)) continue;
+      if (previous?.loading && (previous.on ?? null) === on) continue;
       this.repoSnapshots.set(root, { ...(previous ?? {}), loading: true, on });
       cx.spawn(async (cx) => {
-        const snap = await this.loadRepoSnapshot(root, on, cx).catch(() => null);
+        const snap = await this.loadRepoSnapshot(root, on, cx, context).catch((e) => ({
+          error: String(e?.message ?? e) || "Could not read repository status",
+        }));
         // A result belongs to one visit and one machine. Switching spaces or
         // machines must not paint another repository's files under this root.
-        if (!this.current(context) || (this.on ?? null) !== (on ?? null)) return;
+        if (!this.current(context) || (this.on ?? null) !== on || !this.isRepoVisible(root)) return;
         const prev = this.repoSnapshots.get(root) ?? {};
-        this.repoSnapshots.set(root, snap
+        this.repoSnapshots.set(root, snap && !snap.error
           ? { ...snap, on, loading: false, at: Date.now() }
-          : { ...prev, on, loading: false, error: "Could not read repository status" });
+          : { ...prev, on, loading: false, error: snap?.error || "Could not read repository status" });
         cx.notify();
       });
     }
   }
 
-  async loadRepoSnapshot(root, on, cx) {
-    const scan = await repoStatus(root, on, { after: 0, visiting: false, urgent: false, allowInactive: true }, cx, () => true);
-    if (!scan?.status || scan.status.code !== 0) return null;
+  async loadRepoSnapshot(root, on, cx, context = null) {
+    const alive = () => !context || this.current(context);
+    const scan = await repoStatus(root, on, { after: 0, visiting: false, urgent: false, allowInactive: true }, cx, alive);
+    if (!alive()) return null;
+    if (!scan) return { error: "Could not read repository status" };
+    if (scan.error) return { error: String(scan.error?.message ?? scan.error) || "Could not read repository status" };
+    if (!scan.status || scan.status.code !== 0) {
+      const detail = (scan.status?.stderr || "").trim();
+      return { error: detail || "Could not read repository status" };
+    }
     const entries = scan.status.stdout.split("\0").filter(Boolean);
     const tracked = entries.some((entry) => !entry.startsWith("??"));
     let hasHead = false, stagedStats = {}, unstagedStats = {};
