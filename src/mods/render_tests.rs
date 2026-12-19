@@ -1038,16 +1038,10 @@ fn sheet_side_docks_idle_agents_at_bottom_when_toggle_enabled(cx: &mut TestAppCo
     values.get_mut("agents").unwrap()[0]["status"] = json!("working");
     values.get_mut("agents").unwrap()[1]["status"] = json!("idle");
 
-    // Off by default: no bottom dock.
-    let plain = describe_with_values(cx, &staged, "mods/sheet-side", values.clone(), None).unwrap();
-    assert!(!plain.contains("sheet-agents-idle-dock"), "{plain}");
-
-    // Enabled via layoutOptions().dock_idle: Idle docks at the bottom and expands to show ALL
-    // idle agents using available vertical space (no artificial 220px cap; scrolls only on overflow).
-    let mut docked_vals = values.clone();
-    docked_vals.insert("layoutOptions".into(), json!({"dock_idle": true}));
+    // Default behavior (no dock_idle toggle): Idle and external agents dock at the bottom in order
+    // Active -> Idle -> 终端 Agent, expanding to use available vertical space (no artificial 220px cap).
     let docked = describe_with_values(
-        cx, &staged, "mods/sheet-side", docked_vals,
+        cx, &staged, "mods/sheet-side", values.clone(),
         Some(r#"
             this.agents.idleOpen = true;
             this.agents.externalAgents = [{
@@ -1062,7 +1056,27 @@ fn sheet_side_docks_idle_agents_at_bottom_when_toggle_enabled(cx: &mut TestAppCo
     assert!(docked.find("sheet-agents").unwrap() < docked.find("sheet-agents-idle-dock").unwrap(), "{docked}");
     assert!(docked.find("agent-section-status-working").unwrap() < docked.find("sheet-agents-idle-dock").unwrap(), "{docked}");
     assert!(docked.find("sheet-agents-idle-dock").unwrap() < docked.find("agent-section-status-idle").unwrap(), "{docked}");
-    assert!(docked.find("agent-section-status-idle").unwrap() < docked.find("agent-section-external").unwrap(), "external agents must render below Idle even when Idle is docked: {docked}");
+    assert!(docked.contains("sheet-agents-external-dock"), "external agents must have their own bordered dock section: {docked}");
+    let ext_dock = docked.lines().find(|line| line.contains("\"sheet-agents-external-dock\"")).expect("external dock line");
+    assert!(ext_dock.contains(".border_t[Number(1.0)]"), "external dock must show a top divider matching Idle: {ext_dock}");
+    assert!(docked.find("agent-section-status-idle").unwrap() < docked.find("sheet-agents-external-dock").unwrap(), "{docked}");
+    assert!(docked.find("sheet-agents-external-dock").unwrap() < docked.find("agent-section-external").unwrap(), "external agents must render inside their own dock below Idle: {docked}");
+
+    // Custom section order via shared("agents.sectionOrder") reorders the three areas.
+    let mut reordered_vals = values.clone();
+    reordered_vals.insert("sharedState".into(), json!({"agents.sectionOrder": ["external", "active", "idle"]}));
+    let reordered = describe_with_values(
+        cx, &staged, "mods/sheet-side", reordered_vals,
+        Some(r#"
+            this.agents.idleOpen = true;
+            this.agents.externalAgents = [{
+                key: "devbox:claude:s1:100", provider: "claude", machine: "devbox",
+                pid: 100, sessionId: "s1", cwd: "/repo", title: "External task", status: "idle"
+            }];
+        "#),
+    ).unwrap();
+    assert!(reordered.find("sheet-agents-external-dock").unwrap() < reordered.find("\"sheet-agents\"").unwrap(), "{reordered}");
+    assert!(reordered.find("\"sheet-agents\"").unwrap() < reordered.find("sheet-agents-idle-dock").unwrap(), "{reordered}");
 
     // Real VisualTestContext layout check: 1 Done agent + 6 Idle agents in a 700px sidebar ->
     // #sheet-agents-idle-dock must expand to full ~286px (showing all 6 rows, NOT clipped or capped!).
@@ -1105,7 +1119,6 @@ export default class extends View {
 "#).unwrap();
     let mut gvals = fixture(true, json!({"part":"agents"}), updates("current", "current"));
     gvals.insert("checking".into(), json!(true));
-    gvals.insert("layoutOptions".into(), json!({"dock_idle": true}));
     gvals.insert("agents".into(), Value::Array(geom_agents));
     gvals.insert("panes".into(), Value::Array(geom_panes));
     gvals.insert("terminals".into(), Value::Array(geom_terms));
@@ -1131,7 +1144,8 @@ export default class extends View {
     assert_eq!(focused_panes.len(), 2, "expected both top and bottom idle rows to be visible & clickable inside 700px sidebar, got {focused_panes:?}");
     assert_ne!(focused_panes[0], focused_panes[1], "expected distinct top & 6th idle rows, got {focused_panes:?}");
 
-    // Settings > Look separates custom switches (hide_spaces, dock_idle) into their own Custom section.
+    // Settings > Look separates custom controls (hide_spaces, draggable agents_order) into Custom,
+    // without the removed dock_idle switch.
     let mut look_vals = fixture(true, json!({"section": "look"}), updates("current", "current"));
     look_vals.insert("checking".into(), json!(true));
     let main_layout: Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
@@ -1142,15 +1156,16 @@ export default class extends View {
     let other_pos = look_tree.find("Other layouts").unwrap();
     assert!(custom_pos < other_pos, "Custom should sit between Layout and Other layouts: {look_tree}");
     let custom_slice = &look_tree[custom_pos..other_pos];
-    assert!(custom_slice.contains("st-opt-hide_spaces") && custom_slice.contains("st-opt-dock_idle"), "{custom_slice}");
+    assert!(custom_slice.contains("st-opt-hide_spaces") && custom_slice.contains("st-opt-agents_order"), "{custom_slice}");
+    assert!(!custom_slice.contains("st-opt-dock_idle"), "dock_idle toggle should be removed: {custom_slice}");
+    assert!(custom_slice.contains("st-agent-section-active") && custom_slice.contains("st-agent-section-idle") && custom_slice.contains("st-agent-section-external"), "{custom_slice}");
     assert!(!custom_slice.contains("st-opt-pane_gaps"), "built-in options must stay in Layout: {custom_slice}");
 
-    // Sort menu exposes the quick toggle (`sort-dock-idle`).
+    // Sort menu no longer shows Dock Idle at bottom.
     let mut menu_vals = fixture(true, json!({"sortMenu": true}), updates("current", "current"));
     menu_vals.insert("checking".into(), json!(true));
-    menu_vals.insert("sharedState".into(), json!({"agents.dockIdle": true}));
     let menu_tree = describe_with_values(cx, &staged, "mods/agents", menu_vals, None).unwrap();
-    assert!(menu_tree.contains("sort-dock-idle") && menu_tree.contains("Dock Idle at bottom"), "{menu_tree}");
+    assert!(!menu_tree.contains("sort-dock-idle") && !menu_tree.contains("Dock Idle at bottom"), "{menu_tree}");
 }
 
 #[gpui::test]

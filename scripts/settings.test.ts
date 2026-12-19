@@ -88,6 +88,7 @@ let record = false;
 let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const commands: string[] = [];
+const sharedStore = new Map<string, unknown>();
 let otherLayouts: Record<string, { title?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
@@ -113,7 +114,8 @@ const values: Record<string, any> = {
   },
   layoutOptions: () => ({}),
   unavailableLayoutOptions: () => unavailable,
-  shared: () => shown.name,
+  shared: (key?: string) => (key === "layout" ? shown.name : sharedStore.get(key ?? "")),
+  setShared: (key: string, val: unknown) => { sharedStore.set(key, val); },
   appHome: () => "/home",
   notify: (n: any) => { disk.toasts.push(n); },
   readTextFile: async () => {
@@ -377,6 +379,19 @@ test("Settings saves the chosen distro at once and keeps what else settings.json
   const expected = { font: "Geist", core: "/home/Name With Space/hc", wsl: "Ubuntu" };
   expect(view.person).toEqual(expected);
   expect(JSON.parse(disk.raw!)).toEqual(expected);
+});
+
+test("Settings reorders Agents sidebar sections via moveAgentSection", () => {
+  sharedStore.clear();
+  const view = new Settings();
+  let notified = 0;
+  const cx = { notify: () => { notified++; } };
+  view.moveAgentSection("external", "active", cx);
+  expect(sharedStore.get("agents.sectionOrder")).toEqual(["external", "active", "idle"]);
+  view.moveAgentSection("idle", "active", cx);
+  expect(sharedStore.get("agents.sectionOrder")).toEqual(["external", "idle", "active"]);
+  expect(notified).toBe(2);
+  sharedStore.clear();
 });
 
 test("Settings saves Windows as no distro", async () => {

@@ -246,13 +246,6 @@
           "label": "Fit content"
         }
       ]
-    },
-    "dock_idle": {
-      "kind": "switch",
-      "group": "custom",
-      "label": "Dock Idle at bottom",
-      "description": "Pin the Idle agents section to the bottom of the Agents list.",
-      "default": false
     }
   },
   "preview": "mods/sheet-tabs/preview.svg",

@@ -267,11 +267,13 @@ space starts with its tabs shown or folded; a person's own fold per space
 is kept across restarts. Sidebar split sets whether the Spaces and Agents
 lists share the sidebar evenly (Half) or grow with their rows (Fit content),
 leaving the other the rest; a line the person dragged stays where they put it.
-Dock Idle at bottom pins the Idle agents section to the bottom of the Agents list
-(also toggleable from the Agents sort menu).
+In Priority mode, the Idle and external terminal agents sections are docked at
+the bottom by default (`active`, `idle`, `external`), and all three areas can
+be reordered by dragging under Settings > Look > Custom (`agents.sectionOrder`
+in shared state).
 These choices are saved under
 `settings.json`'s `layouts.main` as `pane_gaps`, `sidebar_button`,
-`hide_spaces`, `space_marks`, `helpers`, `working_tabs`, `sidebar_split` and `dock_idle`. The sidebar
+`hide_spaces`, `space_marks`, `helpers`, `working_tabs` and `sidebar_split`. The sidebar
 remembers its size, and machine groups remember their folds. The Idle section
 remembers whether it is open. Other agent groups fold for the current session.
 

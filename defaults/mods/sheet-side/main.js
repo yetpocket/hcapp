@@ -192,12 +192,6 @@ export default class SheetSide extends View {
   agentList(t, narrow, mac, width, cx) {
     const opts = layoutOptions();
     const agentsOnly = opts.hide_spaces === true;
-    const optDockIdle = opts.dock_idle === true;
-    // Sync Settings > Look changes into the quick-toggle shared state so both stay aligned.
-    if (this.lastOptDockIdle !== undefined && this.lastOptDockIdle !== optDockIdle && !checking()) {
-      setShared("agents.dockIdle", optDockIdle);
-    }
-    this.lastOptDockIdle = optDockIdle;
     const collapsedPx = 34;
     const folded = !agentsOnly && !narrow && sectionCollapsed("agents");
     // The option overrides the Agents size without touching its usual saved fold or split.
@@ -205,15 +199,60 @@ export default class SheetSide extends View {
     const grouped = groupedBySpace();
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
-      () => openOverlay({ mod: "agents", kind: "popup", width: 210, height: 185, props: { sortMenu: true } }));
-    const { main: rows, dockedIdle, dockedExternal } = folded
-      ? { main: [], dockedIdle: null, dockedExternal: null }
+      () => openOverlay({ mod: "agents", kind: "popup", width: 210, height: 140, props: { sortMenu: true } }));
+    const { order, main: rows, dockedIdle, dockedExternal } = folded
+      ? { order: ["active", "idle", "external"], main: [], dockedIdle: null, dockedExternal: null }
       : this.agents.splitRows(t, narrow, cx, width);
     const hasAny = agents().length > 0 || this.agents.externalCount() > 0;
-    const idleRowCount = (dockedIdle ? 1 + (dockedIdle.open ? dockedIdle.rows.length : 0) : 0)
+    const dockedRowCount = (dockedIdle ? 1 + (dockedIdle.open ? dockedIdle.rows.length : 0) : 0)
       + (dockedExternal ? 1 + (dockedExternal.open ? dockedExternal.rows.length : 0) : 0);
     // Fit content: the rows it shows, plus the heading (or the empty note).
-    if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + idleRowCount + (!hasAny ? 3 : 1));
+    if (!agentsOnly && !narrow && !folded) fitSplit("agents", rows.length + dockedRowCount + (!hasAny ? 3 : 1));
+    const hasDocks = dockedIdle !== null || dockedExternal !== null;
+    const activeMinH = !hasDocks || rows.length === 0 ? 0 : Math.min(240, rows.length * 44 + 8);
+    const orderedSections = !folded && !narrow
+      ? order.flatMap(key => {
+          if (key === "active") {
+            return [{
+              key,
+              build: (withBorder) => v_flex().id("sheet-agents").flex_1().min_h(activeMinH).px(8)
+                .when(withBorder, el => el.border_t(1).border_color(t.border).pt(4))
+                .overflow_y_scrollbar().mode("hover").children(rows),
+            }];
+          }
+          if (key === "idle" && dockedIdle !== null) {
+            return [{
+              key,
+              build: (withBorder) => v_flex().id("sheet-agents-idle-dock").flex_shrink_1().min_h(0)
+                .when(withBorder, el => el.border_t(1).border_color(t.border))
+                .px(8).pt(4).pb(4)
+                .child(dockedIdle.header)
+                .when(dockedIdle.open && dockedIdle.rows.length > 0, listEl => listEl.child(
+                  v_flex().id("sheet-agents-idle-list").flex_shrink_1().min_h(0).overflow_hidden()
+                    .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+                    .overflow_y_scrollbar().mode("hover")
+                    .children(dockedIdle.rows),
+                )),
+            }];
+          }
+          if (key === "external" && dockedExternal !== null) {
+            return [{
+              key,
+              build: (withBorder) => v_flex().id("sheet-agents-external-dock").flex_shrink_1().min_h(0)
+                .when(withBorder, el => el.border_t(1).border_color(t.border))
+                .px(8).pt(4).pb(4)
+                .child(dockedExternal.header)
+                .when(dockedExternal.open && dockedExternal.rows.length > 0, extListEl => extListEl.child(
+                  v_flex().id("sheet-agents-external-list").flex_shrink_1().min_h(0).overflow_hidden()
+                    .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
+                    .overflow_y_scrollbar().mode("hover")
+                    .children(dockedExternal.rows),
+                )),
+            }];
+          }
+          return [];
+        })
+      : [];
     return v_flex().size_full().min_h(0).text_size(13)
       // On macOS these controls normally live at the top of Spaces, below the traffic lights.
       .when(agentsOnly && mac && !narrow && !window()?.fullscreen, el => el.child(this.searchRow(t, mac, width)))
@@ -227,31 +266,9 @@ export default class SheetSide extends View {
       .when(!narrow && !folded && !hasAny, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
-      .when(!folded && (narrow || dockedIdle === null), el => el.child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
+      .when(!folded && narrow, el => el.child(v_flex().id("sheet-agents").flex_1().min_h(0).px(0)
         .overflow_y_scrollbar().mode("hover").children(rows)))
-      .when(!folded && !narrow && dockedIdle !== null, el => {
-        const activeMinH = rows.length === 0 ? 0 : Math.min(240, rows.length * 44 + 8);
-        return el
-          .child(v_flex().id("sheet-agents").flex_1().min_h(activeMinH).px(8)
-            .overflow_y_scrollbar().mode("hover").children(rows))
-          .child(v_flex().id("sheet-agents-idle-dock").flex_shrink_1().min_h(0)
-            .border_t(1).border_color(t.border).px(8).pt(4).pb(4)
-            .child(dockedIdle.header)
-            .when(dockedIdle.open && dockedIdle.rows.length > 0, listEl => listEl.child(
-              v_flex().id("sheet-agents-idle-list").flex_shrink_1().min_h(0).overflow_hidden()
-                .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
-                .overflow_y_scrollbar().mode("hover")
-                .children(dockedIdle.rows),
-            ))
-            .when(dockedExternal !== null, dockEl => dockEl
-              .child(dockedExternal.header)
-              .when(dockedExternal.open && dockedExternal.rows.length > 0, extListEl => extListEl.child(
-                v_flex().id("sheet-agents-external-list").flex_shrink_1().min_h(0).overflow_hidden()
-                  .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
-                  .overflow_y_scrollbar().mode("hover")
-                  .children(dockedExternal.rows),
-              ))));
-      })
+      .when(!folded && !narrow, el => el.children(orderedSections.map((s, i) => s.build(i > 0))))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

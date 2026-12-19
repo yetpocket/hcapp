@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
+import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -25,6 +25,38 @@ const APPEARANCES = [
 // What the app uses when settings.json names no font (settings.rs).
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
+
+const AGENT_SECTIONS = [
+  { id: "active", label: "Active", hint: "Needs you · Done · Working" },
+  { id: "idle", label: "Idle", hint: "Idle agents" },
+  { id: "external", label: "终端 Agent", hint: "External terminal agents" },
+];
+const AGENT_SECTION_META = Object.fromEntries(AGENT_SECTIONS.map((s) => [s.id, s]));
+const DEFAULT_AGENT_SECTION_ORDER = AGENT_SECTIONS.map((s) => s.id);
+
+function normalizeAgentSectionOrder(raw) {
+  const valid = new Set(DEFAULT_AGENT_SECTION_ORDER);
+  const seen = new Set();
+  const out = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && valid.has(item) && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  for (const item of DEFAULT_AGENT_SECTION_ORDER) {
+    if (!seen.has(item)) out.push(item);
+  }
+  return out;
+}
+
+function hasAgentsSidebar(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.content?.mod === "sheet-side" && node.content?.props?.part === "agents") return true;
+  return Array.isArray(node.children) && node.children.some(hasAgentsSidebar);
+}
 
 export default class Settings extends View {
   init(_props, cx) {
@@ -57,6 +89,8 @@ export default class Settings extends View {
     this.machineNotice = null;
     this.wslDistros = [];
     this.wslListError = null;
+    this.dragSection = null;
+    this.dragSectionOver = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
     cx.spawn(async (cx) => {
@@ -341,7 +375,7 @@ export default class Settings extends View {
     const others = names.filter((name) => name !== current);
     const title = layout()?.title?.trim() || this.layoutTitle(current);
     const options = this.layoutOptionRows(t);
-    const customOptions = this.customLayoutOptionRows(t);
+    const customOptions = this.customLayoutOptionRows(t, cx);
     const active = h_flex().w_full().px(16).py(14).gap(16).items_center().flex_wrap()
       .child(this.layoutTile(t, current, true, title).w(162).max_w_full().child(this.layoutThumbnail(t, current, 86)))
       .child(v_flex().flex_grow(1).flex_basis(125).min_w(0).gap(5)
@@ -421,12 +455,153 @@ export default class Settings extends View {
       .child(this.rows(t, this.buildOptionRowList(t, entries)));
   }
 
+  moveAgentSection(fromId, toId, cx) {
+    const order = normalizeAgentSectionOrder(shared("agents.sectionOrder"));
+    const from = order.indexOf(fromId);
+    const to = order.indexOf(toId);
+    if (from === -1 || to === -1 || from === to) return;
+    const next = [...order];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    setShared("agents.sectionOrder", next);
+    cx?.notify?.();
+  }
+
+  agentsSectionOrderRow(t) {
+    const order = normalizeAgentSectionOrder(shared("agents.sectionOrder"));
+    const fromIndex = this.dragSection !== null ? order.indexOf(this.dragSection) : -1;
+    const stop = (_e, cx) => cx.stop_propagation();
+    return v_flex()
+      .id("st-opt-agents_order")
+      .w_full()
+      .px(16)
+      .py(12)
+      .gap(10)
+      .on_window_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left" && this.dragSection !== null) {
+          this.dragSection = null;
+          this.dragSectionOver = null;
+          cx.notify();
+        }
+      })
+      .child(
+        v_flex()
+          .gap(2)
+          .child(div().text_size(13.5).text_color(t.foreground).child("Agents sidebar order"))
+          .child(div().text_size(12).text_color(t.muted).child("Drag to reorder Active, Idle, and 终端 Agent in the sidebar.")),
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .rounded(8)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.background)
+          .overflow_hidden()
+          .children(
+            order.map((id, i) => {
+              const meta = AGENT_SECTION_META[id];
+              const dragging = this.dragSection === id;
+              const isTarget = this.dragSection !== null && this.dragSectionOver === id && this.dragSection !== id;
+              return h_flex()
+                .relative()
+                .id(`st-agent-section-${id}`)
+                .h(38)
+                .px(12)
+                .gap(10)
+                .items_center()
+                .cursor_pointer()
+                .when(i > 0, (el) => el.border_t(1).border_color(t.border))
+                .when(dragging, (el) => el.bg(t.selected).opacity(0.55))
+                .when(!dragging && isTarget, (el) => el.bg(t.hover))
+                .when(!dragging && !isTarget, (el) => el.hover((s) => s.bg(t.hover)))
+                .when(isTarget, (el) => el.child(
+                  div()
+                    .absolute()
+                    .left(0)
+                    .right(0)
+                    .h(2)
+                    .bg(t.accent)
+                    .when(fromIndex < i, (line) => line.bottom(0))
+                    .when(fromIndex > i, (line) => line.top(0)),
+                ))
+                .on_mouse_down("left", (_e, cx) => {
+                  this.dragSection = id;
+                  this.dragSectionOver = id;
+                  cx.notify();
+                })
+                .on_mouse_move((_e, cx) => {
+                  if (this.dragSection === null || this.dragSectionOver === id) return;
+                  this.dragSectionOver = id;
+                  cx.notify();
+                })
+                .on_mouse_up("left", (_e, cx) => {
+                  const from = this.dragSection;
+                  const over = this.dragSectionOver;
+                  this.dragSection = null;
+                  this.dragSectionOver = null;
+                  if (from && over && from !== over) this.moveAgentSection(from, over, cx);
+                  else cx.notify();
+                })
+                .child(div().flex_none().text_size(13).text_color(dragging ? t.accent : t.dim).child("⋮⋮"))
+                .child(div().w(18).h(18).flex_none().flex().items_center().justify_center().rounded(5).bg(t.raised).text_size(11).font_medium().text_color(t.muted).child(String(i + 1)))
+                .child(div().flex_none().text_size(13).font_medium().text_color(t.foreground).child(meta.label))
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(meta.hint))
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .gap(4)
+                    .items_center()
+                    .child(
+                      div()
+                        .id(`st-agent-section-up-${id}`)
+                        .w(22)
+                        .h(22)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(5)
+                        .text_size(11)
+                        .text_color(i === 0 ? t.dim : t.muted)
+                        .when(i === 0, (el) => el.opacity(0.35))
+                        .when(i > 0, (el) => el.cursor_pointer().hover((s) => s.bg(t.raised).text_color(t.foreground))
+                          .tooltip("Move up")
+                          .on_mouse_down("left", stop)
+                          .on_click((_e, cx) => { cx.stop_propagation(); this.moveAgentSection(id, order[i - 1], cx); }))
+                        .child("↑"),
+                    )
+                    .child(
+                      div()
+                        .id(`st-agent-section-down-${id}`)
+                        .w(22)
+                        .h(22)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(5)
+                        .text_size(11)
+                        .text_color(i === order.length - 1 ? t.dim : t.muted)
+                        .when(i === order.length - 1, (el) => el.opacity(0.35))
+                        .when(i < order.length - 1, (el) => el.cursor_pointer().hover((s) => s.bg(t.raised).text_color(t.foreground))
+                          .tooltip("Move down")
+                          .on_mouse_down("left", stop)
+                          .on_click((_e, cx) => { cx.stop_propagation(); this.moveAgentSection(id, order[i + 1], cx); }))
+                        .child("↓"),
+                    ),
+                );
+            }),
+          ),
+      );
+  }
+
   customLayoutOptionRows(t) {
     const shown = layout();
     const entries = Object.entries(shown?.options ?? {}).filter(
       ([, option]) => (option.kind === "switch" || option.kind === "choice") && option.group === "custom",
     );
-    return this.buildOptionRowList(t, entries);
+    const rows = this.buildOptionRowList(t, entries);
+    if (hasAgentsSidebar(shown)) rows.push(this.agentsSectionOrderRow(t));
+    return rows;
   }
 
   layoutOptionPicker(t, id, choices, selected, choose, blocked) {

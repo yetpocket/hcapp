@@ -125,11 +125,25 @@ const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
 const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
-export const idleDocked = () => {
-  const v = shared("agents.dockIdle");
-  if (typeof v === "boolean") return v;
-  return layoutOptions()?.dock_idle === true;
-};
+export const DEFAULT_AGENT_SECTIONS = ["active", "idle", "external"];
+export function normalizeAgentSectionOrder(raw) {
+  const valid = new Set(DEFAULT_AGENT_SECTIONS);
+  const seen = new Set();
+  const out = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && valid.has(item) && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  for (const item of DEFAULT_AGENT_SECTIONS) {
+    if (!seen.has(item)) out.push(item);
+  }
+  return out;
+}
+export const agentSectionOrder = () => normalizeAgentSectionOrder(shared("agents.sectionOrder"));
 
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -569,12 +583,15 @@ export class AgentList {
   }
 
   rows(t, rail, cx = null, sidebarWidth = 268) {
-    const { main, dockedIdle, dockedExternal } = this.splitRows(t, rail, cx, sidebarWidth);
-    return [
-      ...main,
-      ...(dockedIdle ? [dockedIdle.header, ...(dockedIdle.open ? dockedIdle.rows : [])] : []),
-      ...(dockedExternal ? [dockedExternal.header, ...(dockedExternal.open ? dockedExternal.rows : [])] : []),
-    ];
+    const { order, main, dockedIdle, dockedExternal } = this.splitRows(t, rail, cx, sidebarWidth);
+    if (rail) return main;
+    const out = [];
+    for (const key of order) {
+      if (key === "active") out.push(...main);
+      else if (key === "idle" && dockedIdle) out.push(dockedIdle.header, ...(dockedIdle.open ? dockedIdle.rows : []));
+      else if (key === "external" && dockedExternal) out.push(dockedExternal.header, ...(dockedExternal.open ? dockedExternal.rows : []));
+    }
+    return out;
   }
 
   splitRows(t, rail, cx = null, sidebarWidth = 268) {
@@ -692,6 +709,7 @@ export class AgentList {
     }
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return {
+      order: DEFAULT_AGENT_SECTIONS,
       dockedIdle: null,
       dockedExternal: null,
       main: [
@@ -725,7 +743,7 @@ export class AgentList {
         groups.push(group);
       }
     }
-    const dockIdle = byPriority && idleDocked();
+    const order = agentSectionOrder();
     let dockedIdle = null;
     const managedRows = [];
     const choices = helperChoices();
@@ -733,7 +751,7 @@ export class AgentList {
       const isIdle = state === "idle";
       const open = isIdle ? this.idleOpen : !this.folded.has(id);
       const top = members.reduce((top, item) => urgency(item.state) > urgency(top) ? item.state : top, null);
-      const header = h_flex().id(`agent-section-${id}`).mt(dockIdle && isIdle ? 0 : 4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
+      const header = h_flex().id(`agent-section-${id}`).mt(byPriority && isIdle ? 0 : 4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(isIdle ? t.foreground : t[state] ?? t.dim)
         .child(div().when(isIdle, el => el.font_semibold()).when(!isIdle, el => el.font_medium()).truncate().child(label))
         .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
@@ -759,14 +777,14 @@ export class AgentList {
         return [row,
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [];
-      if (dockIdle && isIdle) {
+      if (byPriority && isIdle) {
         dockedIdle = { header, rows: sectionRows, open, count: members.length };
       } else {
         managedRows.push(header, ...sectionRows);
       }
     }
-    if (!external.length) return { main: managedRows, dockedIdle, dockedExternal: null };
-    const extHeader = h_flex().id("agent-section-external").mt(6).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
+    if (!external.length) return { order, main: managedRows, dockedIdle, dockedExternal: null };
+    const extHeader = h_flex().id("agent-section-external").mt(0).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
       .text_color(t.foreground)
       .child(div().font_semibold().truncate().child("终端 Agent"))
       .child(div().text_color(t.dim).child(String(external.length)))
@@ -779,17 +797,11 @@ export class AgentList {
       .child(div().flex_1())
       .child(svg(`mods/workspace-chrome/chevron-${this.externalOpen ? "down" : "right"}.svg`).size(13).text_color(t.dim));
     const extRows = this.externalOpen ? external.map(a => this.externalRow(t, a, selectedExtKey === a.key, maxPathChars)) : [];
-    if (dockedIdle !== null) {
-      return {
-        main: managedRows,
-        dockedIdle,
-        dockedExternal: { header: extHeader, rows: extRows, open: this.externalOpen, count: external.length },
-      };
-    }
     return {
-      main: [...managedRows, extHeader, ...extRows],
-      dockedIdle: null,
-      dockedExternal: null,
+      order,
+      main: managedRows,
+      dockedIdle,
+      dockedExternal: { header: extHeader, rows: extRows, open: this.externalOpen, count: external.length },
     };
   }
 }

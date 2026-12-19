@@ -307,7 +307,7 @@ test("Idle remove falls back to terminal.kill when an agent has no pane", () => 
   expect(runs).toEqual([{ name: "terminal.kill", args: { terminal: "t-orphan" } }]);
 });
 
-test("dock Idle switch separates Idle into dockedIdle while keeping active sections in main", () => {
+test("Idle is docked at the bottom by default while active sections stay in main", () => {
   const now = Date.now();
   const list = [
     agent("t-working", "working"),
@@ -320,23 +320,16 @@ test("dock Idle switch separates Idle into dockedIdle while keeping active secti
     "t-idle-2": { s: "idle", at: now - 120_000 },
   };
 
-  // Default (off): Idle stays inline in main and dockedIdle is null.
-  const plain = harness({ list, changed });
-  const off = plain.agents.splitRows({}, false);
-  expect(off.dockedIdle).toBeNull();
-  expect(idsOf(off.main)).toContain("agent-section-status-working");
-  expect(idsOf(off.main)).toContain("agent-section-status-idle");
-
-  // Enabled via shared("agents.dockIdle"): Idle moves into dockedIdle, active stays in main.
-  const docked = harness({ list, changed, sharedState: { "agents.dockIdle": true } });
-  const on = docked.agents.splitRows({}, false);
-  expect(idsOf(on.main)).toContain("agent-section-status-working");
-  expect(idsOf(on.main)).not.toContain("agent-section-status-idle");
-  expect(on.dockedIdle).not.toBeNull();
-  expect(on.dockedIdle.count).toBe(2);
-  expect(idsOf(on.dockedIdle.header)).toContain("agent-section-status-idle");
-  expect(idsOf(on.dockedIdle.rows)).toContain("agent-t-idle-1");
-  expect(idsOf(on.dockedIdle.rows)).toContain("agent-t-idle-2");
+  const { agents } = harness({ list, changed });
+  const split = agents.splitRows({}, false);
+  expect(split.order).toEqual(["active", "idle", "external"]);
+  expect(idsOf(split.main)).toContain("agent-section-status-working");
+  expect(idsOf(split.main)).not.toContain("agent-section-status-idle");
+  expect(split.dockedIdle).not.toBeNull();
+  expect(split.dockedIdle.count).toBe(2);
+  expect(idsOf(split.dockedIdle.header)).toContain("agent-section-status-idle");
+  expect(idsOf(split.dockedIdle.rows)).toContain("agent-t-idle-1");
+  expect(idsOf(split.dockedIdle.rows)).toContain("agent-t-idle-2");
 });
 
 test("focusing a Done agent keeps it in Done until focus moves elsewhere", () => {
@@ -499,7 +492,7 @@ test("long agent paths truncate the middle instead of the trailing folder name",
   expect(p2Narrow.endsWith("…")).toBe(false);
 });
 
-test("external terminal agents always appear below Idle whether dock Idle is off or on", () => {
+test("Active, Idle, and external terminal agent sections default to bottom docking and obey custom agents.sectionOrder", () => {
   const now = Date.now();
   const list = [
     agent("t-working", "working"),
@@ -520,28 +513,29 @@ test("external terminal agents always appear below Idle whether dock Idle is off
     status: "idle",
   };
 
-  // dock_idle off: external section follows Idle inline in main.
+  // Default order: Active -> Idle -> 终端 Agent, each in its own section.
   const plain = harness({ list, changed });
   plain.agents.externalAgents = [ext];
-  const off = plain.agents.splitRows({}, false);
-  expect(off.dockedIdle).toBeNull();
-  expect(off.dockedExternal).toBeNull();
-  const offIds = idsOf(off.main);
-  expect(offIds.indexOf("agent-section-external")).toBeGreaterThan(offIds.indexOf("agent-section-status-idle"));
+  const def = plain.agents.splitRows({}, false);
+  expect(def.order).toEqual(["active", "idle", "external"]);
+  expect(idsOf(def.main)).toContain("agent-section-status-working");
+  expect(idsOf(def.main)).not.toContain("agent-section-external");
+  expect(def.dockedIdle).not.toBeNull();
+  expect(def.dockedExternal).not.toBeNull();
+  expect(idsOf(def.dockedExternal.header)).toContain("agent-section-external");
+  expect(idsOf(def.dockedExternal.rows)).toContain("external-agent-devbox:claude:s1:100");
+  const defFlat = idsOf(plain.agents.rows({}, false));
+  expect(defFlat.indexOf("agent-section-status-working")).toBeLessThan(defFlat.indexOf("agent-section-status-idle"));
+  expect(defFlat.indexOf("agent-section-status-idle")).toBeLessThan(defFlat.indexOf("agent-section-external"));
 
-  // dock_idle on: external section moves into dockedExternal (rendered below dockedIdle), not above Idle in main.
-  const docked = harness({ list, changed, sharedState: { "agents.dockIdle": true } });
-  docked.agents.externalAgents = [ext];
-  const on = docked.agents.splitRows({}, false);
-  expect(idsOf(on.main)).not.toContain("agent-section-external");
-  expect(on.dockedIdle).not.toBeNull();
-  expect(on.dockedExternal).not.toBeNull();
-  expect(idsOf(on.dockedExternal.header)).toContain("agent-section-external");
-  expect(idsOf(on.dockedExternal.rows)).toContain("external-agent-devbox:claude:s1:100");
-
-  // Flattened rows() also keeps external below Idle.
-  const flatIds = idsOf(docked.agents.rows({}, false));
-  expect(flatIds.indexOf("agent-section-external")).toBeGreaterThan(flatIds.indexOf("agent-section-status-idle"));
+  // Custom order via shared("agents.sectionOrder"): 终端 Agent -> Active -> Idle.
+  const custom = harness({ list, changed, sharedState: { "agents.sectionOrder": ["external", "active", "idle"] } });
+  custom.agents.externalAgents = [ext];
+  const reordered = custom.agents.splitRows({}, false);
+  expect(reordered.order).toEqual(["external", "active", "idle"]);
+  const customFlat = idsOf(custom.agents.rows({}, false));
+  expect(customFlat.indexOf("agent-section-external")).toBeLessThan(customFlat.indexOf("agent-section-status-working"));
+  expect(customFlat.indexOf("agent-section-status-working")).toBeLessThan(customFlat.indexOf("agent-section-status-idle"));
 });
 
 
