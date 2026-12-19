@@ -20771,6 +20771,17 @@ declare module "gpui-base" {
     /** Where the selection ended, in logical window pixels. Absent for select-all. */
     position?: import("gpui-kit").Point;
   }
+  /** HERDR: one Markdown table, as `table_actions` hands it over. */
+  export interface TableActionData {
+    /** The header row's cells, as plain text. */
+    headers: string[];
+    /** The body rows, one cell array each. */
+    rows: string[][];
+    /** The table serialized back to GFM pipe-table Markdown, alignments kept. */
+    markdown: string;
+    /** Byte range of the table in the Markdown source. */
+    span?: { start: number; end: number };
+  }
   /** Rich HTML or Markdown text. CSS in HTML is not supported. */
   export interface TextViewElement extends NativeElement {
     /** Overrides TextView's default URL opening and reports the resolved URL. */
@@ -20781,6 +20792,13 @@ declare module "gpui-base" {
      * selection is cleared. Whitespace alone reports as `null`.
      */
     on_selection_change(handler: (selection: TextViewSelection | null, cx: Context) => void): this;
+    /**
+     * HERDR: renders the element shown below every table this view draws —
+     * the place for a table's own Copy and Export actions. The handler runs
+     * once per table and receives that table's data; return `null` for none.
+     * Markdown only.
+     */
+    table_actions(render: (table: TableActionData, cx: Context) => Element | null): this;
     /**
      * HERDR: paints `color` behind the text rendered from `[start, end)`,
      * UTF-16 offsets into the Markdown source, like `selection.range`. Chain once
@@ -21409,6 +21427,10 @@ declare module "gpui-base" {
      * Requests are consumed once, after layout; already visible children stay put.
      */
     scroll_to_item(index: number): void;
+    /** Scroll to the bottom of the area on the next layout, including bottom padding and tall children. */
+    scroll_to_bottom(): void;
+    /** Scroll to `(x, y)` from the start (in script px, matching `offset()`) on the next layout. */
+    set_offset(x: number, y: number): void;
     /** Releases the handle. Using it afterwards throws. */
     release(): boolean;
   }
@@ -21555,6 +21577,8 @@ declare module "gpui-base" {
     set_auto_grow(min_rows: number, max_rows: number): void;
     /** Wraps long lines instead of scrolling sideways. Default is on. */
     set_soft_wrap(wrap: boolean): void;
+    /** Treats Enter as submit instead of newline (Shift+Enter still inserts a newline). */
+    set_submit_on_enter(submit: boolean): void;
     /** Moves the keyboard onto the textarea. */
     focus(): void;
     /**

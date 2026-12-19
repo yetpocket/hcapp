@@ -1,5 +1,18 @@
 # Herdr changelog
 
+## [0.1.20] - 2026-12-19
+
+### New
+- **VS Code-style Changes panel with independent split panes.** Repositories, Changes, and Commits each have pinned headers, separate scroll areas, and draggable dividers; click a repository to view only it, or Alt+click to multi-select repositories.
+- **Syntax and word-level diff highlighting.** Inline and side-by-side diffs highlight language syntax and changed tokens within modified lines.
+- **External terminal agent discovery, read-only preview, and safe takeover.** View Claude Code and Codex sessions running outside Herdr with collapsed tool steps and literal message previews, stop them directly, or take them over into a Herdr terminal tab.
+- **Faster task navigation and sidebar polish.** Jump across agents needing attention from the tab bar or sidebar, dock Idle and external agents at the bottom, resize the New Agent dialog, and keep long agent paths readable with middle truncation.
+
+### Fixed
+- **Changes list alignment and collapsed pane layout.** Flat file rows line up cleanly with tree rows, and collapsing Commits pins its header flush at the bottom with no leftover gap.
+- **External preview scrolling and takeover button contrast.** Opening long external transcripts scrolls cleanly without render errors, and the Takeover button uses high-contrast styling.
+- **Faster SSH reconnects and sidebar stability.** Removed unused Mosh transport, simplified the workspace back to terminal-first mode, and kept model scrolling and agent deletion reliable.
+
 ## [0.1.19] - 2026-12-04
 
 ### New

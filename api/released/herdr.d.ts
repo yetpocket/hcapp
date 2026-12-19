@@ -7,11 +7,33 @@ export interface ExecResult {
   stderr: string;
 }
 
+export interface StreamEvent {
+  kind: "stdout" | "stderr" | "exit" | "error";
+  line?: string;
+  code?: number;
+  message?: string;
+}
+
 /** Runs a program with the user's real environment (HOME, PATH, auth). 8 MiB output.
  *  `timeout`: milliseconds, defaults to 30,000, capped at 600,000 (10 minutes).
  *  `on`: on that machine (a space's `machine`) through herdr-core, its home by default.
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number }): Promise<ExecResult>;
+
+/** Starts a long-running program and streams its stdout and stderr line by line.
+ *  Returns a stream id for `streamNext(id)` and `streamStop(id)`.
+ *  `stdin`: optional UTF-8 text piped to the process before closing stdin.
+ *  `shell`: when true on Unix/remote machines, runs through the user's login/interactive
+ *  shell so profile PATH (nvm, mise, homebrew) and environment variables are loaded.
+ *  `on`: runs on that remote machine via `hc exec --on`. */
+export function streamStart(command: string, args?: string[], options?: { cwd?: string; on?: string | null; stdin?: string; shell?: boolean }): string;
+
+/** Waits for the next stdout/stderr line, exit, or error event from a stream started
+ *  with `streamStart`, or resolves to null once the stream has closed or been stopped. */
+export function streamNext(id: string): Promise<StreamEvent | null>;
+
+/** Stops a running stream started with `streamStart` and kills its child process group. */
+export function streamStop(id: string): null;
 
 /** Runs `hc` (herdr-core) with the given arguments. Add "--json" for machine output. */
 export function hc(args: string[]): Promise<ExecResult>;
@@ -47,6 +69,22 @@ export function pickFolder(options?: { prompt?: string }): Promise<string | null
  *  `prompt`: the confirm button's text (default "Open"). `multiple`: allow several files
  *  (default false). */
 export function pickFiles(options?: { prompt?: string; multiple?: boolean }): Promise<string[] | null>;
+
+/** Reads non-text clipboard content (a pasted image or copied file paths).
+ *  Pasted images are saved under `data/attachments/` (TIFF/BMP converted to PNG, max 16 MB)
+ *  with `path` (absolute file path) and `preview` (relative path for `image()`). */
+export function pasteClipboard():
+  | { kind: "image"; path: string; preview: string; name: string }
+  | { kind: "files"; paths: string[] }
+  | { kind: "error"; error: string }
+  | null;
+
+/** Stages a local image file under `data/attachments/` so `image(preview)` can display it.
+ *  Returns `{ path, preview, name }`, `{ error }`, or `null` when the file is not an image. */
+export function stageImage(path: string):
+  | { path: string; preview: string; name: string }
+  | { error: string }
+  | null;
 
 /** Plays "done" or "blocked" (the attention sounds, or the files settings.json names), or an MP3
  *  file (absolute, or relative to ~/.config/herdr-app). */
@@ -159,6 +197,12 @@ export function machines(): { name: string | null; layout: "loading" | "ready" |
 /** Spaces in order. Mods re-render when they change. */
 export function spaces(): SpaceInfo[];
 
+/** Spaces closed on this screen, newest first, for reopening them (the app's
+ *  own reopen list, kept in view.json). Each was closed with `space.close`
+ *  and remembers the name and folder it had; a space opened again at the
+ *  same folder leaves the list. */
+export function recentSpaces(): { name: string; folder: string }[];
+
 /** How a terminal shows, from the app's program table (programs.json): the agent's own
  *  report, else the program it runs. Draw `icon` with `svg(icon)` in a color when `tint`
  *  (a one-color glyph), else `image(icon)`. `tile` / `color`: a colored tile with the glyph
@@ -204,6 +248,9 @@ export interface AgentInfo {
   /** Pinned with `terminal.pin`, on any Herdr client. */
   pinned: boolean;
   focused: boolean;
+  /** Every label on its terminal (`hc label`), such as `herdr.seen` or a note a
+   *  client kept there (`hctui.goal`); empty when it has none. Live. */
+  labels: Record<string, string>;
 }
 
 /** Terminals whose program reports a status (agents), in space, tab, pane order. Live. */
@@ -248,6 +295,14 @@ export interface PaneInfo {
   /** Solid program background as #rrggbb under an opted-in header, including
    *  the pane's veil. Null when the app draws the usual header. Live. */
   program_background: string | null;
+  /** A command the terminal is busy with, as a person would name it ("cargo test",
+   *  "nvim src/ui.rs"); null at a shell's prompt, in a mod pane, or for an agent
+   *  (whose status is its own). From the core's live foreground process, else the
+   *  launch line. Live. */
+  running: string | null;
+  /** Every label on its terminal (`hc label`), such as `herdr.seen` or a task note
+   *  (`hctui.goal`); empty for a mod pane. Live. */
+  labels: Record<string, string>;
 }
 
 /** Every pane in every tab. A pane header mod finds its own with
@@ -457,9 +512,13 @@ export interface OverlaySpec {
   modal?: boolean;
   /** "none": no border, rounded corners, shadow or background around it; the mod draws its own. */
   frame?: "none";
-  /** A window's name: it remembers where it was dropped and opens there next time; opening the
-   *  same key again replaces the open one, in its place. */
+  /** A dialog's or window's name: a window remembers where it was dropped and opens there next
+   *  time, and opening the same key again replaces the open one, in its place; a resizable
+   *  dialog remembers the size it was dragged to. */
   key?: string;
+  /** A dialog dragged bigger from its bottom-right corner (needs a px `width` and `height`);
+   *  with a `key` it opens at the size it was last dragged to. */
+  resizable?: boolean;
   /** With `key`: the window also reopens on the next start (and when its layout shows again),
    *  until it's closed. Only the window comes back: a mod keeps its own state (`shared`). */
   keep?: boolean;
