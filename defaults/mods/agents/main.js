@@ -243,17 +243,6 @@ export default class Agents extends View {
     const collapsed = narrow();
     const sort = sortOf();
     let list = agents();
-    // Chat reports a sent turn before the agent reports `working` (shared
-    // `chat.working`, keyed by terminal address -> epoch ms). Bound by a TTL
-    // and never override `done` or `blocked`.
-    const hints = shared("chat.working");
-    const chatWorking = (a) => {
-      if (a.status === "done" || a.status === "blocked") return false;
-      const ts = hints && typeof hints === "object" ? hints[a.address] : null;
-      if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return false;
-      if (ts >= 1e12 && Date.now() - ts >= 20000) return false;
-      return true;
-    };
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     this.migratePins(all);
@@ -269,7 +258,7 @@ export default class Agents extends View {
     const byPriority = sort.id === "priority";
     // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
     const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
-    const shownStatus = (a) => (a.status !== "working" && chatWorking(a) ? "working" : a.status);
+    const shownStatus = (a) => a.status;
     const urgency = new Map(list.map((a) => [a.address, Math.max(RANK[shownStatus(a)] ?? 0, ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);

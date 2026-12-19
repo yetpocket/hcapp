@@ -1692,10 +1692,11 @@ export default class Changes extends View {
         rev: Date.now(),
       });
     } catch {}
-    // The diff is its own tab: the tab bar shows it and its close-tab key closes it.
-    // A tab's pane is hidden while Chat covers the workspace, so show Terminal first.
+    // The diff is its own tab: ensure the main tab stack is shown (e.g. exit external preview).
+    if (typeof shared === "function" && shared("external.preview")) {
+      try { setShared?.("external.preview", null); } catch {}
+    }
     run("layout.select", { stack: "work-mode", child: "main" });
-    try { setShared?.("work.mode", "main"); } catch {}
     const open = diffTab();
     if (open) {
       run("tab.select", { id: open });

@@ -211,19 +211,21 @@ Agent launch recents record the model, permission mode and effort actually used
 at submission, even if the controls change during remote lookups. A failed
 worktree lookup leaves the dialog and its draft open without saving a launch.
 `sheet-tabs` shows tabs,
-opens the new-tab menu, surfaces a clickable Needs you pill that jumps to the next blocked agent/helper/external session, toggles the right workspace between Chat (default) and
-Terminal (`work-mode` stack with the `chat` column containing `chat-view` and
-the collapsible live `chat-terminal` drawer, and the `main` tab block), and
-remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session). A changed file's diff opens in
+opens the new-tab menu, surfaces a clickable Needs you pill that jumps to the next blocked agent/helper/external session, and
+remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session in the `work-mode` stack's `external-preview` block). A changed file's diff opens in
 its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), which
 closes like any other tab. The Changes panel keeps VS Code's Merge, Staged and
 Changes groups (list or tree, sorted by name, path or status) above a
 GitLens-style Commits section: lane graph, avatars, author and branch filters,
 date markers, per-commit files as a list or tree, full commit message on
 expand, file history, branch comparisons, and stashes in a repository's
-sub-tree. Repositories in the Repositories list can be multi-selected; every
-selected repository gets its own Merge/Staged/Changes groups, message box and
-commit button, so drafts stay with their repository. Group headers, the
+sub-tree. Repositories, Changes and Commits sit in independent collapsible,
+resizable split panes with pinned headers and separate scroll areas, so
+expanding Changes never pushes Commits out of view. Clicking a repository shows
+only that repository in Changes; Alt+clicking (or Cmd/Ctrl+clicking)
+multi-selects repositories so every selected repository gets its own
+Merge/Staged/Changes groups, message box and commit button, keeping drafts with
+their repository. Group headers, the
 Actions menu and file rows open multi-file diffs (`alt-left`/`alt-right`
 steps files); file actions show on hover unless Always Show Inline Actions is
 on; Alt+Up/Down browses recent commit messages in each message box, and Cmd/Ctrl+Enter commits. Clicking
@@ -241,30 +243,10 @@ to the repository and diff it was confirmed for; switching repositories or
 files before confirming cannot redirect it. The
 welcome sets which panels are available in shared `"workspace.panels"`.
 The Picker supports status filter chips (All, Needs you, Working, Done, This space) and matches live visible task names, spaces, machines and paths.
-Chat follows the linked terminal's live Claude Code or Codex session. It keeps
-loaded conversations ready when switching agents and shows a loading message
-if it still needs to read a transcript. Exiting a synced session clears its
-conversation from Chat without deleting the transcript;
-starting Claude Code fresh shows no old messages, and explicitly resuming an old
-session brings its messages back. Terminal scrollback is unchanged. Chat's
-model badge follows the running session, including Claude Code's `/model`
-confirmation before the next reply. Chat's permission badge uses the agent's
-reported mode or explicit launch flags, not Chat's saved default. Chat's pickers
-set the next launch from Chat; change the running model or permissions in
-Terminal.
-Chat shows a turn it just sent as Working in the Agents list before the agent
-reports it, and keeps the conversation at the newest message while it grows;
-scrolling up pauses that until you scroll back to the end. Switching to
-Terminal and back keeps both, and puts the caret back in the prompt.
-Enter sends immediately (steering a running Claude turn when busy) and restores the draft on send failure. Stop cancels pending uploads/sends and targets the active thread's linked
-terminal, not a newly focused pane; deleting an inactive history entry does not
-interrupt the current agent. A stopped fallback response keeps its partial text
-(or “Stopped” when empty). If the active chat changes while the file picker is
-open, its result is not attached to the new chat; choose the files again there.
-Chat storage skips malformed thread/message entries without discarding the other
-valid conversations; loading alone does not rewrite the saved data. Terminal
-transcript polling retains incomplete JSONL records until their remaining bytes
-arrive, so a write split across polls does not lose a message.
+`external-preview` displays a read-only terminal transcript for a selected
+external CLI agent (Claude Code or Codex running outside herdr-core) with a
+bottom Takeover bar that safely stops the original CLI process and resumes the
+session inside a new Herdr terminal tab.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows

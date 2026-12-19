@@ -12,7 +12,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, exec, home, run, setShared, shared, spaces } from "herdr";
 
 const REFRESH_KEY = "externalAgents.refresh";
-export const EXTERNAL_AGENT_KEY = "chat.externalAgent";
+export const EXTERNAL_AGENT_KEY = "external.preview";
 
 export const DISCOVER_SCRIPT = String.raw`
 import json, os, re, shlex, subprocess, sys
@@ -807,6 +807,7 @@ export class TakeoverDialog {
       }
       openTakenOverInHc(agent, spaces(), run);
       setShared(EXTERNAL_AGENT_KEY, null);
+      run("layout.select", { stack: "work-mode", child: "main" });
       signalExternalAgentsRefresh();
       this.close();
     });

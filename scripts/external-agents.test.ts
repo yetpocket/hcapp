@@ -210,3 +210,60 @@ test("discoverMachineExternalAgents and stopExternalAgent pass millisecond timeo
   expect(seenOpts[0]).toEqual({ on: "devbox", timeout: 8000 });
   expect(seenOpts[1]).toEqual({ on: "devbox", timeout: 25000 });
 });
+
+test("external-preview transcript parser extracts Claude and Codex entries and hides internal notifications", async () => {
+  const { createExternalTranscript, appendExternalTranscriptChunk } = await import("../defaults/mods/external-preview/transcript.js");
+
+  const claude = createExternalTranscript("claude");
+  const claudeLines = [
+    JSON.stringify({ type: "user", uuid: "u1", message: { content: "<task-notification>internal</task-notification>" } }),
+    JSON.stringify({ type: "user", uuid: "u2", message: { content: "<system-reminder>ctx</system-reminder>fix the build" } }),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "a1",
+      message: {
+        model: "claude-opus-4-6",
+        content: [
+          { type: "tool_use", id: "tool-1", name: "Bash", input: { command: "cargo test" } },
+          { type: "text", text: "All tests pass." },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      uuid: "u3",
+      message: { content: [{ type: "tool_result", tool_use_id: "tool-1", content: "ok" }] },
+    }),
+  ].join("\n") + "\n";
+
+  // Split across two polls to verify pendingLine buffering.
+  expect(appendExternalTranscriptChunk(claude, claudeLines.slice(0, 120))).toBe(false);
+  expect(appendExternalTranscriptChunk(claude, claudeLines.slice(120))).toBe(true);
+  expect(claude.model).toBe("claude-opus-4-6");
+  expect(claude.entries.map((e: any) => [e.kind, e.text ?? e.name])).toEqual([
+    ["user", "fix the build"],
+    ["tool", "Bash"],
+    ["assistant", "All tests pass."],
+  ]);
+  expect(claude.entries[1].status).toBe("done");
+  expect(claude.entries[1].output).toBe("ok");
+
+  const codex = createExternalTranscript("codex");
+  const codexLines = [
+    JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.4" } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>skip</environment_context>" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "check status" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c1", name: "shell", arguments: JSON.stringify({ command: "git status" }) } }),
+    JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: "clean" } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Working tree is clean." }] } }),
+  ].join("\n") + "\n";
+  expect(appendExternalTranscriptChunk(codex, codexLines)).toBe(true);
+  expect(codex.model).toBe("gpt-5.4");
+  expect(codex.entries.map((e: any) => [e.kind, e.text ?? e.name])).toEqual([
+    ["user", "check status"],
+    ["tool", "shell"],
+    ["assistant", "Working tree is clean."],
+  ]);
+  expect(codex.entries[1].output).toBe("clean");
+});
+

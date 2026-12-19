@@ -100,18 +100,10 @@ export default class Tabs extends View {
     const panel = findNode(root, "panel");
     const body = findNode(root, "panel-body");
     const curPanel = shownPanel(panel, body);
-    const ext = shared("chat.externalAgent");
+    const ext = shared("external.preview");
     const hasExt = Boolean(ext && typeof ext === "object" && ext.key && ext.sessionId);
     if (cmd === "next_needs_you") {
       this.jumpNextNeedsYou();
-    } else if (cmd === "mode_chat") {
-      run("layout.select", { stack: "work-mode", child: "chat" });
-      setShared("work.mode", "chat");
-      run("chat.focus");
-    } else if (cmd === "mode_terminal") {
-      if (hasExt) setShared("chat.externalAgent", null);
-      run("layout.select", { stack: "work-mode", child: "main" });
-      setShared("work.mode", "main");
     } else if (cmd === "toggle_changes") {
       if (hasExt) return;
       this.choosePanel(space, curPanel === "changes" ? null : "changes", cx);
@@ -126,18 +118,21 @@ export default class Tabs extends View {
     const items = liveNeedsYou();
     if (!items.length) return;
     const f = focused();
-    const extKey = shared("chat.externalAgent")?.key ?? null;
+    const extKey = shared("external.preview")?.key ?? null;
     const curIdx = extKey
       ? items.findIndex(item => item.kind === "external" && item.id === `ext:${extKey}`)
       : items.findIndex(item => (item.pane && item.pane === f?.pane) || (item.terminal && item.terminal === f?.terminal));
     const next = items[(curIdx + 1) % items.length];
     if (!next) return;
     if (next.kind === "external" && next.agent) {
-      setShared("chat.externalAgent", next.agent);
-      run("layout.select", { stack: "work-mode", child: "chat" });
+      setShared("external.preview", next.agent);
+      run("layout.select", { stack: "work-mode", child: "external-preview" });
       return;
     }
-    if (shared("chat.externalAgent")) setShared("chat.externalAgent", null);
+    if (shared("external.preview")) {
+      setShared("external.preview", null);
+      run("layout.select", { stack: "work-mode", child: "main" });
+    }
     if (next.kind === "helper") run("terminal.peek", { terminal: next.terminal });
     else if (next.pane) run("pane.focus", { pane: next.pane });
     else if (next.terminal) run("agent.focus", { terminal: next.terminal });
@@ -274,13 +269,16 @@ export default class Tabs extends View {
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
-    const ext = shared("chat.externalAgent");
+    const ext = shared("external.preview");
     const hasExt = Boolean(ext && typeof ext === "object" && ext.key && ext.sessionId);
-    const clearExt = () => { if (hasExt) setShared("chat.externalAgent", null); };
+    const clearExt = () => {
+      if (hasExt) {
+        setShared("external.preview", null);
+        run("layout.select", { stack: "work-mode", child: "main" });
+      }
+    };
     const workModeNode = findNode(root, "work-mode");
-    const hasWorkMode = Boolean(workModeNode);
-    const workMode = hasExt ? "chat" : (workModeNode?.active ?? "chat");
-    const inChat = hasWorkMode && workMode === "chat";
+    const workMode = hasExt ? "external-preview" : (workModeNode?.active ?? "main");
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
     const needsYou = liveNeedsYou();
     const needsCount = needsYou.length;
@@ -296,18 +294,13 @@ export default class Tabs extends View {
     // Keep room for the active tab and window controls before giving any of it to extra controls.
     const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
     const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes").length * 32;
-    const modeFullWidth = hasWorkMode ? 154 : 0;
-    const modeIconWidth = hasWorkMode ? 62 : 0;
-    const panelLabels = tabRoom >= 110 + panelWidths + modeFullWidth;
-    const modeLabels = hasWorkMode && (panelLabels || tabRoom >= 110 + modeFullWidth + iconWidths);
+    const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
-    const modeIcons = hasWorkMode && (modeLabels || tabRoom >= 90 + modeIconWidth);
-    const modeUsed = modeLabels ? modeFullWidth : modeIcons ? modeIconWidth : 0;
     const panelsUsed = panelLabels ? panelWidths : panelIcons ? iconWidths : 0;
-    const spareRoom = tabRoom - modeUsed - panelsUsed;
+    const spareRoom = tabRoom - panelsUsed;
     const showNeedsPill = needsCount > 0 && spareRoom >= (compact ? 110 : 196);
     const needsUsed = showNeedsPill ? (compact ? 40 : 98) : 0;
-    const tabWidth = tabRoom - modeUsed - panelsUsed - needsUsed;
+    const tabWidth = tabRoom - panelsUsed - needsUsed;
     const narrowTab = tabWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -317,7 +310,7 @@ export default class Tabs extends View {
     // A full-screen program that paints its own background (black, say) fills the sheet under the
     // active tab: the tab takes that color too, so it still reads as part of the sheet.
     const onSheet = allPanes.filter(p => p.tab === selected);
-    const sheetColor = (inChat || workMode === "diff")
+    const sheetColor = (hasExt || workMode === "external-preview" || workMode === "diff")
       ? null
       : (onSheet.find(p => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
     const sheetInk = sheetColor && inkOn(sheetColor);
@@ -404,37 +397,6 @@ export default class Tabs extends View {
         })
         .child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     };
-    const modeToggle = () => {
-      const seg = (child, label, icon) => {
-        const on = workMode === child;
-        const blockedTerminal = hasExt && child === "main";
-        const tip = blockedTerminal
-          ? "外部终端会话尚未接管到 Herdr；点击接管后即可查看终端"
-          : (!modeLabels ? label : null);
-        return h_flex().id(`mode-${child}`).h(24).px(modeLabels ? 9 : 7).gap(5).flex_none().items_center().rounded(6)
-          .cursor_pointer().accessibility_label(label).when(Boolean(tip), el => el.tooltip(tip))
-          .text_size(12).when(on, el => el.bg(t.background).font_medium().text_color(t.foreground))
-          .when(!on && !blockedTerminal, el => el.text_color(t.muted).hover(s => s.text_color(t.foreground)))
-          .when(blockedTerminal, el => el.text_color(t.dim).opacity(0.65).hover(s => s.text_color(t.muted)))
-          .on_mouse_down("left", stop)
-          .on_click(() => {
-            if (blockedTerminal) {
-              openOverlay({ mod: "sheet-side", kind: "dialog", width: 460, height: 290, props: { dialog: "takeover", agent: ext } });
-              return;
-            }
-            run("layout.select", { stack: "work-mode", child });
-            setShared("work.mode", child);
-            // Coming back from Terminal: put the caret in the prompt, ready to type.
-            if (!on && child === "chat") run("chat.focus");
-          })
-          .child(svg(icon).size(13))
-          .when(modeLabels, el => el.child(label));
-      };
-      return h_flex().id("work-mode-toggle").h(28).p(2).gap(2).mr(6).flex_none().items_center().rounded(8)
-        .bg(t.raised).border(1).border_color(t.border)
-        .child(seg("chat", "Chat", "mods/chat/chat.svg"))
-        .child(seg("main", "Terminal", "mods/chat/terminal.svg"));
-    };
     const needsPill = needsCount > 0
       ? h_flex().id("tabbar-needs-you").h(26).px(compact ? 7 : 9).mr(6).gap(5).flex_none().items_center().rounded(7)
           .bg(t.blocked + "22").border_1().border_color(t.blocked + "55")
@@ -473,7 +435,6 @@ export default class Tabs extends View {
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .when(showNeedsPill && Boolean(needsPill), el => el.child(needsPill))
-        .when(modeIcons, el => el.child(modeToggle()))
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()

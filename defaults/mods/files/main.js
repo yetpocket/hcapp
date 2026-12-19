@@ -323,7 +323,7 @@ export default class Files extends View {
             .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip("Reload file preview")
             .on_click((_e, cx) => { this.lastValue = null; this.show(this.file, cx, false); cx.notify(); })
-            .child(svg("mods/chat/refresh.svg").size(11)))))
+            .child(svg("mods/files/refresh.svg").size(11)))))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))

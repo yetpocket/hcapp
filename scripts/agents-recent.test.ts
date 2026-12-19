@@ -320,29 +320,6 @@ test("Idle remove falls back to terminal.kill when an agent has no pane", () => 
   expect(runs).toEqual([{ name: "terminal.kill", args: { terminal: "t-orphan" } }]);
 });
 
-test("stale or superseded chat.working hints do not trap idle or done agents in Working", () => {
-  const now = Date.now();
-  const { agents } = harness({
-    list: [
-      agent("t-stale", "idle"),
-      agent("t-done", "done"),
-      agent("t-fresh", "idle"),
-    ],
-    sharedState: {
-      "chat.working": {
-        "t-stale": now - 60_000, // older than 20s TTL -> must stay Idle
-        "t-done": now - 1_000,   // core already reported Done -> must not override Done
-        "t-fresh": now - 2_000,  // fresh send -> optimistically shows Working
-      },
-    },
-  });
-  const tree = agents.rows({}, false);
-  const ids = idsOf(tree);
-  expect(ids).toContain("agent-idle-x-t-stale");
-  expect(ids).toContain("agent-done-x-t-done");
-  expect(ids).toContain("agent-working-x-t-fresh");
-});
-
 test("dock Idle switch separates Idle into dockedIdle while keeping active sections in main", () => {
   const now = Date.now();
   const list = [

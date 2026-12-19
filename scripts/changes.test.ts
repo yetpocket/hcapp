@@ -390,7 +390,7 @@ async function panel(
   };
 
   const layoutMock = () => extra.centerDiffLayout
-    ? { root: { id: "work-mode", type: "stack", active: "chat", children: [{ id: "chat" }, { id: "main" }, { id: "diff" }] } }
+    ? { root: { id: "work-mode", type: "stack", active: "main", children: [{ id: "main" }, { id: "external-preview" }, { id: "diff" }] } }
     : { root: { id: "standalone", type: "block" } };
   const spacesMock = () => [{ active: true, folder: at.cwd, machine: null, tabs: extra.openDiffTab ? [{ id: extra.openDiffTab, name: "Changes", active: true }] : [] }];
   const panesMock = () => extra.openDiffTab
@@ -726,7 +726,6 @@ test("Clicking a file opens diff in the center work-mode area and closing return
     { hasHead: true, centerDiffLayout: true, diff: { "src/app.ts": diffText } },
   );
 
-  h.sharedStore.set("work.mode", "main");
   h.view.openFileDiff("changes", "src/app.ts", h.cx);
 
   expect(h.sharedStore.get("changes.diff")).toMatchObject({
@@ -742,7 +741,6 @@ test("Clicking a file opens diff in the center work-mode area and closing return
     name: "tab.new",
     args: { name: "Changes", mod: "changes", props: { role: "diff", tab: true } },
   });
-  expect(h.sharedStore.get("work.mode")).toBe("main");
 
   // CenterDiffView loads the diff into both inline and side-by-side split rows
   const center = new h.CenterDiffView();
@@ -759,7 +757,7 @@ test("Clicking a file opens diff in the center work-mode area and closing return
   inTab.close(h.cx);
   expect(h.commandsRun).toEqual([{ name: "tab.close", args: {} }]);
 
-  // A layout's own diff block still returns to the previous work.mode ("main").
+  // A layout's own diff block returns to the main terminal stack.
   h.commandsRun.length = 0;
   center.close(h.cx);
   expect(h.commandsRun).toEqual([{ name: "layout.select", args: { stack: "work-mode", child: "main" } }]);

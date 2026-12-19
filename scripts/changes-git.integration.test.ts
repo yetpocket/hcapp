@@ -94,7 +94,7 @@ function createHarness(repoDir: string) {
     return null;
   };
   const watchFolder = () => Object.assign(Promise.reject(new Error("watch disabled in test")), { cancel() {} });
-  const layout = () => ({ root: { id: "work-mode", type: "stack", active: "chat", children: [{ id: "chat" }, { id: "main" }, { id: "diff" }] } });
+  const layout = () => ({ root: { id: "work-mode", type: "stack", active: "main", children: [{ id: "main" }, { id: "external-preview" }, { id: "diff" }] } });
   const run = (name: string, args: unknown) => { commandsRun.push({ name, args }); return null; };
 
   const gitMod = new Function(

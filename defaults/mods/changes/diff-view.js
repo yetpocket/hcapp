@@ -51,9 +51,7 @@ export class CenterDiffView {
     if (this.inTab) {
       run("tab.close", {});
     } else {
-      const back = (typeof shared === "function" && shared("work.mode") === "main") ? "main" : "chat";
-      run("layout.select", { stack: "work-mode", child: back });
-      if (back === "chat") run("chat.focus");
+      run("layout.select", { stack: "work-mode", child: "main" });
     }
     cx?.notify?.();
   }

@@ -3,8 +3,6 @@
   "title": "Sheet tabs",
   "palette": [
     { "title": "Next task needing you", "command": "sheet-tabs.next_needs_you", "group": "Agent", "words": "blocked attention approval agent" },
-    { "title": "Switch to Chat", "command": "sheet-tabs.mode_chat", "group": "View", "words": "chat conversation" },
-    { "title": "Switch to Terminal", "command": "sheet-tabs.mode_terminal", "group": "View", "words": "terminal shell" },
     { "title": "Toggle Changes diff panel", "command": "sheet-tabs.toggle_changes", "group": "View", "words": "git diff review commit" },
     { "title": "Toggle Files panel", "command": "sheet-tabs.toggle_files", "group": "View", "words": "file tree explorer" }
   ]

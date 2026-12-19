@@ -122,23 +122,10 @@ terminal's screen and scrollback; Enter and Shift-Enter move between matches,
 Escape closes the bar while its find field has focus, and each terminal keeps its own query (reopening selects it, so typing replaces it).
 Clicking the terminal while the bar is open puts typing, including Escape, back in the program; the bar and its matches stay.
 
-The default layout's Chat view follows the linked terminal's current agent
-session. Switching agents reuses loaded conversations; if the transcript still
-needs to be read, Chat shows a loading message rather than a new chat.
-Starting a fresh Claude Code session does not reuse the previous
-conversation; resuming a session shows its saved messages. This does not clear
-terminal scrollback or delete transcript files. Chat's model badge reflects
-Claude Code's `/model` confirmation before the next reply. The permission
-badge uses the agent's reported mode or explicit launch flags, not Chat's
-saved default. The pickers set the next Chat launch, not the running agent.
-A sent turn shows as Working in the Agents list before the agent reports it.
-The conversation stays at its newest message as it grows; scrolling up pauses
-that until you scroll back to the end, and switching to Terminal and back keeps
-both places.
-While a terminal response or send/upload is pending, Enter leaves the next draft
-and attachments untouched. Stop targets the thread's linked terminal; deleting
-inactive Chat history does not interrupt the current agent. If the active chat
-changes while choosing attachments, choose the files again in the intended chat.
+Selecting an external terminal agent in the sidebar opens a read-only
+transcript preview (`external-preview`) with a Takeover button that safely
+stops the external CLI process and resumes the session in a new Herdr terminal
+tab.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

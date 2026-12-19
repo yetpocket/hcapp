@@ -1642,22 +1642,6 @@ impl AppWindow {
         self.shown_chrome().visible_blocks().iter().any(|n| matches!(n.content(), Some(Content::Context { .. })))
     }
 
-    fn shows_chat(&self) -> bool {
-        self.shown_chrome().visible_blocks().iter().any(|n| matches!(n.content(), Some(Content::Mod { name, .. }) if name == "chat"))
-    }
-
-    /// The terminal the Chat mod shows (focused pane's terminal, else the active tab's first terminal).
-    fn chat_terminal(&self) -> Option<String> {
-        self.model
-            .focused_pane()
-            .and_then(|p| self.model.address_of(&p))
-            .or_else(|| {
-                self.model
-                    .active_tab()
-                    .and_then(|t| t.shown().visible_blocks().into_iter().find_map(|n| n.terminal().map(str::to_owned)))
-            })
-    }
-
     fn agent_block(&self) -> Option<String> {
         self.shown_chrome().visible_blocks().iter().find(|n| matches!(n.content(), Some(Content::Agent { .. }))).map(|n| n.id.clone())
     }
@@ -1696,9 +1680,6 @@ impl AppWindow {
         let mut out: Vec<String> = terms.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).map(|(_, a)| a.clone()).collect();
         if self.shows_agent() {
             out.extend(self.shown_agent());
-        }
-        if !self.shows_tab() && self.shows_chat() {
-            out.extend(self.chat_terminal());
         }
         out
     }
@@ -8734,54 +8715,6 @@ export default class TestSettings extends Settings {
         cx.update(|_, cx| {
             assert_eq!(view.read(cx).model.focused_pane().as_deref(), Some("p1"));
         });
-    }
-
-    #[test]
-    fn chat_mode_marks_done_agent_seen() {
-        in_own_process("chat_mode_marks_done_agent_seen_inner");
-    }
-
-    #[gpui::test]
-    fn chat_mode_marks_done_agent_seen_inner(cx: &mut gpui::TestAppContext) {
-        use serde_json::json;
-        if !running_alone("chat_mode_marks_done_agent_seen_inner") {
-            return;
-        }
-        let (view, cx) = open_window(cx, "chat", "", json!({
-            "id": "work-mode",
-            "type": "stack",
-            "active": "chat",
-            "children": [
-                { "id": "chat", "type": "block", "content": { "mod": "chat" } },
-                { "id": "main", "type": "block", "content": { "tab": "active" } }
-            ]
-        }));
-        cx.update(|window, _| window.activate_window());
-        cx.update(|window, cx| view.update(cx, |this, cx| {
-            this.window_active = true;
-            this.model = crate::model::Model::default();
-            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
-            this.model.add_tab("sp1", crate::model::Tab::new("tb2", "", "p2", "t2"));
-            this.model.focus_pane("p2");
-            // t1 finished while t2 was focused -> t1 is "done".
-            this.model.set_word("t1", Some("working".into()), Some("claude".into()), false);
-            this.model.set_word("t1", Some("idle".into()), Some("claude".into()), false);
-            this.model.set_word("t2", Some("idle".into()), Some("claude".into()), true);
-            this.sync(window, cx);
-            assert!(!this.shows_tab());
-            assert!(this.shows_chat());
-            assert_eq!(this.model.status("t1"), Some("done"));
-            assert_eq!(this.visible_addresses(), vec!["t2".to_owned()]);
-
-            // Clicking t1 in Chat mode marks it seen -> model status becomes "idle".
-            this.run("pane.focus", json!({ "pane": "p1" }), window, cx);
-            assert_eq!(this.visible_addresses(), vec!["t1".to_owned()]);
-            assert_eq!(this.model.status("t1"), Some("idle"));
-
-            // Switching to t2 leaves t1 as "idle" (never stuck in "done").
-            this.run("pane.focus", json!({ "pane": "p2" }), window, cx);
-            assert_eq!(this.model.status("t1"), Some("idle"));
-        }));
     }
 
     #[test]

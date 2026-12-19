@@ -187,19 +187,6 @@ function age(ms) {
   return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
-// Chat reports a sent turn before the agent reports `working` (shared
-// `chat.working`, keyed by terminal address -> epoch ms). Bounded by a short
-// TTL so a missed clear or app restart can never trap an idle agent in Working.
-const CHAT_WORKING_TTL_MS = 20000;
-function chatWorking(address, status) {
-  if (status === "done" || status === "blocked") return false;
-  const hints = shared("chat.working");
-  const ts = hints && typeof hints === "object" ? hints[address] : null;
-  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return false;
-  if (ts >= 1e12 && Date.now() - ts >= CHAT_WORKING_TTL_MS) return false;
-  return true;
-}
-
 function appIcon(program, size, t) {
   if (!program?.icon) return null;
   return program.tint
@@ -227,9 +214,14 @@ function helperChoices() {
 }
 const saveHelperChoices = choices => localStorage.setItem("helpers.folded", JSON.stringify(choices));
 
-const EXTERNAL_KEY = typeof EXTERNAL_AGENT_KEY === "string" ? EXTERNAL_AGENT_KEY : "chat.externalAgent";
+const EXTERNAL_KEY = typeof EXTERNAL_AGENT_KEY === "string" ? EXTERNAL_AGENT_KEY : "external.preview";
 const refreshTokenOf = () => (typeof externalAgentsRefreshToken === "function" ? externalAgentsRefreshToken() : 0);
-const clearExternalSelection = () => { if (typeof setShared === "function" && shared(EXTERNAL_KEY)) setShared(EXTERNAL_KEY, null); };
+const clearExternalSelection = () => {
+  if (typeof setShared === "function" && shared(EXTERNAL_KEY)) {
+    setShared(EXTERNAL_KEY, null);
+    run("layout.select", { stack: "work-mode", child: "main" });
+  }
+};
 const filterExternal = (list, all, raw) => (typeof filterExternalAgents === "function" ? filterExternalAgents(list, all, raw) : []);
 const discoverExternal = opts => (typeof discoverAllExternalAgents === "function" ? discoverAllExternalAgents(opts) : Promise.resolve([]));
 const stopExternalProc = agent => (typeof stopExternalAgent === "function" ? stopExternalAgent(agent) : Promise.resolve({ ok: false }));
@@ -346,7 +338,7 @@ export class AgentList {
 
   previewExternal(agent) {
     if (typeof setShared === "function") setShared(EXTERNAL_KEY, agent);
-    run("layout.select", { stack: "work-mode", child: "chat" });
+    run("layout.select", { stack: "work-mode", child: "external-preview" });
   }
 
   stopExternal(agent, cx) {
@@ -357,8 +349,8 @@ export class AgentList {
     // external supervisor may restart the same CLI with a new PID, which would
     // otherwise put the agent straight back in the list.
     if (session) this.dismissedExternal.add(session);
-    if (shared(EXTERNAL_KEY)?.key === agent.key && typeof setShared === "function") {
-      setShared(EXTERNAL_KEY, null);
+    if (shared(EXTERNAL_KEY)?.key === agent.key) {
+      clearExternalSelection();
     }
     this.externalAgents = this.externalAgents.filter(item => externalSessionOf(item) !== session);
     this.externalSig = JSON.stringify(this.externalAgents.map(a => [a.key, a.title, a.status, a.cwd]));
@@ -516,12 +508,6 @@ export class AgentList {
   // Permanently closes a Working, Done, or Idle agent's pane (ending its terminal, and its tab or space if sole).
   remove(agent, cx) {
     if (this.hovered === agent.address) this.hovered = null;
-    const hints = shared("chat.working");
-    if (hints && typeof hints === "object" && agent.address in hints && typeof setShared === "function") {
-      const next = { ...hints };
-      delete next[agent.address];
-      setShared("chat.working", next);
-    }
     if (agent.pane) run("pane.close", { pane: agent.pane });
     else run("terminal.kill", { terminal: agent.address });
     cx.notify();
@@ -661,13 +647,9 @@ export class AgentList {
     };
     const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
-    const status = a => {
-      const own = a.status !== "working" && chatWorking(a.address, a.status) ? "working" : a.status;
-      return [own, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
-        .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
-    };
-    // The row's own mark follows the same hint (a helper's work is not this row's).
-    const shownStatus = a => (a.status !== "working" && chatWorking(a.address, a.status) ? "working" : a.status);
+    const status = a => [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
+      .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
+    const shownStatus = a => a.status;
     const now = Date.now();
     this.track(list, now);
     const at = a => Math.max(this.changed[a.address]?.at ?? 0, a.since ?? 0);

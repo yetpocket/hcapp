@@ -269,8 +269,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
-                // The chat mod polls the linked terminal's live session transcript with sh.
-                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("chat-sync")) => {
+                // The external-preview mod polls an external terminal agent's transcript with sh.
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("external-preview")) => {
                     Some(json!({"code":0,"stdout":"NONE\n","stderr":""}))
                 }
                 // The sidebar polls external terminal agents with python3.
@@ -630,6 +630,15 @@ export default class extends View {
     assert!(tree.contains("Merge Changes"), "{tree}");
     assert!(tree.contains("Staged Changes"), "{tree}");
     assert!(tree.contains("Changes"), "{tree}");
+    assert!(tree.contains("changes-panes"), "split pane container missing: {tree}");
+    assert!(tree.contains("scm-pane-repositories"), "repositories pane missing: {tree}");
+    assert!(tree.contains("scm-pane-changes"), "changes pane missing: {tree}");
+    assert!(tree.contains("scm-pane-graph"), "commits pane missing: {tree}");
+    assert!(tree.contains("scm-sash-changes-graph"), "resizable sash between Changes and Commits missing: {tree}");
+    let changes_scroller = tree.lines().find(|line| line.contains("\"changes-list\"")).expect("changes scroller");
+    let commits_scroller = tree.lines().find(|line| line.contains("\"changes-commits-list\"")).expect("commits scroller");
+    assert!(changes_scroller.contains("overflow_y_scroll"), "{changes_scroller}");
+    assert!(commits_scroller.contains("overflow_y_scroll"), "{commits_scroller}");
     let file_row = tree.lines().find(|line| line.contains("scm-file-changes-src/both.rs")).expect("a file row in the flat list");
     assert!(file_row.contains(".pl[Number(25.0)]"), "list-view file names line up with the group label: {file_row}");
 
@@ -1006,29 +1015,6 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn chat_shows_a_sent_turn_as_working_in_the_agents_list_before_the_agent_reports(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let idle = |values: &mut BTreeMap<String, Value>| {
-        values.insert("checking".into(), json!(true));
-        for key in ["agents", "terminals"] {
-            for entry in values.get_mut(key).unwrap().as_array_mut().unwrap() { entry["status"] = json!("idle"); }
-        }
-    };
-    // An idle agent draws no spinner...
-    let mut plain = fixture(true, json!({"part":"agents"}), updates("current", "current"));
-    idle(&mut plain);
-    let tree = describe_with_values(cx, &staged, "mods/sheet-side", plain, None).unwrap();
-    assert!(!tree.contains("spin"), "idle rows stay still: {tree}");
-    // ...until Chat reports a turn it just sent (`chat.working`, keyed by address).
-    let mut hinted = fixture(true, json!({"part":"agents"}), updates("current", "current"));
-    idle(&mut hinted);
-    hinted.insert("sharedState".into(), json!({"chat.working": {"t1": 1}}));
-    let tree = describe_with_values(cx, &staged, "mods/sheet-side", hinted, None).unwrap();
-    assert!(tree.contains("spin"), "the hint spins the row: {tree}");
-}
-
-#[gpui::test]
 fn sheet_side_docks_idle_agents_at_bottom_when_toggle_enabled(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
@@ -1297,83 +1283,6 @@ export default class extends View {
     // With outer body already scrolled, scrolling inside the composer still does not move `#na-body`.
     assert_eq!(scroll(&mut context, 115., -120.), after_outer);
     assert_eq!(scroll(&mut context, 115., 120.), after_outer);
-}
-
-#[gpui::test]
-fn chat_raw_blocked_prompt_uses_live_terminal_bar_controls(cx: &mut TestAppContext) {
-    use gpui::{VisualTestContext, point, px};
-
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    std::fs::write(staged.0.join("main.js"), r#"
-import { View, div } from "gpui-kit";
-import { v_flex } from "gpui-base";
-import { theme } from "herdr";
-import Chat from "./mods/chat/main.js";
-export default class extends View {
-  init(props, cx) {
-    this.chat = new Chat();
-    this.chat.init(props, cx);
-    this.clicked = [];
-    this.chat.toggleChatTerminal = () => { this.clicked.push("toggle-drawer"); };
-    this.chat.openFullTerminal = () => { this.clicked.push("full-terminal"); };
-    const sync = this.chat.ensureTermSync("t1");
-    sync.hasLoaded = true;
-    sync.rawScreen = Array.from({ length: 30 }, (_, i) => `Custom TUI line ${i + 1} with lots of text`).join("\n");
-  }
-  render(cx) {
-    const t = theme();
-    const ctx = this.chat.currentContext();
-    const prompt = this.chat.activeTerminalPrompt(ctx, { address: "t1", state: "live", status: "blocked" });
-    return v_flex().w(680).h(120).p(12)
-      .child(this.chat.renderTerminalPromptDock(t, ctx, prompt))
-      .child(div().id("click-probe").h(20).child(`clicked:${this.clicked.join(",")}`));
-  }
-}
-"#).unwrap();
-    let mut values = fixture(true, Value::Null, updates("current", "current"));
-    values.insert("checking".into(), json!(true));
-    values.insert("layout".into(), json!({
-        "id": "work-mode",
-        "type": "stack",
-        "active": "chat",
-        "children": [
-            {
-                "id": "chat",
-                "type": "column",
-                "children": [
-                    { "id": "chat-view", "type": "block", "content": { "mod": "chat" } },
-                    { "id": "chat-terminal", "type": "block", "hidden": true, "content": { "tab": "active" } }
-                ]
-            },
-            { "id": "main", "type": "block", "content": { "tab": "active" } }
-        ]
-    }));
-    values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
-    }]));
-    let policy = Policy::new().with_host_module(module(values, Default::default())).unwrap();
-    herdr_shell::policy::set_default(policy);
-    let runtime = ShellRuntime::new_isolated().unwrap();
-    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
-    let mut context = VisualTestContext::from_window(window.into(), cx);
-    let view: gpui::Entity<herdr_shell::ScriptView> = window.root(&mut context).unwrap()
-        .read_with(&context, |root, cx| root.0.read(cx).content().clone().downcast().unwrap());
-
-    context.update(|window, cx| window.draw(cx).clear(cx));
-
-    // Single-row banner at outer p(12), h~40 => y~32; Show terminal (~x=485) and Full terminal (~x=585).
-    for x in [485., 585.] {
-        context.simulate_click(point(px(x), px(32.)), gpui::Modifiers::default());
-        context.update(|window, cx| window.draw(cx).clear(cx));
-    }
-    context.update(|_, cx| view.update(cx, |view, cx| { view.invalidate(); cx.notify(); }));
-    let tree = context.update(|window, cx| {
-        window.draw(cx).clear(cx);
-        view.read(cx).snapshot().unwrap().debug_tree()
-    });
-    let probe = tree.lines().find(|l| l.contains("clicked:")).unwrap();
-    assert!(probe.contains("toggle-drawer") && probe.contains("full-terminal"), "expected Show terminal and Full terminal clicks to land, got {probe}");
 }
 
 /// A mod's localStorage write lands on the executor; one that lands after the
@@ -2113,10 +2022,10 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(tree.contains("external-agent-devbox:claude:0313f54a:785364"), "{tree}");
     assert!(tree.contains("external-stop-devbox:claude:0313f54a:785364"), "{tree}");
 
-    // Selecting an external terminal agent renders its transcript and bottom Takeover bar in Chat.
-    let mut chat_values = fixture(true, props(), updates("current", "current"));
-    chat_values.insert("sharedState".into(), json!({
-        "chat.externalAgent": {
+    // Selecting an external terminal agent renders its read-only terminal transcript and bottom Takeover bar.
+    let mut preview_values = fixture(true, props(), updates("current", "current"));
+    preview_values.insert("sharedState".into(), json!({
+        "external.preview": {
             "key": "devbox:claude:0313f54a:785364",
             "provider": "claude",
             "machine": "devbox",
@@ -2129,8 +2038,8 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
             "flags": ["--dangerously-skip-permissions"]
         }
     }));
-    let chat_setup = r#"
-        this.externalSync.set("devbox:claude:0313f54a:785364", {
+    let preview_setup = r#"
+        this.syncByKey.set("devbox:claude:0313f54a:785364", {
             provider: "claude",
             filePath: "/root/.claude/projects/-data00-codes-hc-android/0313f54a.jsonl",
             byteOffset: 100,
@@ -2139,26 +2048,28 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
             inFlight: false,
             lastPollAt: Date.now(),
             transcript: {
-                model: "cjadk/gemini-4-neon",
-                messages: [
-                    { id: "u1", role: "user", text: "你好", attachments: [], at: 1700000000000 },
-                    { id: "a1", role: "assistant", text: "你好！有什么可以帮你的吗？", work: [], streaming: false, at: 1700000001000 }
+                provider: "claude",
+                model: "claude-opus-4-6",
+                entries: [
+                    { id: "u1", kind: "user", text: "你好", at: 1700000000000 },
+                    { id: "t1", kind: "tool", name: "Bash", detail: "git status", output: "", status: "done", at: 1700000000500 },
+                    { id: "a1", kind: "assistant", text: "你好！有什么可以帮你的吗？", at: 1700000001000 }
                 ]
             }
         });
     "#;
-    let chat_tree = describe_with_values(cx, &staged, "mods/chat", chat_values, Some(chat_setup)).unwrap();
-    assert!(chat_tree.contains("chat-external-header"), "{chat_tree}");
-    assert!(chat_tree.contains("你好！有什么可以帮你的吗？"), "{chat_tree}");
-    assert!(chat_tree.contains("chat-external-takeover-bar"), "{chat_tree}");
-    assert!(chat_tree.contains("chat-external-takeover"), "{chat_tree}");
-    assert!(chat_tree.contains("在外部终端中的 Claude Code"), "{chat_tree}");
-    assert!(chat_tree.contains("接管"), "{chat_tree}");
+    let preview_tree = describe_with_values(cx, &staged, "mods/external-preview", preview_values, Some(preview_setup)).unwrap();
+    assert!(preview_tree.contains("external-preview-header"), "{preview_tree}");
+    assert!(preview_tree.contains("你好！有什么可以帮你的吗？"), "{preview_tree}");
+    assert!(preview_tree.contains("external-preview-takeover-bar"), "{preview_tree}");
+    assert!(preview_tree.contains("external-preview-takeover"), "{preview_tree}");
+    assert!(preview_tree.contains("在外部终端中的 Claude Code"), "{preview_tree}");
+    assert!(preview_tree.contains("接管到新终端"), "{preview_tree}");
 
-    // Tab bar shows the external preview tab as active and keeps Terminal gated behind takeover.
+    // Tab bar shows the external preview tab as active with a close button and no Chat/Terminal toggle.
     let mut tabs_values = fixture(true, props(), updates("current", "current"));
     tabs_values.insert("sharedState".into(), json!({
-        "chat.externalAgent": {
+        "external.preview": {
             "key": "devbox:claude:0313f54a:785364",
             "provider": "claude",
             "machine": "devbox",
@@ -2173,6 +2084,7 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(tabs_tree.contains("tab-external-preview"), "{tabs_tree}");
     assert!(tabs_tree.contains("hc-android Moshi 移植"), "{tabs_tree}");
     assert!(tabs_tree.contains("close-external-preview"), "{tabs_tree}");
+    assert!(!tabs_tree.contains("work-mode-toggle"), "{tabs_tree}");
 
     let dialog_props = json!({
         "dialog": "takeover",
@@ -2195,374 +2107,6 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(dialog_tree.contains("takeover-confirm"), "{dialog_tree}");
     assert!(dialog_tree.contains("接管 Claude Code 会话"), "{dialog_tree}");
     assert!(dialog_tree.contains("hc-android Moshi 移植"), "{dialog_tree}");
-
-    // Chat while working with a draft always sends now: no queue and no
-    // separate "send immediately" button appear above the composer.
-    let working_values = fixture(true, props(), updates("current", "current"));
-    let working_setup = r#"
-        this.draft = "follow up now";
-    "#;
-    let working_tree = describe_with_values(cx, &staged, "mods/chat", working_values, Some(working_setup)).unwrap();
-    assert!(working_tree.contains("chat-send-btn"), "{working_tree}");
-    assert!(!working_tree.contains("chat-send-now-btn"), "{working_tree}");
-    assert!(!working_tree.contains("立即发送"), "{working_tree}");
-    assert!(!working_tree.contains("chat-queue-btn"), "{working_tree}");
-    assert!(!working_tree.contains("chat-queue-strip"), "{working_tree}");
-}
-
-#[gpui::test]
-fn chat_supports_copying_content_and_switching_permission_mode_at_bottom(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let setup = r#"
-        const ctx = this.currentContext();
-        const th = this.activeThread(ctx);
-        th.permissionMode = "acceptEdits";
-        th.messages = [
-            { id: "u1", role: "user", text: "check status", at: 1000 },
-            {
-                id: "a1",
-                role: "assistant",
-                text: "All good.",
-                model: "claude",
-                at: 2000,
-                work: [{ kind: "tool", title: "Bash", detail: "git status", output: "clean", status: "done" }],
-            },
-            { id: "e1", role: "assistant", text: "", error: "rate limited", at: 3000 },
-        ];
-        this.expandedWork.add("a1");
-        this.modeOpen = true;
-    "#;
-    let tree = describe(cx, &staged, "mods/chat", false, props(), updates("current", "current"), Some(setup)).unwrap();
-    assert!(tree.contains("chat-mode-pill"), "{tree}");
-    assert!(tree.contains("chat-mode-popover"), "{tree}");
-    assert!(tree.contains("chat-mode-default"), "{tree}");
-    assert!(tree.contains("chat-mode-acceptEdits"), "{tree}");
-    assert!(tree.contains("chat-mode-plan"), "{tree}");
-    assert!(tree.contains("chat-mode-bypassPermissions"), "{tree}");
-    assert!(tree.contains("u-txt-u1"), "{tree}");
-    assert!(tree.contains("copy-u-u1"), "{tree}");
-    assert!(tree.contains("md-a1"), "{tree}");
-    assert!(tree.contains("copy-a1"), "{tree}");
-    assert!(tree.contains("work-body-a1"), "{tree}");
-    assert!(tree.contains("copy-work-a1-0"), "{tree}");
-    assert!(tree.contains("err-txt-e1"), "{tree}");
-    assert!(tree.contains("copy-err-e1"), "{tree}");
-}
-
-#[gpui::test]
-fn chat_shows_live_full_access_while_the_terminal_reports_the_launcher_shell(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let mut values = fixture(true, props(), updates("current", "current"));
-    values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "idle", "report": {"app":"claude-code"},
-        "foreground": {"name":"fish", "argv":[
-            "/usr/bin/fish", "-lic", "command $argv[2..]; exec $argv[1] -li", "/usr/bin/fish",
-            "claude", "--model", "sonnet", "--dangerously-skip-permissions"
-        ]}
-    }]));
-    let setup = r#"
-        this.activeThread(this.currentContext()).permissionMode = "acceptEdits";
-        this.modeOpen = true;
-    "#;
-    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
-    let pill = tree.lines().skip_while(|line| !line.contains("chat-mode-pill"))
-        .take_while(|line| !line.contains("chat-model-pill")).collect::<Vec<_>>().join("\n");
-    assert!(pill.contains("Full access") && !pill.contains("Auto-edit"), "{tree}");
-    assert!(tree.contains("Permission mode for next Chat launch"), "{tree}");
-}
-
-#[gpui::test]
-fn chat_shows_loading_instead_of_starter_prompts_until_the_agent_transcript_is_checked(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let mut values = fixture(true, props(), updates("current", "current"));
-    values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "idle", "report": {"app":"claude-code"}
-    }]));
-    let loading = describe_with_values(cx, &staged, "mods/chat", values.clone(), None).unwrap();
-    assert!(loading.contains("Loading conversation") && !loading.contains("starter-0"), "{loading}");
-    let ready = describe_with_values(cx, &staged, "mods/chat", values,
-        Some("this.ensureTermSync(this.currentContext().terminalId).hasLoaded = true;")).unwrap();
-    assert!(ready.contains("starter-0") && !ready.contains("chat-terminal-loading"), "{ready}");
-}
-
-#[gpui::test]
-fn chat_renders_interactive_terminal_approval_ask_question_and_child_alerts(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-
-    // 1. Live blocked terminal with Bash approval screen + another blocked agent in sidebar
-    let mut values = fixture(true, props(), updates("current", "current"));
-    values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
-    }]));
-    values.insert("agents".into(), json!([
-        {"address": "t1", "pane": "p1", "space": "s1", "space_name": "app", "tab": "tab1", "tab_index": 1, "tab_name": "main", "status": "blocked", "program": {"key": "claude", "name": "Claude", "agent": true}, "title": "Claude", "seq": 2, "pinned": false, "focused": true, "labels": {}},
-        {"address": "t2", "pane": "p2", "space": "s1", "space_name": "app", "tab": "tab2", "tab_index": 2, "tab_name": "worker", "status": "blocked", "program": {"key": "codex", "name": "Codex", "agent": true}, "title": "Codex", "seq": 1, "pinned": false, "focused": false, "labels": {}}
-    ]));
-    let approval_setup = r#"
-        const sync = this.ensureTermSync(this.currentContext().terminalId);
-        sync.hasLoaded = true;
-        sync.rawScreen = [
-          "Bash command",
-          "  cargo test --locked",
-          "Do you want to proceed?",
-          "❯ 1. Yes",
-          "  2. Yes, and don't ask again",
-          "  3. No",
-          "Esc to cancel"
-        ].join("\n");
-    "#;
-    let approval_tree = describe_with_values(cx, &staged, "mods/chat", values.clone(), Some(approval_setup)).unwrap();
-    assert!(approval_tree.contains("chat-terminal-prompt"), "{approval_tree}");
-    assert!(approval_tree.contains("Command approval"), "{approval_tree}");
-    assert!(approval_tree.contains("Do you want to proceed?"), "{approval_tree}");
-    assert!(approval_tree.contains("prompt-opt-0"), "{approval_tree}");
-    assert!(approval_tree.contains("prompt-opt-2"), "{approval_tree}");
-    assert!(approval_tree.contains("chat-prompt-open-term"), "{approval_tree}");
-    assert!(approval_tree.contains("chat-prompt-cancel"), "{approval_tree}");
-    assert!(approval_tree.contains("chat-child-approvals"), "{approval_tree}");
-    assert!(approval_tree.contains("child-focus-t2"), "{approval_tree}");
-    assert!(approval_tree.contains("Needs you"), "{approval_tree}");
-
-    // 2. Structured AskUserQuestion multi-step prompt from Claude transcript
-    let ask_setup = r#"
-        const sync = this.ensureTermSync(this.currentContext().terminalId);
-        sync.hasLoaded = true;
-        sync.transcript = {
-          provider: "claude",
-          model: "claude-opus-4-6",
-          messages: [],
-          pendingQuestion: {
-            toolUseId: "ask-1",
-            questions: [
-              {
-                id: "Approach",
-                header: "Approach",
-                question: "Which architecture do you prefer?",
-                multiSelect: false,
-                options: [
-                  { label: "Mod-only", description: "Keep core minimal", preview: "" },
-                  { label: "Hybrid", description: "Extend host API", preview: "" }
-                ]
-              },
-              {
-                id: "Tests",
-                header: "Tests",
-                question: "Which test suites?",
-                multiSelect: true,
-                options: [{ label: "Unit", description: "", preview: "" }]
-              }
-            ]
-          },
-          pendingPlan: null,
-          pendingTool: null,
-          todos: [],
-          usage: null
-        };
-    "#;
-    let ask_tree = describe_with_values(cx, &staged, "mods/chat", values, Some(ask_setup)).unwrap();
-    assert!(ask_tree.contains("Question from agent"), "{ask_tree}");
-    assert!(ask_tree.contains("1/2"), "{ask_tree}");
-    assert!(ask_tree.contains("Which architecture do you prefer?"), "{ask_tree}");
-    assert!(ask_tree.contains("prompt-q-opt-0"), "{ask_tree}");
-    assert!(ask_tree.contains("prompt-q-opt-1"), "{ask_tree}");
-    assert!(ask_tree.contains("Next question"), "{ask_tree}");
-
-    // 3. Raw blocked fallback renders a compact live-terminal bar instead of a clipped static text dump + virtual key buttons
-    let mut raw_values = fixture(true, props(), updates("current", "current"));
-    raw_values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "blocked", "report": {"app": "claude-code"}
-    }]));
-    let raw_setup = r#"
-        const sync = this.ensureTermSync(this.currentContext().terminalId);
-        sync.hasLoaded = true;
-        sync.rawScreen = Array.from({ length: 30 }, (_, i) => `Custom TUI line ${i + 1}`).join("\n");
-    "#;
-    let raw_tree = describe_with_values(cx, &staged, "mods/chat", raw_values, Some(raw_setup)).unwrap();
-    assert!(raw_tree.contains("chat-terminal-prompt"), "{raw_tree}");
-    assert!(raw_tree.contains("chat-prompt-open-term") && raw_tree.contains("chat-prompt-dismiss"), "{raw_tree}");
-    assert!(!raw_tree.contains("prompt-raw-scroll") && !raw_tree.contains("prompt-key-enter"), "{raw_tree}");
-}
-
-#[gpui::test]
-fn chat_renders_proposed_plan_diff_stats_context_meter_and_find_bar(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let mut values = fixture(true, props(), updates("current", "current"));
-    values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
-    }]));
-    let setup = r##"
-        const thread = this.activeThread(this.currentContext());
-        thread.usage = { totalContextTokens: 170000, maxContextTokens: 200000 };
-        thread.todos = [
-          { id: "1", content: "Parse prompts", status: "completed" },
-          { id: "2", content: "Render UI", status: "in_progress" }
-        ];
-        thread.messages = [
-          { id: "u1", role: "user", text: "Plan and update auth", attachments: [], at: 1700000000000 },
-          {
-            id: "a1", role: "assistant", text: "Updated auth flow.", at: 1700000002000, durationMs: 1800,
-            model: "claude-opus-4-6",
-            work: [{
-              id: "w1", kind: "tool", toolCategory: "file-change", title: "Edit",
-              filePath: "src/auth.ts", detail: "src/auth.ts", status: "done",
-              diff: { added: 3, removed: 1, preview: "- old\n+ new1\n+ new2\n+ new3" },
-              output: ""
-            }],
-            proposedPlan: {
-              title: "Auth Plan",
-              markdown: "# Auth Plan\n\n" + Array.from({ length: 24 }, (_, i) => `- Step ${i + 1}`).join("\n")
-            }
-          },
-          { id: "s1", role: "system", kind: "compaction", title: "Context compacted", detail: "170K tokens", at: 1700000003000 }
-        ];
-        this.expandedWork.add("a1");
-        this.findOpen = true;
-        this.findQuery = "auth";
-    "##;
-    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
-    assert!(tree.contains("chat-context-pill") && tree.contains("85%"), "{tree}");
-    assert!(tree.contains("chat-tasks-pill") && tree.contains("1/2"), "{tree}");
-    assert!(tree.contains("chat-find-bar") && tree.contains("chat-find-count"), "{tree}");
-    assert!(tree.contains("plan-card-a1") && tree.contains("Auth Plan") && tree.contains("Expand full plan"), "{tree}");
-    assert!(tree.contains("+3") && tree.contains("-1"), "{tree}");
-    assert!(tree.contains("Context compacted"), "{tree}");
-    assert!(tree.contains("cite-a1") && tree.contains("fork-a1"), "{tree}");
-
-    // When a large transcript has earlier unloaded pages, render the lazy "Load earlier messages" bar at top.
-    let mut lazy_values = fixture(true, props(), updates("current", "current"));
-    lazy_values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
-    }]));
-    let lazy_setup = r#"
-        const sync = this.ensureTermSync(this.currentContext().terminalId);
-        sync.hasLoaded = true;
-        sync.hasEarlier = true;
-        sync.startOffset = 12;
-        sync.filePath = "/tmp/big.jsonl";
-        sync.transcript = {
-          provider: "claude",
-          model: "DeepSeek-V4.1-Flash",
-          messages: [{ id: "a-tail", role: "assistant", text: "Latest reply", work: [], at: 1700000002000 }],
-          todos: [],
-          usage: null,
-        };
-    "#;
-    let lazy_tree = describe_with_values(cx, &staged, "mods/chat", lazy_values, Some(lazy_setup)).unwrap();
-    assert!(lazy_tree.contains("chat-load-earlier") && lazy_tree.contains("12 earlier"), "{lazy_tree}");
-}
-
-#[gpui::test]
-fn chat_renders_left_gutter_timeline_minimap_with_fisheye_and_hover_preview(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let mut values = fixture(true, props(), updates("current", "current"));
-    values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
-    }]));
-
-    // 1. Single turn: minimap stays hidden (< 2 turns)
-    let single_setup = r#"
-        const thread = this.activeThread(this.currentContext());
-        thread.messages = [
-          { id: "u1", role: "user", text: "Hello", attachments: [], at: 1700000000000 },
-          { id: "a1", role: "assistant", text: "Hi there", work: [], at: 1700000001000 }
-        ];
-    "#;
-    let single_tree = describe_with_values(cx, &staged, "mods/chat", values.clone(), Some(single_setup)).unwrap();
-    assert!(!single_tree.contains("chat-minimap"), "{single_tree}");
-
-    // 2. Four turns with hovered mark 1: renders rail, fisheye widths (24/16/10), and floating preview card
-    let multi_setup = r#"
-        const thread = this.activeThread(this.currentContext());
-        thread.messages = [
-          { id: "u1", role: "user", text: "First question", attachments: [], at: 1700000000000 },
-          { id: "a1", role: "assistant", text: "First answer", work: [], at: 1700000001000 },
-          { id: "u2", role: "user", text: "谢谢", attachments: [], at: 1700000002000 },
-          { id: "a2", role: "assistant", text: "不客气！有其他需要随时说。", work: [], at: 1700000003000 },
-          { id: "u3", role: "user", text: "Third question", attachments: [], at: 1700000004000 },
-          { id: "a3", role: "assistant", text: "Third answer", work: [], at: 1700000005000 },
-          { id: "u4", role: "user", text: "Fourth question", attachments: [], at: 1700000006000 },
-          { id: "a4", role: "assistant", text: "Fourth answer", work: [], at: 1700000007000 }
-        ];
-        this.minimapHovered = true;
-        this.minimapHoverIndex = 1;
-    "#;
-    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(multi_setup)).unwrap();
-    assert!(tree.contains("chat-minimap"), "{tree}");
-    assert!(tree.contains(".right[Number(14.0)]"), "{tree}");
-    assert!(tree.contains("chat-minimap-rail"), "{tree}");
-    assert!(tree.contains("minimap-mark-0"), "{tree}");
-    assert!(tree.contains("minimap-mark-1"), "{tree}");
-    assert!(tree.contains("minimap-mark-2"), "{tree}");
-    assert!(tree.contains("minimap-mark-3"), "{tree}");
-    assert!(tree.contains(".w[Number(24.0)]"), "{tree}");
-    assert!(tree.contains(".w[Number(16.0)]"), "{tree}");
-    assert!(tree.contains(".w[Number(10.0)]"), "{tree}");
-    assert!(tree.contains("chat-minimap-preview"), "{tree}");
-    assert!(tree.contains("谢谢") && tree.contains("不客气！有其他需要随时说。"), "{tree}");
-    // Right-side minimap puts preview card BEFORE the rail so it opens to the left.
-    assert!(tree.find("chat-minimap-preview").unwrap() < tree.find("chat-minimap-rail").unwrap(), "{tree}");
-}
-
-#[gpui::test]
-fn chat_renders_voice_tts_selection_bar_markdown_artifacts(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let mut values = fixture(true, props(), updates("current", "current"));
-    values.insert("terminals".into(), json!([{
-        "address": "t1", "state": "live", "status": "idle", "report": {"app": "claude-code"}
-    }]));
-
-    let setup = r##"
-        const thread = this.activeThread(this.currentContext());
-        thread.messages = [
-          { id: "u1", role: "user", text: "Show diagram, table and html", attachments: [], at: 1700000000000 },
-          {
-            id: "a1", role: "assistant", at: 1700000002000, model: "claude-opus-4-6", work: [],
-            text: [
-              "```mermaid",
-              "flowchart LR",
-              "  A[Browser] -->|HTTP| B[Server]",
-              "```",
-              "",
-              "| Name | Value |",
-              "| --- | --- |",
-              "| Alpha | 42 |",
-              "",
-              "```html",
-              "<div><h3>Widget</h3><p>Live HTML</p></div>",
-              "```"
-            ].join("\n")
-          }
-        ];
-        this.selectedText = "Live HTML";
-        this.voiceActive = true;
-        this.voiceReady = true;
-        this.voicePartial = "listening text";
-        this.ttsStreamId = "tts-1";
-        this.ttsMsgId = "a1";
-        this.ttsText = "Reading aloud sample";
-    "##;
-
-    let tree = describe_with_values(cx, &staged, "mods/chat", values, Some(setup)).unwrap();
-    // Mermaid and HTML artifact cards; the table stays native, with its own
-    // Copy/Export actions hung off `table_actions` rather than a second card.
-    assert!(tree.contains("artifact-mermaid-a1-0") && tree.contains("Mermaid · Flowchart") && tree.contains("Browser") && tree.contains("Server"), "{tree}");
-    assert!(tree.contains("md-a1") && tree.contains(":table_actions(fn)"), "{tree}");
-    assert!(!tree.contains("artifact-table-a1-0"), "{tree}");
-    assert!(tree.contains("artifact-html-a1-0") && tree.contains("Open in Browser") && tree.contains("Widget"), "{tree}");
-    // Voice dictation bar + Mic button + Read Aloud bar + Selection floating bar
-    assert!(tree.contains("chat-voice-btn"), "{tree}");
-    assert!(tree.contains("chat-voice-bar") && tree.contains("Listening") && tree.contains("listening text"), "{tree}");
-    assert!(tree.contains("chat-read-aloud-bar") && tree.contains("chat-tts-rate") && tree.contains("chat-tts-stop"), "{tree}");
-    assert!(tree.contains("chat-selection-bar") && tree.contains("sel-cite-btn") && tree.contains("sel-tts-btn"), "{tree}");
-    // Rewind is gone: no rewind button on a user turn and no rewind dialog.
-    assert!(!tree.contains("rewind-u1") && !tree.contains("chat-rewind-dialog"), "{tree}");
 }
 
 #[gpui::test]
@@ -2978,316 +2522,6 @@ fn status_bar_shows_the_real_palette_key(cx: &mut TestAppContext) {
     unbound.insert("keys".into(), json!([{"section":"global","keys":"ctrl-k","action":"app.help"}]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", unbound, None).unwrap();
     assert!(tree.contains("text \"commands\""), "unbound hint still offers commands without inventing a key: {tree}");
-}
-
-#[gpui::test]
-fn chat_tab_switch_returns_to_exact_bottom_with_large_async_markdown(cx: &mut TestAppContext) {
-    use gpui::{VisualTestContext, point, px};
-    use std::cell::RefCell;
-
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    std::fs::write(staged.0.join("main.js"), r#"
-import { View, div } from "gpui-kit";
-import Chat from "./mods/chat/main.js";
-import { report } from "probe";
-
-const LONG_MD = Array.from({ length: 120 }, (_, i) => `- Line ${i}: ${"detail ".repeat(12)}`).join("\n");
-
-export default class extends View {
-  init(props, cx) {
-    this.activeTab = "t1";
-    this.focus = cx.focus_handle();
-    this.focus.focus();
-    this.chat = new Chat();
-    this.chat.init(props, cx);
-    this.chat.currentContext = () => ({
-      scopeKey: `terminal:${this.activeTab}`,
-      terminalId: this.activeTab,
-      tabId: this.activeTab,
-      spaceId: "s1",
-      spaceName: "Local",
-      terminalName: this.activeTab,
-      branch: "main",
-      cwd: "/fixture/project",
-      machine: null,
-    });
-    const seed = (id, messages) => {
-      const sync = this.chat.ensureTermSync(id);
-      sync.hasLoaded = true;
-      sync.provider = "claude";
-      sync.sessionId = `sess-${id}`;
-      sync.transcript = { messages, pendingTool: null, pendingQuestion: null, pendingPlan: null, todos: [], usage: null };
-    };
-    seed("t1", [
-      { id: "m1", role: "user", text: "First prompt", at: 1 },
-      { id: "m2", role: "assistant", text: LONG_MD, work: [], at: 2 },
-      { id: "m3", role: "user", text: "Second prompt", at: 3 },
-      { id: "m4", role: "assistant", text: LONG_MD, work: [], at: 4 },
-    ]);
-    seed("t2", [
-      { id: "b1", role: "user", text: "Quick tab B question", at: 5 },
-      { id: "b2", role: "assistant", text: "Short answer in tab B.", work: [], at: 6 },
-    ]);
-  }
-  render(cx) {
-    return div().w(720).h(480).track_focus(this.focus)
-      .on_key_down((e, cx) => {
-        if (e.key === "1") { this.activeTab = "t1"; cx.notify(); return; }
-        if (e.key === "2") { this.activeTab = "t2"; cx.notify(); return; }
-        if (e.key === "n") { cx.notify(); return; }
-        if (e.key === "r") {
-          const offset = this.chat.timelineScroll.offset();
-          const content = this.chat.timelineScroll.content_size();
-          const viewport = this.chat.timelineScroll.viewport_size();
-          report(offset.y, content.height, viewport.height, this.chat.timeline.following ? 1 : 0);
-        }
-      })
-      .child(this.chat.render(cx));
-  }
-}
-"#).unwrap();
-
-    let mut values = fixture(true, Value::Null, updates("current", "current"));
-    values.insert("checking".into(), json!(true));
-    values.insert("terminals".into(), json!([
-        {"address": "t1", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}},
-        {"address": "t2", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}}
-    ]));
-    let reports = Rc::new(RefCell::new(Vec::<[f64; 4]>::new()));
-    let sink = reports.clone();
-    let policy = Policy::new()
-        .with_host_module(module(values, Default::default())).unwrap()
-        .with_host_module(HostModule::new("probe").function("report", move |a| {
-            sink.borrow_mut().push([a.number(0)?, a.number(1)?, a.number(2)?, a.number(3)?]);
-            Ok(herdr_shell::HostValue::Null)
-        }))
-        .unwrap();
-    herdr_shell::policy::set_default(policy);
-    let runtime = ShellRuntime::new_isolated().unwrap();
-    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
-    let mut context = VisualTestContext::from_window(window.into(), cx);
-    let settle = |context: &mut VisualTestContext| {
-        for _ in 0..6 {
-            context.run_until_parked();
-            context.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-            context.run_until_parked();
-        }
-    };
-    let read = |context: &mut VisualTestContext| -> [f64; 4] {
-        reports.borrow_mut().clear();
-        context.simulate_keystrokes("r");
-        context.run_until_parked();
-        *reports.borrow().last().expect("probe report")
-    };
-
-    // 1. Initial load of tab 1 (two >4 KiB async markdown messages + py(12)): must settle at exact bottom.
-    settle(&mut context);
-    let [off1, content1, vp1, follow1] = read(&mut context);
-    assert!(content1 > vp1 * 3., "tab 1 async markdown must expand past 3x viewport: content={content1}, vp={vp1}");
-    assert!((off1 + vp1 - content1).abs() <= 1., "tab 1 initial load must land at bottom: off={off1}, vp={vp1}, content={content1}");
-    assert_eq!(follow1, 1.);
-
-    // 2. Switch to short tab 2 (at its own bottom), then switch back to tall tab 1.
-    context.simulate_keystrokes("2");
-    settle(&mut context);
-    context.simulate_keystrokes("1");
-    settle(&mut context);
-    let [off_back, content_back, vp_back, follow_back] = read(&mut context);
-    assert!(content_back > vp_back * 3., "tab 1 async markdown must re-expand after returning: content={content_back}, vp={vp_back}");
-    assert!(
-        (off_back + vp_back - content_back).abs() <= 1.,
-        "switching tab 1 -> tab 2 -> tab 1 must return to the very bottom, not the middle: off={off_back}, vp={vp_back}, content={content_back}"
-    );
-    assert_eq!(follow_back, 1.);
-
-    // 3. Scroll up manually with the mouse wheel, then trigger a re-render: must stay scrolled up and pause following.
-    let pt = point(px(360.), px(200.));
-    context.simulate_mouse_move(pt, None, Default::default());
-    context.simulate_event(gpui::ScrollEvent {
-        position: pt,
-        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(300.))),
-        ..Default::default()
-    });
-    settle(&mut context);
-    context.simulate_keystrokes("n");
-    settle(&mut context);
-    let [off_up, content_up, vp_up, follow_up] = read(&mut context);
-    assert!(
-        off_up + vp_up < content_up - 150.,
-        "scrolling up after tab switch must not yank back to bottom: off={off_up}, vp={vp_up}, content={content_up}"
-    );
-    assert_eq!(follow_up, 0., "following must pause after reader scrolls up");
-}
-
-#[gpui::test]
-fn chat_tab_switch_preserves_each_tabs_scroll_position(cx: &mut TestAppContext) {
-    use gpui::{VisualTestContext, point, px};
-    use std::cell::RefCell;
-
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    std::fs::write(staged.0.join("main.js"), r#"
-import { View, div } from "gpui-kit";
-import Chat from "./mods/chat/main.js";
-import { report } from "probe";
-
-const LONG_A = Array.from({ length: 120 }, (_, i) => `- Tab A line ${i}: ${"alpha ".repeat(12)}`).join("\n");
-const LONG_B = Array.from({ length: 100 }, (_, i) => `- Tab B line ${i}: ${"beta ".repeat(12)}`).join("\n");
-
-export default class extends View {
-  init(props, cx) {
-    this.activeTab = "t1";
-    this.focus = cx.focus_handle();
-    this.focus.focus();
-    this.chat = new Chat();
-    this.chat.init(props, cx);
-    this.chat.currentContext = () => ({
-      scopeKey: `terminal:${this.activeTab}`,
-      terminalId: this.activeTab,
-      tabId: this.activeTab,
-      spaceId: "s1",
-      spaceName: "Local",
-      terminalName: this.activeTab,
-      branch: "main",
-      cwd: "/fixture/project",
-      machine: null,
-    });
-    const seed = (id, messages) => {
-      const sync = this.chat.ensureTermSync(id);
-      sync.hasLoaded = true;
-      sync.provider = "claude";
-      sync.sessionId = `sess-${id}`;
-      sync.transcript = { messages, pendingTool: null, pendingQuestion: null, pendingPlan: null, todos: [], usage: null };
-    };
-    seed("t1", [
-      { id: "a1", role: "user", text: "Tab 1 first", at: 1 },
-      { id: "a2", role: "assistant", text: LONG_A, work: [], at: 2 },
-      { id: "a3", role: "user", text: "Tab 1 second", at: 3 },
-      { id: "a4", role: "assistant", text: LONG_A, work: [], at: 4 },
-    ]);
-    seed("t2", [
-      { id: "b1", role: "user", text: "Tab 2 first", at: 5 },
-      { id: "b2", role: "assistant", text: LONG_B, work: [], at: 6 },
-      { id: "b3", role: "user", text: "Tab 2 second", at: 7 },
-      { id: "b4", role: "assistant", text: LONG_B, work: [], at: 8 },
-    ]);
-  }
-  render(cx) {
-    return div().w(720).h(480).track_focus(this.focus)
-      .on_key_down((e, cx) => {
-        if (e.key === "1") { this.activeTab = "t1"; cx.notify(); return; }
-        if (e.key === "2") { this.activeTab = "t2"; cx.notify(); return; }
-        if (e.key === "r") {
-          const offset = this.chat.timelineScroll.offset();
-          const content = this.chat.timelineScroll.content_size();
-          const viewport = this.chat.timelineScroll.viewport_size();
-          report(offset.y, content.height, viewport.height, this.chat.timeline.following ? 1 : 0);
-        }
-      })
-      .child(this.chat.render(cx));
-  }
-}
-"#).unwrap();
-
-    let mut values = fixture(true, Value::Null, updates("current", "current"));
-    values.insert("checking".into(), json!(true));
-    values.insert("terminals".into(), json!([
-        {"address": "t1", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}},
-        {"address": "t2", "state": "live", "status": "idle", "program": {"key": "claude", "name": "Claude", "agent": true}}
-    ]));
-    let reports = Rc::new(RefCell::new(Vec::<[f64; 4]>::new()));
-    let sink = reports.clone();
-    let policy = Policy::new()
-        .with_host_module(module(values, Default::default())).unwrap()
-        .with_host_module(HostModule::new("probe").function("report", move |a| {
-            sink.borrow_mut().push([a.number(0)?, a.number(1)?, a.number(2)?, a.number(3)?]);
-            Ok(herdr_shell::HostValue::Null)
-        }))
-        .unwrap();
-    herdr_shell::policy::set_default(policy);
-    let runtime = ShellRuntime::new_isolated().unwrap();
-    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
-    let mut context = VisualTestContext::from_window(window.into(), cx);
-    let settle = |context: &mut VisualTestContext| {
-        for _ in 0..6 {
-            context.run_until_parked();
-            context.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-            context.run_until_parked();
-        }
-    };
-    let read = |context: &mut VisualTestContext| -> [f64; 4] {
-        reports.borrow_mut().clear();
-        context.simulate_keystrokes("r");
-        context.run_until_parked();
-        *reports.borrow().last().expect("probe report")
-    };
-    let wheel = |context: &mut VisualTestContext, dy: f32| {
-        let pt = point(px(360.), px(200.));
-        context.simulate_mouse_move(pt, None, Default::default());
-        context.simulate_event(gpui::ScrollEvent {
-            position: pt,
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
-            ..Default::default()
-        });
-        settle(context);
-    };
-
-    // 1. Tab 1 starts at bottom, then user scrolls up 900px and immediately switches to Tab 2.
-    settle(&mut context);
-    wheel(&mut context, 900.);
-    let [tab1_saved, tab1_content, tab1_vp, _] = read(&mut context);
-    assert!(tab1_saved + tab1_vp < tab1_content - 400., "tab 1 should be scrolled mid-history: off={tab1_saved}");
-
-    // 2. Tab 2 starts at bottom, then user scrolls up 450px and switches back to Tab 1.
-    context.simulate_keystrokes("2");
-    settle(&mut context);
-    let [tab2_init, tab2_content, tab2_vp, tab2_init_follow] = read(&mut context);
-    assert!((tab2_init + tab2_vp - tab2_content).abs() <= 1., "first visit to tab 2 must start at bottom");
-    assert_eq!(tab2_init_follow, 1.);
-    wheel(&mut context, 450.);
-    let [tab2_saved, _, _, _] = read(&mut context);
-
-    // 3. Returning to Tab 1 must restore Tab 1's exact saved offset (even across >4 KiB async re-parse).
-    context.simulate_keystrokes("1");
-    settle(&mut context);
-    let [tab1_restored, _, _, tab1_follow] = read(&mut context);
-    assert!(
-        (tab1_restored - tab1_saved).abs() <= 1.,
-        "tab 1 must restore its original scroll offset: expected {tab1_saved}, got {tab1_restored}"
-    );
-    assert_eq!(tab1_follow, 0.);
-
-    // 4. Returning to Tab 2 must restore Tab 2's exact saved offset too.
-    context.simulate_keystrokes("2");
-    settle(&mut context);
-    let [tab2_restored, _, _, tab2_follow] = read(&mut context);
-    assert!(
-        (tab2_restored - tab2_saved).abs() <= 1.,
-        "tab 2 must restore its original scroll offset: expected {tab2_saved}, got {tab2_restored}"
-    );
-    assert_eq!(tab2_follow, 0.);
-
-    // 5. Scrolling Tab 1 all the way back to the bottom, then switching away and back, keeps Tab 1 at the bottom.
-    context.simulate_keystrokes("1");
-    settle(&mut context);
-    wheel(&mut context, -20000.);
-    context.simulate_keystrokes("2");
-    settle(&mut context);
-    context.simulate_keystrokes("1");
-    settle(&mut context);
-    let [tab1_bottom, tab1_c2, tab1_v2, tab1_bottom_follow] = read(&mut context);
-    assert!(
-        (tab1_bottom + tab1_v2 - tab1_c2).abs() <= 1.,
-        "tab 1 scrolled back to bottom must stay at bottom after switching away and back: off={tab1_bottom}, vp={tab1_v2}, content={tab1_c2}"
-    );
-    assert_eq!(tab1_bottom_follow, 1.);
 }
 
 #[gpui::test]
