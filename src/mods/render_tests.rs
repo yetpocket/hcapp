@@ -630,6 +630,8 @@ export default class extends View {
     assert!(tree.contains("Merge Changes"), "{tree}");
     assert!(tree.contains("Staged Changes"), "{tree}");
     assert!(tree.contains("Changes"), "{tree}");
+    let file_row = tree.lines().find(|line| line.contains("scm-file-changes-src/both.rs")).expect("a file row in the flat list");
+    assert!(file_row.contains(".pl[Number(25.0)]"), "list-view file names line up with the group label: {file_row}");
 
     for (cmd, expected) in [
         ("tree", "src"),

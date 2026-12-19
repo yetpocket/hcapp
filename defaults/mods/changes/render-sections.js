@@ -145,7 +145,8 @@ function renderFileRow(view, item, group, depth, t, isTree, source) {
     .h(26)
     .flex_none()
     .ml(14)
-    .pl(isTree ? 8 + depth * 14 : 8)
+    // List view has no file icon, so indent names to line up with tree rows and the group label.
+    .pl(isTree ? 8 + depth * 14 : 8 + 17)
     .pr(6)
     .gap(5)
     .items_center()
