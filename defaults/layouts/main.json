@@ -389,6 +389,13 @@
                   "active": "main",
                   "children": [
                     {
+                      "id": "chat",
+                      "type": "block",
+                      "content": {
+                        "mod": "chat"
+                      }
+                    },
+                    {
                       "id": "main",
                       "type": "block",
                       "background": "border",

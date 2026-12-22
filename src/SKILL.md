@@ -126,6 +126,12 @@ Selecting an external terminal agent in the sidebar opens a read-only
 transcript preview (`external-preview`) with a Takeover button that safely
 stops the external CLI process and resumes the session in a new Herdr terminal
 tab.
+The tab bar's Chat/Terminal toggle (or the `sheet-tabs.mode_chat` /
+`sheet-tabs.mode_terminal` palette commands) switches the workspace between
+Terminal (default) and Chat (`chat`). Chat is a standalone structured session
+for Claude Code and Codex driven through the stream-json control protocol or
+`codex app-server` JSON-RPC; it shows approvals, questions, plans and a trust
+folder card in chat instead of requiring the terminal.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

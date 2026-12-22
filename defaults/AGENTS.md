@@ -211,6 +211,7 @@ at submission, even if the controls change during remote lookups. A failed
 worktree lookup leaves the dialog and its draft open without saving a launch.
 `sheet-tabs` shows tabs,
 opens the new-tab menu, surfaces a clickable Needs you pill that jumps to the next blocked agent/helper/external session, and
+toggles the workspace between Terminal (default, the `work-mode` stack's `main` tab block) and Chat (the `chat` block; palette commands `sheet-tabs.mode_chat` / `sheet-tabs.mode_terminal`). It
 remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session in the `work-mode` stack's `external-preview` block). A changed file's diff opens in
 its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), which
 closes like any other tab. The Changes panel keeps VS Code's Merge, Staged and
@@ -246,6 +247,21 @@ The Picker supports status filter chips (All, Needs you, Working, Done, This spa
 external CLI agent (Claude Code or Codex running outside herdr-core) with a
 bottom Takeover bar that safely stops the original CLI process and resumes the
 session inside a new Herdr terminal tab.
+`chat` is a standalone structured chat view for Claude Code and Codex; it does
+not sync with or drive a terminal. Each thread owns a provider session driven
+through `bridge.js` (Claude Code's stream-json control protocol via
+`claude -p --input-format stream-json --output-format stream-json`, or Codex's
+`codex app-server` JSON-RPC over a FIFO bridge). Replies, thinking, tool calls,
+plans, todos, context usage and errors render as structured, selectable text.
+Approvals, questions, plan approval and permission requests appear as prompt
+cards in chat (options, question forms, feedback); Enter sends immediately,
+Esc cancels prompts/stops, 1-9 picks options, `/compact` compacts. Before the
+first turn in an untrusted folder, chat asks "Trust this folder?" and records
+the answer in `~/.claude.json` (`projects[path].hasTrustDialogAccepted`) or
+`~/.codex/config.toml` (`[projects."path"] trust_level = "trusted"`) instead of
+opening the terminal trust dialog. Threads persist per tab with history,
+model/effort/permission pickers, `@` files, `$` skills, `/` commands,
+attachments, find, minimap, fork/retry, plan saving, voice and artifact export.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows
