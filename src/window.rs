@@ -3688,10 +3688,12 @@ impl AppWindow {
             "tab.close" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to close") };
                 let Some(p) = self.model.space_of(&id) else { return self.fail(format!("no tab {id:?}")) };
-                // The last tab takes its space with it: ask like closing the space.
+                // The last tab takes its space with it. Closing the tab is
+                // already the person's choice, so they aren't asked again;
+                // scripts still confirm the space.
                 if p.tabs.len() == 1 {
                     let mut args = json!({ "id": p.id });
-                    args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
+                    args["confirmed"] = json!(person || a.get("confirmed").and_then(Value::as_bool) == Some(true));
                     return self.dispatch("space.close", &args, person, window, cx);
                 }
                 let (addrs, _) = self.model.remove_tab(&id);
@@ -8816,6 +8818,50 @@ export default class TestSettings extends Settings {
             assert!(this.run_as("pane.rename", json!({ "pane": "p1" }), false, window, cx).get("error").is_some(), "scripts get no prompt");
             this.run("pane.rename", json!({}), window, cx);
             assert_eq!(this.overlays.iter().filter(|o| o.id == "rename").count(), 1, "a person is asked");
+        }));
+    }
+
+    #[test]
+    fn closing_the_last_tab_closes_its_space_without_asking() {
+        in_own_process("last_tab_close");
+    }
+
+    /// The last tab is its space: closing it by the person (its ×, an agent's
+    /// Delete, a menu) closes the space with no second question. A script
+    /// still passes confirmed: true, and closing a space outright still asks.
+    #[gpui::test]
+    fn last_tab_close(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("last_tab_close") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+            this.model.add_space("s2", "two", "", crate::model::Tab::new("b", "b", "pb", "t2"));
+            this.model.select_tab("a");
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            let confirm = |this: &super::AppWindow| {
+                this.overlays.iter().any(|o| this.copies.get(&o.slot).is_some_and(|c| c.inst.name == "confirm"))
+            };
+
+            let r = this.run_as("tab.close", json!({ "id": "a" }), false, window, cx);
+            assert!(r.get("error").is_some(), "a script confirms the space: {r}");
+            assert!(this.model.space("s1").is_some());
+            assert!(this.overlays.is_empty());
+
+            this.run("space.close", json!({ "id": "s1" }), window, cx);
+            assert!(confirm(this), "closing a space outright still asks");
+            assert!(this.model.space("s1").is_some());
+            let ask = this.overlays.iter().find(|o| this.copies.get(&o.slot).is_some_and(|c| c.inst.name == "confirm")).unwrap().id.clone();
+            this.close_overlay(&ask, window, cx);
+
+            this.run("tab.close", json!({ "id": "b" }), window, cx);
+            assert!(!confirm(this), "closing the last tab asks nothing more");
+            assert!(this.model.space("s2").is_none(), "the last tab took its space with it");
         }));
     }
 
