@@ -189,12 +189,13 @@ the terminal surface, with Files and Changes beside the panes when open.
 agents and their helpers. Clicking `+` opens a folder picker dialog to choose
 the new space's machine and path (with directory browsing on local and remote
 machines, plus the system picker locally), and the sidebar's New Agent button
-opens the New Agent dialog (first message, engine/model/effort, recent setups,
+opens the New Agent dialog (Chat or Terminal mode, Chat by default; first message, engine/model/effort, recent setups,
 computer switcher, directory breadcrumbs/browser/recent folders, permission mode
 and optional worktree). When the model list overflows, scrolling over it
 moves only that list. Clicking the Spaces or Agents heading collapses that
 section independently to its header (so the other takes the remaining sidebar,
 or both stay collapsed).
+New Agent's Chat mode creates a tab for the chosen folder, switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab.
 External terminal agents found outside Herdr appear under `终端 Agent`; clicking
 an external row previews its read-only conversation in `external-preview`, and
 its × stops the CLI process directly.

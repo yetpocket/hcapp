@@ -13,6 +13,9 @@ const KNOWN_KEY = "new-menu.agents";
 const RECENTS_KEY = "new-agent.recents";
 const DRAFT_KEY = "new-agent.draft";
 const LAST_MODE_KEY = "new-agent.mode";
+const LAST_MODEL_KEY = "new-agent.model";
+const LAST_EFFORT_KEY = "new-agent.effort";
+const UI_MODE_KEY = "new-agent.ui-mode";
 const MAX_RECENTS = 20;
 const MAX_RECENT_CARDS = 5;
 const RECENT_CARD_WIDTH = 172;
@@ -222,7 +225,10 @@ export class NewAgentDialog {
     this.agentKey = "";
     this.model = "";
     this.mode = this.loadLastMode();
+    this.uiMode = this.loadUiMode();
     this.effort = "";
+    this._modelTouched = false;
+    this._effortTouched = false;
     this.modelOpen = false;
     this.modelFilter = "";
 
@@ -294,6 +300,8 @@ export class NewAgentDialog {
     if (Array.isArray(cached) && cached.length) {
       this.agentsByMachine[this.machine ?? ""] = cached;
       this.ensureSelectedAgent();
+    } else {
+      this.restoreAgentPrefs();
     }
 
     this.promptInput.focus();
@@ -332,6 +340,17 @@ export class NewAgentDialog {
     } catch {}
   }
 
+  loadUiMode() {
+    if (checking()) return "chat";
+    const saved = shared(UI_MODE_KEY);
+    return saved === "terminal" ? "terminal" : "chat";
+  }
+
+  saveUiMode(mode) {
+    if (checking()) return;
+    setShared(UI_MODE_KEY, mode === "terminal" ? "terminal" : "chat");
+  }
+
   loadLastMode() {
     if (checking()) return "";
     const saved = shared(LAST_MODE_KEY);
@@ -344,6 +363,72 @@ export class NewAgentDialog {
   saveLastMode(mode) {
     if (checking()) return;
     setShared(LAST_MODE_KEY, isKnownMode(mode) ? mode : "");
+  }
+
+  prefKey(machine, agentKey) {
+    return JSON.stringify([machine ?? "", agentKey || "claude"]);
+  }
+
+  readPrefMap(storageKey) {
+    if (checking()) return {};
+    try {
+      const raw = localStorage.getItem(storageKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && !Array.isArray(parsed) && typeof parsed === "object" ? parsed : {};
+    } catch { return {}; }
+  }
+
+  writePrefMap(storageKey, key, value) {
+    if (checking()) return;
+    try {
+      const map = this.readPrefMap(storageKey);
+      map[key] = value;
+      localStorage.setItem(storageKey, JSON.stringify(map));
+    } catch {}
+  }
+
+  loadLastModel(machine = this.machine, agentKey = this.selectedAgent().key) {
+    if (checking()) return "";
+    const key = this.prefKey(machine, agentKey);
+    const map = this.readPrefMap(LAST_MODEL_KEY);
+    if (Object.prototype.hasOwnProperty.call(map, key)) {
+      return typeof map[key] === "string" ? map[key].trim() : "";
+    }
+    const recent = this.recents.find(r => (r.machine ?? "") === (machine ?? "") && (r.agent || "claude") === (agentKey || "claude"));
+    return typeof recent?.model === "string" ? recent.model.trim() : "";
+  }
+
+  saveLastModel(model, machine = this.machine, agentKey = this.selectedAgent().key) {
+    const clean = typeof model === "string" ? model.trim() : "";
+    this.writePrefMap(LAST_MODEL_KEY, this.prefKey(machine, agentKey), clean);
+  }
+
+  loadLastEffort(machine = this.machine, agentKey = this.selectedAgent().key) {
+    if (checking()) return "";
+    const valid = (v) => typeof v === "string" && EFFORT_LEVELS.some(l => l.id === v) ? v : "";
+    const key = this.prefKey(machine, agentKey);
+    const map = this.readPrefMap(LAST_EFFORT_KEY);
+    if (Object.prototype.hasOwnProperty.call(map, key)) {
+      return valid(map[key]);
+    }
+    const recent = this.recents.find(r => (r.machine ?? "") === (machine ?? "") && (r.agent || "claude") === (agentKey || "claude"));
+    return valid(recent?.effort);
+  }
+
+  saveLastEffort(effort, machine = this.machine, agentKey = this.selectedAgent().key) {
+    const clean = typeof effort === "string" && EFFORT_LEVELS.some(l => l.id === effort) ? effort : "";
+    this.writePrefMap(LAST_EFFORT_KEY, this.prefKey(machine, agentKey), clean);
+  }
+
+  restoreAgentPrefs(agent = this.selectedAgent()) {
+    const supportsModel = isClaudeAgent(agent) || isCodexAgent(agent);
+    const supportsEffort = isClaudeAgent(agent);
+    if (!this._modelTouched) {
+      this.model = supportsModel ? this.loadLastModel(this.machine, agent.key) : "";
+    }
+    if (!this._effortTouched) {
+      this.effort = supportsEffort ? this.loadLastEffort(this.machine, agent.key) : "";
+    }
   }
 
   defaultFolder(machine) {
@@ -404,7 +489,9 @@ export class NewAgentDialog {
       const pick = list.find(a => a.installed && isClaudeAgent(a)) ?? list.find(a => a.installed) ?? list[0];
       if (pick) this.agentKey = pick.key;
     }
-    this.mode = normalizeMode(this.mode, this.selectedAgent());
+    const agent = this.selectedAgent();
+    this.mode = normalizeMode(this.mode, agent);
+    this.restoreAgentPrefs(agent);
   }
 
   claudeInfo() {
@@ -518,12 +605,14 @@ export class NewAgentDialog {
       out.push({ path: abs, name: folderBaseName(abs), display: formatPath(abs, on, homeDir) });
     };
     const ps = panes();
+    // Recently used setups first: the newest project stays on top even when
+    // many spaces are open and the list has to cut off.
+    for (const r of this.recents) {
+      if ((r.machine || null) === on) add(r.cwd);
+    }
     for (const s of spaces()) {
       if ((s.machine ?? null) !== on) continue;
       add(place(s, ps) || s.folder);
-    }
-    for (const r of this.recents) {
-      if ((r.machine || null) === on) add(r.cwd);
     }
     if (!on) {
       for (const rs of recentSpaces()) add(rs.folder);
@@ -551,6 +640,8 @@ export class NewAgentDialog {
     this.model = setup.model || "";
     this.mode = setup.mode || "";
     this.effort = setup.effort || "";
+    this._modelTouched = true;
+    this._effortTouched = true;
     this.pickedRecent = JSON.stringify(SETUP_FIELDS.map(k => setup[k] ?? ""));
     this.error = null;
     const display = formatPath(setup.cwd, nextMachine, this.homes[nextMachine ?? ""]);
@@ -571,7 +662,9 @@ export class NewAgentDialog {
     this.currentDir = "";
     this.dirError = null;
     this.error = null;
-    this.model = "";
+    this._modelTouched = false;
+    this._effortTouched = false;
+    this.restoreAgentPrefs();
     this.folderText = this.defaultFolder(next);
     this.folderInput.set_value(this.folderText);
     this.loadMachineContext(next, cx);
@@ -709,7 +802,50 @@ export class NewAgentDialog {
         };
         this.saveRecents(recordSetup(this.recents, setup));
         if (modesForAgent(agent).length) this.saveLastMode(launchedMode);
+        if (isClaudeAgent(agent) || isCodexAgent(agent)) this.saveLastModel(launchedModel, on, agent.key);
+        if (isClaudeAgent(agent)) this.saveLastEffort(launchedEffort, on, agent.key);
         this.saveDraft("");
+
+        if (this.uiMode === "chat") {
+          const provider = isCodexAgent(agent) ? "codex" : isClaudeAgent(agent) ? "claude" : null;
+          if (!provider) {
+            this.launching = false;
+            this.error = "Chat 模式仅支持 Claude Code 或 Codex";
+            cx.notify();
+            return;
+          }
+          const ps = panes();
+          const existingSpace = !launchedWorktree && targetFolder
+            ? spaces().find(s => (s.machine ?? null) === on && normalizePath(place(s, ps) || s.folder) === normalizePath(targetFolder))
+            : null;
+          const overlay = props()?.overlay;
+          if (overlay) closeOverlay(overlay);
+          setShared("chat.launch", {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            provider,
+            machine: on ?? null,
+            cwd: targetFolder || recordedFolder || "",
+            model: launchedModel,
+            effort: launchedEffort,
+            permissionMode: launchedMode,
+            prompt: String(this.prompt ?? "").trim(),
+            attachments: [...this.attachments],
+            at: Date.now(),
+          });
+          if (existingSpace) {
+            run("tab.new", { space: existingSpace.id, folder: targetFolder, focus: true });
+          } else {
+            run("space.new", {
+              machine: on ?? "",
+              ...(targetFolder ? { folder: targetFolder } : {}),
+              focus: true,
+            });
+          }
+          run("layout.select", { stack: "work-mode", child: "chat" });
+          setShared("work.mode", "chat");
+          run("chat.launch");
+          return;
+        }
 
         const ps = panes();
         const existingSpace = !launchedWorktree && targetFolder
@@ -782,12 +918,15 @@ export class NewAgentDialog {
             .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
             .on_click((_e, cx) => {
               this.agentKey = a.key;
+              this._modelTouched = false;
+              this._effortTouched = false;
               if (!isClaudeAgent(a) && !isCodexAgent(a)) {
                 this.model = "";
                 this.mode = "";
                 this.effort = "";
               } else {
                 this.mode = normalizeMode(this.mode, a);
+                this.restoreAgentPrefs(a);
               }
               this.pickedRecent = "";
               cx.notify();
@@ -808,21 +947,21 @@ export class NewAgentDialog {
             .overflow_y_scrollbar().mode("hover").track_scroll(this.modelScroll)
             .child(h_flex().id("na-model-default").h(28).px(8).gap(6).flex_none().items_center().rounded(6)
               .when(!this.model, r => r.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-              .on_click((_e, cx) => { this.model = ""; this.modelOpen = false; cx.notify(); })
+              .on_click((_e, cx) => { this.model = ""; this._modelTouched = true; this.saveLastModel(""); this.modelOpen = false; cx.notify(); })
               .child(div().flex_1().truncate().text_size(12).text_color(t.foreground).child("跟随模型配置"))
               .when(Boolean(info.defaultModel) && isClaude, r => r.child(div().flex_none().max_w(180).truncate().text_size(11).text_color(t.dim).child(this.modelDisplayLabel(info.defaultModel))))
               .when(!this.model, r => r.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent))))
             .when(Boolean(exactTyped), listEl => listEl.child(
               h_flex().id("na-model-typed").h(28).px(8).gap(6).flex_none().items_center().rounded(6)
                 .hover(s => s.bg(t.hover)).cursor_pointer()
-                .on_click((_e, cx) => { this.model = this.modelFilter.trim(); this.modelOpen = false; cx.notify(); })
+                .on_click((_e, cx) => { this.model = this.modelFilter.trim(); this._modelTouched = true; this.saveLastModel(this.model); this.modelOpen = false; cx.notify(); })
                 .child(div().flex_1().truncate().text_size(12).text_color(t.accent).child(`使用手输模型：${this.modelFilter.trim()}`)),
             ))
             .when(isClaude, listEl => listEl.children(options.map((opt, idx) => {
               const active = this.model === opt.model;
               return h_flex().id(`na-model-opt-${idx}`).h(28).px(8).gap(6).flex_none().items_center().rounded(6)
                 .when(active, r => r.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-                .on_click((_e, cx) => { this.model = opt.model; this.modelOpen = false; cx.notify(); })
+                .on_click((_e, cx) => { this.model = opt.model; this._modelTouched = true; this.saveLastModel(opt.model); this.modelOpen = false; cx.notify(); })
                 .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(opt.label))
                 .when(opt.label !== opt.model, r => r.child(div().flex_none().max_w(160).truncate().text_size(10.5).text_color(t.dim).child(opt.model)))
                 .when(active, r => r.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent)));
@@ -836,7 +975,7 @@ export class NewAgentDialog {
             .bg(active ? t.selected : t.background)
             .text_size(11.5).text_color(active ? t.foreground : t.muted)
             .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-            .on_click((_e, cx) => { this.effort = lvl.id; cx.notify(); })
+            .on_click((_e, cx) => { this.effort = lvl.id; this._effortTouched = true; this.saveLastEffort(lvl.id); cx.notify(); })
             .child(lvl.title);
         })))));
   }
@@ -882,10 +1021,23 @@ export class NewAgentDialog {
       // Header
       .child(h_flex().flex_none().px(18).pt(16).pb(10).items_center().justify_between()
         .child(div().text_size(15).font_semibold().child("新建 Agent"))
-        .child(h_flex().id("na-close").size(26).items_center().justify_center().rounded(6)
-          .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-          .on_click(() => closeOverlay(props()?.overlay))
-          .child(svg("mods/workspace-chrome/x.svg").size(14))))
+        .child(h_flex().gap(8).items_center()
+          .child(h_flex().id("na-ui-mode").h(30).p(2).gap(2).items_center().rounded(8)
+            .bg(t.raised).border_1().border_color(t.border)
+            .children([["chat", "Chat", "mods/chat/chat.svg"], ["terminal", "Terminal", "mods/chat/terminal.svg"]].map(([id, label, icon]) => {
+              const active = this.uiMode === id;
+              return h_flex().id(`na-ui-${id}`).h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer()
+                .text_size(12)
+                .when(active, el => el.bg(t.background).font_medium().text_color(t.foreground))
+                .when(!active, el => el.text_color(t.muted).hover(s => s.text_color(t.foreground)))
+                .on_click((_e, cx) => { this.uiMode = id; this.saveUiMode(id); this.error = null; cx.notify(); })
+                .child(svg(icon).size(13))
+                .child(label);
+            })))
+          .child(h_flex().id("na-close").size(26).items_center().justify_center().rounded(6)
+            .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+            .on_click(() => closeOverlay(props()?.overlay))
+            .child(svg("mods/workspace-chrome/x.svg").size(14)))))
       // Scrollable body
       .child(v_flex().id("na-body").flex_1().min_h(0).px(18).pb(12).gap(14)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.bodyScroll)
@@ -1147,6 +1299,6 @@ export class NewAgentDialog {
           .child(this.error || `${this.folderText || "选择目录"} · ${this.machine ?? "This computer"}`))
         .child(h_flex().flex_none().gap(8).items_center()
           .child(footerButton("na-cancel", "取消", false, false, () => closeOverlay(props()?.overlay)))
-          .child(footerButton("na-start", this.launching ? "启动中…" : "启动", true, this.launching || !(this.folderText ?? "").trim(), (_e, cx) => this.start(cx)))));
+          .child(footerButton("na-start", this.launching ? "启动中…" : (this.uiMode === "chat" ? "启动 Chat" : "启动"), true, this.launching || !(this.folderText ?? "").trim(), (_e, cx) => this.start(cx)))));
   }
 }

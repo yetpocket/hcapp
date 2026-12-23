@@ -180,6 +180,7 @@ test("starting in an existing space opens tab.new and records the recent setup",
   const h = harness({
     spaces: [{ id: "s1", name: "herdr-app", folder: "/Users/dev/codes/herdr-app", machine: null, active: true, tabs: [] }],
     claudeSettings: JSON.stringify({ model: "cjadk/gemini-4-neon", modelPicker: { options: [{ model: "cjadk/gemini-4-neon", label: "cjadk/gemini 4 neon" }] } }),
+    initialShared: { "new-agent.ui-mode": "terminal" },
   });
   await h.settled();
   h.dialog.prompt = "Fix sidebar spacing";
@@ -208,6 +209,7 @@ test("starting on remote devbox in a new folder calls space.new and resolves rem
   const h = harness({
     options: { machine: "devbox" },
     machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
+    initialShared: { "new-agent.ui-mode": "terminal" },
     execImpl: async (_cmd, _args, opts) => {
       expect(opts?.on).toBe("devbox");
       return { code: 0, stdout: "/home/tiger\0exact\0/home/tiger\0codes\0", stderr: "" };
@@ -295,6 +297,27 @@ test("starting an agent saves its permission mode and falls back safely for inco
   expect(customOnly.sharedStore.get("new-agent.mode")).toBe("bypassPermissions");
 });
 
+test("recentFolders puts recently used projects before open spaces and cuts at twelve", async () => {
+  const spaces = Array.from({ length: 13 }, (_, i) => ({
+    id: `s${i}`, name: `p${i}`, folder: `/data00/codes/p${i}`, machine: "devbox", active: i === 0, tabs: [],
+  }));
+  const h = harness({
+    options: { machine: "devbox" },
+    machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
+    spaces,
+    initialStorage: {
+      "new-agent.recents": JSON.stringify([
+        { machine: "devbox", cwd: "/data00/codes/latest", agent: "claude" },
+        { machine: "devbox", cwd: "/data00/codes/older", agent: "claude" },
+      ]),
+    },
+  });
+  await h.settled();
+  const dirs = h.dialog.recentFolders();
+  expect(dirs.slice(0, 2).map((d: any) => d.path)).toEqual(["/data00/codes/latest", "/data00/codes/older"]);
+  expect(dirs.length).toBe(12);
+});
+
 test("a failed worktree launch keeps the dialog open and preserves the draft and recents", async () => {
   const h = harness({
     spaces: [{ id: "s1", name: "app", folder: "/Users/dev/codes/app", machine: null, active: true, tabs: [] }],
@@ -316,6 +339,95 @@ test("a failed worktree launch keeps the dialog open and preserves the draft and
   expect(h.dialog.prompt).toBe("Fix login");
   expect(h.storage.get("new-agent.recents") ?? null).toBeNull();
 });
+
+test("reopening NewAgentDialog restores the last selected model and effort instead of falling back to settings default", async () => {
+  const theme = new Proxy({}, { get: () => "#ffffff" });
+  const h = harness({
+    claudeSettings: JSON.stringify({
+      model: "astergate/deepseek",
+      modelPicker: {
+        options: [
+          { model: "astergate/deepseek", label: "DeepSeek" },
+          { model: "cjadk/gemini-4-neon", label: "Gemini 4 Neon" },
+        ],
+      },
+    }),
+  });
+  await h.settled();
+  expect(h.dialog.model).toBe("");
+  expect(h.dialog.effort).toBe("");
+
+  // Open the model panel and choose Gemini 4 Neon + High effort
+  h.dialog.modelOpen = true;
+  const tree = h.dialog.render(theme);
+  const opt1 = findById(tree, "na-model-opt-1");
+  const effortHigh = findById(tree, "na-effort-high");
+  expect(opt1).not.toBeNull();
+  expect(effortHigh).not.toBeNull();
+  opt1!.clicks[0]({}, h.cx);
+  effortHigh!.clicks[0]({}, h.cx);
+  expect(h.dialog.model).toBe("cjadk/gemini-4-neon");
+  expect(h.dialog.effort).toBe("high");
+
+  // Reopen -> restores Gemini 4 Neon + High instead of astergate/deepseek
+  const second = h.reopen();
+  await h.settled();
+  expect(second.model).toBe("cjadk/gemini-4-neon");
+  expect(second.effort).toBe("high");
+
+  // Explicitly picking "跟随模型配置" and "默认" effort overrides saved preferences
+  second.modelOpen = true;
+  const secondTree = second.render(theme);
+  findById(secondTree, "na-model-default")!.clicks[0]({}, h.cx);
+  findById(secondTree, "na-effort-default")!.clicks[0]({}, h.cx);
+  const third = h.reopen();
+  await h.settled();
+  expect(third.model).toBe("");
+  expect(third.effort).toBe("");
+});
+
+test("model and effort memory is scoped per machine and agent, with fallback to recents", async () => {
+  const theme = new Proxy({}, { get: () => "#ffffff" });
+  const h = harness({
+    machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
+    initialStorage: {
+      "new-agent.recents": JSON.stringify([
+        { machine: "devbox", cwd: "/data00/codes/app", agent: "claude", model: "cjadk/gemini-4-neon", mode: "", effort: "medium" },
+        { machine: "", cwd: "/Users/dev/codes/app", agent: "claude", model: "claude-opus-4-6", mode: "", effort: "high" },
+      ]),
+    },
+  });
+  await h.settled();
+  // Local machine restores from local recent history
+  expect(h.dialog.model).toBe("claude-opus-4-6");
+  expect(h.dialog.effort).toBe("high");
+
+  // Switching to remote devbox restores devbox's recent model & effort
+  h.dialog.switchMachine("devbox", h.cx);
+  await h.settled();
+  expect(h.dialog.model).toBe("cjadk/gemini-4-neon");
+  expect(h.dialog.effort).toBe("medium");
+
+  // Switching agent to Codex uses Codex's own model slot without clobbering Claude's
+  h.dialog.modelOpen = true;
+  let tree = h.dialog.render(theme);
+  findById(tree, "na-agent-codex")!.clicks[0]({}, h.cx);
+  expect(h.dialog.model).toBe("");
+  expect(h.dialog.effort).toBe("");
+
+  h.dialog.modelFilter = "gpt-5";
+  tree = h.dialog.render(theme);
+  findById(tree, "na-model-typed")!.clicks[0]({}, h.cx);
+  expect(h.dialog.model).toBe("gpt-5");
+
+  // Switching back to Claude restores Claude's model & effort on devbox
+  h.dialog.modelOpen = true;
+  tree = h.dialog.render(theme);
+  findById(tree, "na-agent-claude")!.clicks[0]({}, h.cx);
+  expect(h.dialog.model).toBe("cjadk/gemini-4-neon");
+  expect(h.dialog.effort).toBe("medium");
+});
+
 
 test("starting with a ~ folder on a remote whose HOME resolve fails errors instead of launching a literal ~ path", async () => {
   let printfCalls = 0;
@@ -348,6 +460,7 @@ test("changing mode while a remote launch is pending records the mode that was l
   const h = harness({
     options: { machine: "devbox" },
     machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
+    initialShared: { "new-agent.ui-mode": "terminal" },
     execImpl: async (_cmd, args, _opts) => {
       if (args[2] === "dirs") return { code: 0, stdout: "/home/tiger\0exact\0/home/tiger\0codes\0", stderr: "" };
       printfCalls++;
@@ -374,3 +487,45 @@ test("changing mode while a remote launch is pending records the mode that was l
   expect(saved[0].mode).toBe("plan");
 });
 
+
+test("chat mode is the default and launches a structured chat thread", async () => {
+  const h = harness({
+    spaces: [{ id: "s1", name: "herdr-app", folder: "/Users/dev/codes/herdr-app", machine: null, active: true, tabs: [] }],
+  });
+  await h.settled();
+  expect(h.dialog.uiMode).toBe("chat");
+  h.dialog.prompt = "Fix spacing";
+  h.dialog.attachments = ["/tmp/a.png"];
+  h.dialog.start(h.cx);
+  await h.settled();
+  expect(h.closed).toEqual(["ov-agent"]);
+  expect(h.calls).toEqual([
+    ["tab.new", { space: "s1", folder: "/Users/dev/codes/herdr-app", focus: true }],
+    ["layout.select", { stack: "work-mode", child: "chat" }],
+    ["chat.launch"],
+  ]);
+  expect(h.sharedStore.get("chat.launch")).toMatchObject({
+    provider: "claude",
+    cwd: "/Users/dev/codes/herdr-app",
+    machine: null,
+    prompt: "Fix spacing",
+    attachments: ["/tmp/a.png"],
+  });
+  expect(h.sharedStore.get("work.mode")).toBe("chat");
+});
+
+test("the New Agent dialog switches between Chat and Terminal modes", async () => {
+  const theme = new Proxy({}, { get: () => "#ffffff" });
+  const h = harness();
+  await h.settled();
+  const tree = h.dialog.render(theme);
+  const terminalBtn = findById(tree, "na-ui-terminal");
+  expect(terminalBtn).not.toBeNull();
+  terminalBtn!.clicks[0]({}, h.cx);
+  expect(h.dialog.uiMode).toBe("terminal");
+  expect(h.sharedStore.get("new-agent.ui-mode")).toBe("terminal");
+  const tree2 = h.dialog.render(theme);
+  findById(tree2, "na-ui-chat")!.clicks[0]({}, h.cx);
+  expect(h.dialog.uiMode).toBe("chat");
+  expect(h.sharedStore.get("new-agent.ui-mode")).toBe("chat");
+});

@@ -163,6 +163,7 @@ export default class Chat extends View {
     this.remoteHomes = new Map(); // machine -> remote $HOME
     this.sessions = new Map(); // threadId -> structured provider bridge session
     this.trustChecks = new Map(); // `${provider}:${machine}:${cwd}` -> { loading, trusted, path }
+    this.lastLaunchId = null;
     this.trustPrompts = new Map(); // threadId -> trust folder prompt
     this.pendingTrustSends = new Map(); // threadId -> pending send waiting for trust
     this.trustSeq = 0;
@@ -371,12 +372,15 @@ export default class Chat extends View {
           this.startNewThread(cx);
         } else if (cmd === "find") {
           this.openFindBar(cx);
+        } else if (cmd === "launch") {
+          this.consumeChatLaunch(cx);
         }
       }
     });
 
     cx.timer.every(900, cx => {
       if (!window()?.visible) return;
+      if (shared("chat.launch")) this.consumeChatLaunch(cx);
       const ctx = this.currentContext();
       const thread = this.activeThread(ctx);
       // Keep the live elapsed working timer and voice recording clock ticking smoothly.
@@ -1135,6 +1139,44 @@ export default class Chat extends View {
       type: "question-answers",
       answers: this.promptAnswers,
     });
+  }
+
+  consumeChatLaunch(cx) {
+    const launch = shared("chat.launch");
+    if (!launch || typeof launch !== "object" || !launch.id) return;
+    if (this.lastLaunchId === launch.id) return;
+    this.lastLaunchId = launch.id;
+    try { setShared("chat.launch", null); } catch {}
+    const ctx = this.currentContext();
+    const prefs = this.effectivePrefs();
+    const provider = launch.provider === "codex" ? "codex" : "claude";
+    const permissionMode = launch.permissionMode || prefs.permissionMode || "acceptEdits";
+    const model = launch.model || (provider === prefs.provider ? prefs.model : "") || "";
+    const effort = launch.effort || prefs.effort || "high";
+    const cwd = launch.cwd || ctx.cwd || "";
+    const machine = launch.machine ?? ctx.machine ?? null;
+    const thread = createThread({
+      scopeKey: ctx.scopeKey,
+      terminalId: null,
+      spaceId: ctx.spaceId,
+      cwd,
+      machine,
+      prefs: { provider, model, effort, permissionMode },
+    });
+    const prompt = String(launch.prompt ?? "").trim();
+    const files = Array.isArray(launch.attachments)
+      ? launch.attachments.map(normalizeAttachment).filter(Boolean)
+      : [];
+    thread.title = deriveThreadTitle(prompt || baseName(cwd) || "New chat");
+    this.threads.unshift(thread);
+    this.activeMap[ctx.scopeKey] = thread.id;
+    this.persist();
+    if (prompt || files.length) {
+      this.sendCurrent(cx, prompt, { attachments: files });
+    } else {
+      try { this.input.focus(); } catch {}
+    }
+    cx.notify();
   }
 
   displayedMessages(ctx, thread, termInfo) {
