@@ -504,7 +504,7 @@ export default class Chat extends View {
         spaceId: ctx.spaceId,
         cwd: ctx.cwd,
         machine: ctx.machine,
-        prefs: this.effectivePrefs(),
+        prefs: this.rawPrefs(),
       });
       this.threads.unshift(thread);
       this.activeMap[ctx.scopeKey] = thread.id;
@@ -552,7 +552,7 @@ export default class Chat extends View {
       starting: true,
       stopping: false,
       sessionId: thread.sessionId || null,
-      model: thread.model || prefs.model || "",
+      model: thread.model || "",
       effort: thread.effort || prefs.effort || "",
       permissionMode: thread.permissionMode || prefs.permissionMode || "default",
       pendingCommands: [],
@@ -741,7 +741,10 @@ export default class Chat extends View {
       session.sessionId = st.sessionId;
     }
     if (!am) return;
-    if (st.model) am.model = st.model;
+    if (st.model) {
+      am.model = st.model;
+      if (!thread.model) thread.model = st.model;
+    }
     am.text = st.text;
     am.work = [...st.work];
     if (st.proposedPlan) {
@@ -1162,7 +1165,7 @@ export default class Chat extends View {
     const prefs = this.effectivePrefs();
     const provider = launch.provider === "codex" ? "codex" : "claude";
     const permissionMode = launch.permissionMode || prefs.permissionMode || "acceptEdits";
-    const model = launch.model || (provider === prefs.provider ? prefs.model : "") || "";
+    const model = launch.model || "";
     const effort = launch.effort || prefs.effort || "high";
     const cwd = launch.cwd || ctx.cwd || "";
     const machine = launch.machine ?? ctx.machine ?? null;
@@ -1221,7 +1224,7 @@ export default class Chat extends View {
   dispatchUserMessage(thread, ctx, text, files, opts, cx) {
     const prefs = this.effectivePrefs();
     const provider = thread.provider || prefs.provider;
-    const model = thread.model || prefs.model;
+    const model = thread.model || "";
     const effort = thread.effort || prefs.effort;
     const permissionMode = thread.permissionMode || prefs.permissionMode;
 
@@ -1313,6 +1316,15 @@ export default class Chat extends View {
     };
   }
 
+  rawPrefs() {
+    return {
+      provider: this.prefs.provider || "claude",
+      model: this.prefs.model || "",
+      effort: this.prefs.effort || "high",
+      permissionMode: this.prefs.permissionMode || "acceptEdits",
+    };
+  }
+
   persist() {
     if (checking()) return;
     saveThreads(this.threads);
@@ -1384,14 +1396,12 @@ export default class Chat extends View {
       }
       this.pickerProvider = this.prefs.provider;
 
-      // Update any untouched empty thread so it picks up the discovered default model.
+      // Fill missing model choices from the discovered provider defaults.
       for (const th of this.threads) {
-        if (!th.messages.length && !th.model) {
-          th.provider = this.prefs.provider;
-          th.model = this.prefs.model;
-          th.effort = this.prefs.effort;
-          th.permissionMode = this.prefs.permissionMode;
-        }
+        const provDefault = this.catalog.providers.find(p => p.id === th.provider)?.defaultModel || this.prefs.model;
+        if (!th.model) th.model = provDefault;
+        if (!th.messages.length && !th.effort) th.effort = this.prefs.effort;
+        if (!th.messages.length && !th.permissionMode) th.permissionMode = this.prefs.permissionMode;
       }
       cx.notify();
     });
@@ -2243,7 +2253,7 @@ export default class Chat extends View {
       spaceId: ctx.spaceId,
       cwd: ctx.cwd,
       machine: ctx.machine,
-      prefs: this.effectivePrefs(),
+      prefs: this.rawPrefs(),
     });
     this.threads.unshift(thread);
     this.activeMap[ctx.scopeKey] = thread.id;
