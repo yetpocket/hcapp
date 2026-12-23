@@ -42,17 +42,19 @@ function walk(node: unknown, visit: (el: any) => void) {
   for (const child of state.nodes) walk(child, visit);
 }
 
-function harness({ spaces = [], panes = [], agents = [], machines = [{ name: null, layout: "ready" }] as any[], options = {} as Record<string, unknown>, homeDir = "/Users/dev", settingsValue = {} as Record<string, unknown> } = {}) {
+function harness({ spaces = [], panes = [], agents = [], machines = [{ name: null, layout: "ready" }] as any[], options = {} as Record<string, unknown>, homeDir = "/Users/dev", settingsValue = {} as Record<string, unknown>, initialShared = {} as Record<string, unknown> } = {}) {
   const calls: unknown[][] = [];
   const overlays: unknown[] = [];
   const storage = new Map<string, string>();
+  const sharedStore = new Map<string, unknown>(Object.entries(initialShared));
   const values = {
     View: class {}, div: element, svg: element, image: element, v_flex: element, h_flex: element,
     spaces: () => spaces, machines: () => machines, panes: () => panes,
     agents: () => agents, home: () => homeDir, run: (...args: unknown[]) => calls.push(args),
     openOverlay: (opts: unknown) => overlays.push(opts), exec: async () => ({ code: 1, stdout: "", stderr: "" }), hc: async () => ({ code: 1, stdout: "", stderr: "" }),
     settings: () => settingsValue,
-    shared: () => ({}), setShared() {}, watchFolder: () => Promise.resolve([]),
+    shared: (k: string) => sharedStore.has(k) ? sharedStore.get(k) : null,
+    setShared: (k: string, v: unknown) => { sharedStore.set(k, v); }, watchFolder: () => Promise.resolve([]),
     window: () => ({ visible: true, platform: "linux" }), checking: () => false, layoutOptions: () => options,
     localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
     ScrollHandle: { new: () => ({}) },
@@ -60,7 +62,7 @@ function harness({ spaces = [], panes = [], agents = [], machines = [{ name: nul
   const SpaceList = new Function(...Object.keys(values), `${source}\nreturn SpaceList;`)(...Object.values(values));
   const list = new SpaceList({ timer: { every() {}, after() {} }, spawn() {}, notify() {} }, true);
   list.refreshMachines = () => {};
-  return { list, calls, overlays, storage };
+  return { list, calls, overlays, storage, sharedStore };
 }
 
 const space = (id: string, tabs: unknown[]) => ({ id, name: id, folder: "/" + id, machine: null, active: false, status: null, tabs });
@@ -233,3 +235,75 @@ test("working agent tab under a worktree space indents further than under a top-
   expect(mlOf("space-tab-t2")).toBe(40);
 });
 
+
+
+const chatAgent = (overrides: Record<string, unknown> = {}) => ({
+  address: "chat:thread1",
+  chat: true,
+  threadId: "thread1",
+  scopeKey: "tab:t2",
+  tab: "t2",
+  space: "s1",
+  space_name: "s1",
+  tab_name: "chat title",
+  title: "chat title",
+  cwd: "/s1",
+  machine: null,
+  provider: "claude",
+  app: "claude-code",
+  program: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false },
+  status: "working",
+  seq: 2,
+  pinned: false,
+  focused: false,
+  pane: null,
+  terminal: null,
+  ...overrides,
+});
+
+test("working chat tabs nest under their space and clicking opens Chat on the thread", () => {
+  const s = space("s1", [{ id: "t2", name: "2", named: false, settled: false }]);
+  const h = harness({ spaces: [s], initialShared: { "chat.agents": [chatAgent()] } });
+  h.list.folded = new Set();
+  h.list.ordered = () => [{ w: s, i: 0, g: null, tree: false }];
+  const tree = h.list.grouped({}, false, [s], [{ name: null, layout: "ready" }], { s1: "ansi6" });
+  let tabRow: any;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "space-tab-t2") tabRow = el; });
+  expect(tabRow).toBeDefined();
+  STATES.get(tabRow)!.clicks[0]({}, { notify() {} });
+  expect(h.calls).toContainEqual(["tab.select", { id: "t2" }]);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+  expect(h.calls).toContainEqual(["chat.focusAgent"]);
+  expect(h.sharedStore.get("work.mode")).toBe("chat");
+  expect(h.sharedStore.get("chat.focusAgent")).toMatchObject({ threadId: "thread1", tabId: "t2", spaceId: "s1" });
+});
+
+test("chat busy tab names follow the tab label rule and idle chat tabs stay out", () => {
+  const s = space("s1", [
+    { id: "t2", name: "My custom tab", named: true, settled: false },
+    { id: "t3", name: "3", named: false, settled: false },
+  ]);
+  const rows = harness().list.busyTabs(s, [], [], [
+    chatAgent({ tab: "t2", title: "Thread title", tab_name: "Thread title", status: "working" }),
+    chatAgent({ tab: "t3", title: "Idle thread", tab_name: "Idle thread", status: "idle" }),
+  ]);
+  expect(rows.map((r: any) => [r.id, r.name, Boolean(r.chat)])).toEqual([["t2", "My custom tab", true]]);
+});
+
+test("clicking a terminal busy tab while Chat is open switches back to the terminal view", () => {
+  const s = space("s1", [{ id: "t1", name: "terminal", named: true, settled: false }]);
+  const h = harness({
+    spaces: [s],
+    agents: [{ address: "a1", pane: "p1", space: "s1", tab: "t1", status: "working", program: { name: "Claude" } }],
+  });
+  h.sharedStore.set("work.mode", "chat");
+  h.list.folded = new Set();
+  h.list.ordered = () => [{ w: s, i: 0, g: null, tree: false }];
+  const tree = h.list.grouped({}, false, [s], [{ name: null, layout: "ready" }], { s1: "ansi6" });
+  let tabRow: any;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "space-tab-t1") tabRow = el; });
+  STATES.get(tabRow)!.clicks[0]({}, { notify() {} });
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
+  expect(h.calls).toContainEqual(["tab.select", { id: "t1" }]);
+  expect(h.sharedStore.get("work.mode")).toBe("main");
+});

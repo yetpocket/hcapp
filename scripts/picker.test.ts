@@ -24,17 +24,21 @@ const element = () => new Element();
 const commands: unknown[][] = [];
 let testSpaces: any[] = [];
 let closed = 0;
+const sharedData = new Map<string, unknown>();
 const values: Record<string, any> = {
   View: class {}, div: element, svg: element, v_flex: element, h_flex: element,
   Input: { new: element }, InputState: { new: () => ({ handlers: {} as Record<string, any>, on(name: string, handler: any) { this.handlers[name] = handler; }, focus() {} }) },
   agents: () => [], spaces: () => testSpaces, terminals: () => [], theme: () => ({ hover: "hover" }),
-  settings: () => ({ zoom: 1.2 }), props: () => ({}), shared: () => ({}),
-  setShared() {}, closeOverlay() { closed++; }, openOverlay() {}, run(...args: unknown[]) { commands.push(args); }, hc() {},
+  settings: () => ({ zoom: 1.2 }), props: () => ({}),
+  shared: (k: string) => sharedData.has(k) ? sharedData.get(k) : null,
+  setShared: (k: string, v: unknown) => { sharedData.set(k, v); },
+  closeOverlay() { closed++; }, openOverlay() {}, run(...args: unknown[]) { commands.push(args); }, hc() {},
 };
 const Picker = new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class Picker", "return class Picker"))(...Object.values(values));
 const cx = { notify() {}, stop_propagation() {}, timer: { after() {} }, focus_handle() {}, spawn() {} };
 function picker(machines = 12) {
   testSpaces = [];
+  sharedData.clear();
   closed = 0;
   const view = new Picker();
   view.init({}, cx);
@@ -235,3 +239,112 @@ test("picker filter chips narrow tasks by status and active space", () => {
   view.setScope("here", cx);
   expect(view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id)).toEqual(["t1", "t2"]);
 });
+
+
+const chatAgent = (overrides: Record<string, unknown> = {}) => ({
+  address: "chat:thread1",
+  chat: true,
+  threadId: "thread1",
+  scopeKey: "tab:chat-tab",
+  tab: "chat-tab",
+  space: "s1",
+  space_name: "api",
+  tab_name: "Fix auth",
+  title: "Fix auth",
+  cwd: "/src/api",
+  provider: "claude",
+  app: "claude-code",
+  program: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false },
+  status: "blocked",
+  seq: 5,
+  pinned: false,
+  focused: true,
+  pane: null,
+  terminal: null,
+  ...overrides,
+});
+
+test("picker lists chat tabs with their thread status, filters, and focuses the thread", () => {
+  const view = picker(0);
+  testSpaces = [
+    { id: "s1", name: "api", active: true, status: null, folder: "/src/api", tabs: [
+      { id: "chat-tab", name: "Fix auth", active: true },
+      { id: "term-tab", name: "tests", status: "working" },
+    ] },
+  ];
+  sharedData.set("chat.agents", [chatAgent()]);
+  commands.length = 0;
+
+  const rows = view.rows().filter((r: any) => r.kind === "ctx");
+  expect(rows.map((r: any) => [r.ctx.id, r.displayName, r.status, Boolean(r.chatAgent)])).toEqual([
+    ["chat-tab", "Fix auth", "blocked", true],
+    ["term-tab", "tests", "working", false],
+  ]);
+  // The chat-only space is busy, so it renders above "earlier" with a Needs you marker.
+  const tree = view.render();
+  expect(find(tree, "pk-chat-tab")).toBeDefined();
+  expect(textOf(find(tree, "pk-chat-tab"))).toContain("needs you");
+  expect(textOf(find(tree, "pk-chat-tab"))).toContain("Claude Code");
+
+  view.setScope("blocked", cx);
+  expect(view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id)).toEqual(["chat-tab"]);
+  view.setScope("here", cx);
+  sharedData.set("work.mode", "terminal");
+  view.input.value = () => "auth";
+  view.input.handlers.change({}, cx);
+  view.render();
+  view.input.handlers.submit({}, cx);
+  expect(closed).toBe(1);
+  expect(commands).toContainEqual(["tab.select", { id: "chat-tab" }]);
+  expect(commands).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+  expect(commands).toContainEqual(["chat.focusAgent"]);
+  expect(sharedData.get("work.mode")).toBe("chat");
+  expect(sharedData.get("chat.focusAgent")).toMatchObject({ threadId: "thread1", tabId: "chat-tab" });
+});
+
+test("an idle chat-only space folds into earlier like a quiet terminal space", () => {
+  const view = picker(0);
+  testSpaces = [{ id: "s1", name: "api", active: true, status: null, folder: "/src/api", tabs: [
+    { id: "chat-tab", name: "Idle chat", active: true },
+  ] }];
+  sharedData.set("chat.agents", [chatAgent({ status: "idle", focused: false })]);
+  expect(view.rows().filter((r: any) => r.kind === "ctx")).toEqual([]);
+  expect(view.rows().some((r: any) => r.kind === "earlier")).toBe(true);
+  view.setScope("here", cx);
+  expect(view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id)).toEqual(["chat-tab"]);
+});
+
+test("picker switches back to Terminal when choosing a terminal task while Chat is open", () => {
+  const view = picker(0);
+  testSpaces = [{ id: "s1", name: "api", active: true, status: "working", folder: "/src/api", tabs: [
+    { id: "chat-tab", name: "Fix auth", active: true },
+    { id: "term-tab", name: "tests", status: "working" },
+  ] }];
+  sharedData.set("chat.agents", [chatAgent({ status: "idle", focused: false })]);
+  sharedData.set("work.mode", "chat");
+  commands.length = 0;
+  view.go({ kind: "ctx", ctx: { id: "term-tab" }, w: testSpaces[0], chatAgent: null });
+  expect(commands).toContainEqual(["tab.select", { id: "term-tab" }]);
+  expect(commands).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
+  expect(sharedData.get("work.mode")).toBe("main");
+});
+
+test("picker ctrl+d closes a chat thread instead of only closing its tab", () => {
+  const view = picker(0);
+  testSpaces = [{ id: "s1", name: "api", active: true, folder: "/src/api", tabs: [
+    { id: "chat-tab", name: "Fix auth", active: true },
+  ] }];
+  sharedData.set("chat.agents", [chatAgent()]);
+  commands.length = 0;
+  let tree = view.render();
+  tree.calls.on_key_down[0]({ key: "d", modifiers: { control: true } }, cx);
+  expect(closed).toBe(1);
+  expect(commands).toContainEqual(["chat.closeAgent"]);
+  expect(commands).not.toContainEqual(["tab.close", { id: "chat-tab" }]);
+  expect(sharedData.get("chat.closeAgent")).toMatchObject({ threadId: "thread1" });
+});
+
+function textOf(node: any): string {
+  if (typeof node === "string") return node;
+  return (node?.nodes ?? []).map(textOf).join(" ");
+}

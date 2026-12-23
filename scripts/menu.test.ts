@@ -34,9 +34,10 @@ function textOf(node: unknown): string {
   return nodes.map(textOf).join("\u0000");
 }
 
-function harness({ bindings = [] as { keys: string; action: string }[], tab = "pane", target = { pane: "p1", terminal: "t1", id: "s1", space: "s1" }, pinned = false } = {}) {
+function harness({ bindings = [] as { keys: string; action: string }[], tab = "pane", target = { pane: "p1", terminal: "t1", id: "s1", space: "s1" }, pinned = false, chatAgents = [] as any[] } = {}) {
   const calls: unknown[][] = [];
   const overlays: unknown[] = [];
+  const sharedStore = new Map<string, unknown>([["chat.agents", chatAgents]]);
   const values = {
     View: class {}, div: element, svg: element, v_flex: element, h_flex: element,
     run: (...args: unknown[]) => calls.push(args), props: () => ({ tab, target, overlay: "o1" }),
@@ -45,11 +46,13 @@ function harness({ bindings = [] as { keys: string; action: string }[], tab = "p
     keys: () => bindings.map((b) => ({ section: "global", ...b })), window: () => ({ platform: "linux" }),
     terminals: () => [{ address: "t1", labels: pinned ? { "herdr.pinned": "1" } : {} }], spaces: () => [], panes: () => [{ pane: "p1" }],
     exec: async () => ({ code: 128, stdout: "", stderr: "" }), place: () => null,
+    shared: (k: string) => sharedStore.has(k) ? sharedStore.get(k) : null,
+    setShared: (k: string, v: unknown) => { sharedStore.set(k, v); },
   };
   const Menu = new Function(...Object.keys(values), `${source}\nreturn Menu;`)(...Object.values(values));
   const menu = new Menu();
   menu.init({}, { focus_handle: () => ({ focus() {} }), spawn() {} });
-  return { menu, calls, overlays };
+  return { menu, calls, overlays, sharedStore };
 }
 
 test("a command's key is shown beside its menu row", () => {
@@ -85,4 +88,28 @@ test("a terminal's menu runs pane commands without a task note entry", () => {
   for (let i = 0; i < 8; i++) menu.choose(i, { notify() {} });
   expect(overlays).toEqual([]);
   expect(calls.map(([name]) => name)).toEqual(["pane.rename", "pane.split", "pane.split", "pane.zoom", "terminal.right_click", "pane.close"]);
+});
+
+
+test("a chat agent's menu toggles its pin through the chat mod", () => {
+  const agent = { chat: true, threadId: "thread1", address: "chat:thread1", title: "Fix auth", pinned: false };
+  const { menu, calls, overlays, sharedStore } = harness({
+    tab: "agent",
+    target: { chat: true, threadId: "thread1", address: "chat:thread1" },
+    chatAgents: [agent],
+  });
+  expect(textOf(menu.render())).toContain("Pin to the top");
+  menu.choose(0, { notify() {} });
+  expect(calls).toEqual([["chat.pinAgent"]]);
+  expect(sharedStore.get("chat.pinAgent")).toEqual({ threadId: "thread1", pinned: true });
+  expect(overlays).toEqual([]);
+
+  const pinned = harness({
+    tab: "agent",
+    target: { chat: true, threadId: "thread1", address: "chat:thread1" },
+    chatAgents: [{ ...agent, pinned: true }],
+  });
+  expect(textOf(pinned.menu.render())).toContain("Unpin");
+  pinned.menu.choose(0, { notify() {} });
+  expect(pinned.sharedStore.get("chat.pinAgent")).toEqual({ threadId: "thread1", pinned: false });
 });

@@ -157,3 +157,22 @@ test("encodeFifoCommand writes UTF-8 JSON lines without browser globals", () => 
   expect(decoded).toEqual(cmd);
   expect(hex).toMatch(/^[0-9a-f]+$/);
 });
+
+test("FIFO writer reports a cleaned-up fifo as an ended session without a traceback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "herdr-chat-test-"));
+  const missing = join(dir, "in.fifo");
+  const r = Bun.spawnSync(["python3", "-c", FIFO_WRITER, missing, encodeFifoCommand({ cmd: "interrupt" })]);
+  expect(r.exitCode).toBe(2);
+  expect(r.stderr.toString()).toBe("Chat session ended");
+  expect(r.stderr.toString()).not.toContain("Traceback");
+});
+
+test("FIFO writer reports a fifo with no reader as an ended session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "herdr-chat-test-"));
+  const fifo = join(dir, "in.fifo");
+  const mk = Bun.spawnSync(["mkfifo", fifo]);
+  expect(mk.exitCode).toBe(0);
+  const r = Bun.spawnSync(["python3", "-c", FIFO_WRITER, fifo, encodeFifoCommand({ cmd: "interrupt" })]);
+  expect(r.exitCode).toBe(2);
+  expect(r.stderr.toString()).toBe("Chat session ended");
+});

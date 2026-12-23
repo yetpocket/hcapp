@@ -195,7 +195,7 @@ and optional worktree). When the model list overflows, scrolling over it
 moves only that list. Clicking the Spaces or Agents heading collapses that
 section independently to its header (so the other takes the remaining sidebar,
 or both stay collapsed).
-New Agent's Chat mode creates a tab for the chosen folder, switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab. Chat threads publish to `chat.agents` and appear in the Agents sidebar like terminal agents (working/done/blocked/idle status, Needs you queue, click to focus their tab and switch to Chat, x to end the thread and close its tab).
+New Agent's Chat mode creates a tab for the chosen folder, switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab. Chat threads publish to `chat.agents` and appear in the Agents sidebar like terminal agents (working/done/blocked/idle status, Needs you queue, click to focus their tab and switch to Chat, right-click Pin/Unpin, x to end the thread and close its tab). Working chat tabs also nest under their space in the Spaces sidebar, and clicking a nested or top tab switches the workspace to that tab's mode (Chat for chat threads, Terminal for terminal tabs); the tab bar shows the provider icon and live thread status. The Picker includes chat tabs with their thread status and filters, selects the thread and switches to Chat, and Ctrl/Cmd+D ends the chat thread the same way as its sidebar ×. Closing a chat tab from the tab bar, menu or a space ends its bridge session and removes its thread; if that was the last tab and Chat is on screen, the newest conversation stays open in the workspace and attaches to the next tab that opens.
 External terminal agents found outside Herdr appear under `终端 Agent`; clicking
 an external row previews its read-only conversation in `external-preview`, and
 its × stops the CLI process directly.
@@ -256,13 +256,18 @@ through `bridge.js` (Claude Code's stream-json control protocol via
 plans, todos, context usage and errors render as structured, selectable text.
 Approvals, questions, plan approval and permission requests appear as prompt
 cards in chat (options, question forms, feedback); Enter sends immediately,
-Esc cancels prompts/stops, 1-9 picks options, `/compact` compacts. Before the
+Esc cancels prompts/stops, 1-9 picks options, `/compact` compacts, and prompts
+sent while a turn runs are queued (with a Queued badge and remove button) until
+the turn ends. Before the
 first turn in an untrusted folder, chat asks "Trust this folder?" and records
 the answer in `~/.claude.json` (`projects[path].hasTrustDialogAccepted`) or
 `~/.codex/config.toml` (`[projects."path"] trust_level = "trusted"`) instead of
 opening the terminal trust dialog. Threads persist per tab with history,
-model/effort/permission pickers, `@` files, `$` skills, `/` commands,
-attachments, find, minimap, fork/retry, plan saving, voice and artifact export.
+model/effort/permission pickers, `@` files, `$` skills, `/` commands (including
+`/fork`), attachments, find, minimap, fork/retry, plan saving, voice and
+artifact export. A chat session whose bridge exited and cleaned up its FIFO
+reports the provider's own error cleanly instead of a Python traceback, and
+the next send starts a fresh session.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows

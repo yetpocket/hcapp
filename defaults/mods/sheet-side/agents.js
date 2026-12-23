@@ -166,7 +166,8 @@ function labelsFor(list, allPanes, allSpaces) {
   const labels = new Map();
   for (const a of list) {
     if (a.chat) {
-      labels.set(a.address, { label: a.title || a.tab_name || a.space_name || "Chat", detail: a.tab_name ?? null, cwd: a.cwd || spaceById.get(a.space)?.folder || "" });
+      const tabName = a.tab_name || a.title || a.space_name || "Chat";
+      labels.set(a.address, { label: tabName, detail: a.tab_name ?? null, cwd: a.cwd || spaceById.get(a.space)?.folder || "" });
       continue;
     }
     const tab = tabs.get(a.tab);
@@ -620,8 +621,19 @@ export class AgentList {
         cx.notify();
       })
       .on_click(() => { if (a.chat) this.focusChat(a); else this.focusTerminal(a); })
-      // Right-click: the row's menu (pin).
-      .when(!a.chat, el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "agent", target: { terminal: a.address } } }); }))
+      // Right-click: the row's menu (pin for both terminal and chat agents).
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({
+          mod: "menu",
+          kind: "popup",
+          width: 200,
+          props: {
+            tab: "agent",
+            target: a.chat ? { chat: true, threadId: a.threadId, address: a.address, pinned: Boolean(a.pinned) } : { terminal: a.address },
+          },
+        });
+      })
       .child(h_flex().gap(7).items_center()
         .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
           .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))

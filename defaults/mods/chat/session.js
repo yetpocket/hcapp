@@ -94,7 +94,10 @@ export async function writeFifoCommand(fifoPath, command, { machine = null } = {
     timeout: 8000,
   });
   if (r && r.code !== 0) {
-    throw new Error((r.stderr || r.stdout || "Failed to send command to chat session").trim());
+    const err = new Error((r.stderr || r.stdout || "Failed to send command to chat session").trim());
+    // FIFO_WRITE_SCRIPT exits 2 when the bridge cleaned up its FIFO.
+    if (r.code === 2) err.sessionEnded = true;
+    throw err;
   }
   return r;
 }

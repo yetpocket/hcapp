@@ -387,14 +387,16 @@ export default class Tabs extends View {
     const foot = side => svg(`mods/sheet-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
     const item = (c, i) => {
       const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
-      const program = lead?.program;
-      const name = label(c, lead);
+      const chatAgent = chatByTab.get(c.id);
+      const program = lead?.program ?? chatAgent?.program;
+      const name = chatAgent && !lead
+        ? (c.named && c.name ? c.name : chatAgent.title || "Chat")
+        : label(c, lead);
       const isActive = c.active && !hasExt;
       const programSheet = isActive && sheetColor;
       const ink = isActive ? sheetInk ?? t.foreground : t.muted;
       const squeeze = isActive && narrowTab;
       const tip = c.settled ? `${name} · Settled (skipped by Next/Prev Tab)` : name;
-      const chatAgent = chatByTab.get(c.id);
       const tabStatus = chatAgent ? chatAgent.status : c.status;
       const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .when(c.settled && !isActive, el => el.opacity(0.62))
@@ -408,7 +410,17 @@ export default class Tabs extends View {
           const from = this.pressed; this.pressed = null;
           clearExt();
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
-          else run("tab.select", { id: c.id });
+          else {
+            run("tab.select", { id: c.id });
+            if (chatAgent) {
+              run("layout.select", { stack: "work-mode", child: "chat" });
+              setShared("work.mode", "chat");
+              run("chat.focus");
+            } else if (workMode === "chat") {
+              run("layout.select", { stack: "work-mode", child: "main" });
+              setShared("work.mode", "main");
+            }
+          }
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(isActive ? 1 : 0.6)

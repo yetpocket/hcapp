@@ -101,12 +101,26 @@ export default class Picker extends View {
     cx.notify();
   }
 
+  chatByTab() {
+    const list = shared("chat.agents");
+    const map = new Map();
+    if (!Array.isArray(list)) return map;
+    for (const a of list) {
+      if (!a || !a.chat || !a.tab) continue;
+      const prev = map.get(a.tab);
+      if (!prev || a.focused || (a.seq ?? 0) > (prev.seq ?? 0)) map.set(a.tab, a);
+    }
+    return map;
+  }
+
   rows() {
     const f = this.filter.trim().toLowerCase();
     const scope = this.scope ?? "all";
     const all = agents();
+    const chatByTab = this.chatByTab();
     const allPanes = typeof panes === "function" ? panes() : [];
     const live = terminals().filter((x) => x.state === "live");
+    const rank = { blocked: 4, done: 3, working: 2 };
     const teamOf = (addrs) => {
       let n = 0;
       const walk = (a) => live.filter((x) => x.parent === a).forEach((k) => (n++, walk(k.address)));
@@ -117,16 +131,21 @@ export default class Picker extends View {
       const ctxs = (w.tabs ?? [])
         .map((ctx) => {
           const mine = all.filter((a) => a.tab === ctx.id);
+          const chatAgent = chatByTab.get(ctx.id) ?? null;
+          const programList = chatAgent ? [chatAgent] : mine;
           const lead = allPanes.find((p) => p.tab === ctx.id && p.program?.agent) ?? allPanes.find((p) => p.tab === ctx.id) ?? mine[0];
-          const displayName = visibleTabName(ctx, lead);
-          const cwd = lead?.cwd || w.folder || "";
-          return { w, ctx, mine, lead, displayName, cwd, team: teamOf(mine.map((a) => a.address)) };
+          const displayName = chatAgent && !lead
+            ? (ctx.named && ctx.name ? ctx.name : chatAgent.title || ctx.name || "Chat")
+            : visibleTabName(ctx, lead);
+          const cwd = lead?.cwd || chatAgent?.cwd || w.folder || "";
+          const status = chatAgent ? chatAgent.status : ctx.status;
+          return { w, ctx, status, chatAgent, programList, mine, lead, displayName, cwd, team: teamOf(mine.map((a) => a.address)) };
         })
         .filter((c) => {
-          if (scope === "here" && !w.active) return false;
-          if (scope === "blocked" && c.ctx.status !== "blocked") return false;
-          if (scope === "working" && c.ctx.status !== "working") return false;
-          if (scope === "done" && c.ctx.status !== "done") return false;
+          if (scope === "here" && !c.w.active) return false;
+          if (scope === "blocked" && c.status !== "blocked") return false;
+          if (scope === "working" && c.status !== "working") return false;
+          if (scope === "done" && c.status !== "done") return false;
           if (!f) return true;
           const haystack = [
             w.name,
@@ -137,15 +156,17 @@ export default class Picker extends View {
             c.cwd,
             ...c.mine.map((a) => a.program?.name ?? ""),
             ...c.mine.map((a) => a.title ?? ""),
+            ...(c.chatAgent ? [c.chatAgent.program?.name ?? "", c.chatAgent.title ?? "", c.chatAgent.tab_name ?? ""] : []),
           ].join(" ").toLowerCase();
           return haystack.includes(f);
         });
-      return { w, ctxs };
+      const status = ctxs.reduce((best, c) => (rank[c.status] ?? 0) > (rank[best] ?? 0) ? c.status : best, w.status ?? null);
+      return { w, status, ctxs };
     });
     const scoped = scope !== "all";
-    const busy = groups.filter((p) => (scoped || p.w.status) && p.ctxs.length);
-    const quiet = scoped ? [] : groups.filter((p) => !p.w.status && p.ctxs.length);
-    busy.sort((a, b) => (b.w.status === "blocked") - (a.w.status === "blocked"));
+    const busy = groups.filter((p) => (scoped || p.status) && p.ctxs.length);
+    const quiet = scoped ? [] : groups.filter((p) => !p.status && p.ctxs.length);
+    busy.sort((a, b) => (b.status === "blocked") - (a.status === "blocked"));
     const out = [];
     const add = (p) => {
       out.push({ kind: "head", w: p.w });
@@ -172,8 +193,30 @@ export default class Picker extends View {
       return;
     }
     this.close();
-    if (r.kind === "ctx") run("tab.select", { id: r.ctx.id });
-    else if (r.kind === "new") run("tab.new");
+    if (r.kind === "ctx") {
+      if (r.chatAgent) {
+        const a = r.chatAgent;
+        if (shared("external.preview")) setShared("external.preview", null);
+        if (a.space && spaces().some((s) => s.id === a.space)) run("space.select", { id: a.space });
+        setShared("chat.focusAgent", {
+          threadId: a.threadId,
+          scopeKey: a.scopeKey,
+          tabId: a.tab,
+          spaceId: a.space,
+          at: Date.now(),
+        });
+        run("tab.select", { id: r.ctx.id });
+        run("layout.select", { stack: "work-mode", child: "chat" });
+        setShared("work.mode", "chat");
+        run("chat.focusAgent");
+      } else {
+        run("tab.select", { id: r.ctx.id });
+        if (shared("work.mode") === "chat") {
+          run("layout.select", { stack: "work-mode", child: "main" });
+          setShared("work.mode", "main");
+        }
+      }
+    } else if (r.kind === "new") run("tab.new");
     else if (r.kind === "space") run("space.new", { machine: r.machine ?? "" });
   }
 
@@ -264,7 +307,9 @@ export default class Picker extends View {
           .child(div().w(12).child("+"))
           .child(label);
       }
-      const who = r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
+      const who = r.chatAgent
+        ? (r.chatAgent.program?.name ?? r.chatAgent.title ?? "chat")
+        : r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
       const here = r.w.active && r.ctx.active;
       return h_flex()
         .id(`pk-${r.ctx.id}`)
@@ -279,19 +324,21 @@ export default class Picker extends View {
         .hover((s) => s.bg(t.hover))
         .when(Boolean(r.cwd), el => el.tooltip(`${r.w.name} › ${r.displayName}\n${r.cwd}`))
         .on_click(() => this.go(r))
-        .child(this.glyph(t, r.ctx.status))
+        .child(this.glyph(t, r.status))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.displayName))
         .when(Boolean(r.ctx.settled), (el) => el.child(div().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("settled")))
-        .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).font_medium().text_color(t.blocked).child("needs you")))
-        .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("done · unseen")))
+        .when(r.status === "blocked", (el) => el.child(div().text_size(11).font_medium().text_color(t.blocked).child("needs you")))
+        .when(r.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("done · unseen")))
         .child(div().text_size(11).text_color(t.dim).child(who + (r.team ? `  +${r.team}` : "")));
     };
 
     const allTabs = spaces().flatMap(w => w.tabs ?? []);
+    const chatByTab = this.chatByTab();
+    const statuses = allTabs.map(c => chatByTab.get(c.id)?.status ?? c.status);
     const counts = {
-      blocked: allTabs.filter(c => c.status === "blocked").length,
-      working: allTabs.filter(c => c.status === "working").length,
-      done: allTabs.filter(c => c.status === "done").length,
+      blocked: statuses.filter(s => s === "blocked").length,
+      working: statuses.filter(s => s === "working").length,
+      done: statuses.filter(s => s === "done").length,
     };
 
     return v_flex()
@@ -311,7 +358,15 @@ export default class Picker extends View {
         else if (k === "d" && e.modifiers.control) {
           if (sel?.kind === "ctx") {
             this.close();
-            run("tab.close", { id: sel.ctx.id });
+            if (sel.chatAgent) {
+              setShared("chat.closeAgent", {
+                threadId: sel.chatAgent.threadId,
+                scopeKey: sel.chatAgent.scopeKey,
+                tabId: sel.chatAgent.tab,
+                at: Date.now(),
+              });
+              run("chat.closeAgent");
+            } else run("tab.close", { id: sel.ctx.id });
           }
         } else return;
         cx.stop_propagation();

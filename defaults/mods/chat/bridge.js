@@ -977,8 +977,31 @@ if __name__ == "__main__":
 
 // Writes one JSON line to a bridge's command FIFO. Kept as a tiny Python
 // snippet because `writeTextFile` replaces files atomically (it would replace
-// the FIFO itself) and base64 avoids every shell-quoting difference.
-export const FIFO_WRITE_SCRIPT = "import os,sys;fd=os.open(sys.argv[1],os.O_WRONLY);os.write(fd,bytes.fromhex(sys.argv[2]));os.close(fd)";
+// the FIFO itself) and hex avoids every shell-quoting difference. Opening
+// non-blocking lets a cleaned-up FIFO fail fast as exit code 2, so the chat mod
+// can treat it as the session having ended instead of showing a traceback.
+export const FIFO_WRITE_SCRIPT = [
+  "import errno,os,sys",
+  "GONE=(errno.ENOENT,errno.ENXIO,errno.ENOTDIR,errno.EPIPE,errno.EIO)",
+  "def gone():",
+  "    sys.stderr.write('Chat session ended')",
+  "    sys.exit(2)",
+  "try:",
+  "    fd=os.open(sys.argv[1],os.O_WRONLY|os.O_NONBLOCK)",
+  "except OSError as e:",
+  "    if e.errno in GONE: gone()",
+  "    raise",
+  "try:",
+  "    os.set_blocking(fd,True)",
+  "    data=memoryview(bytes.fromhex(sys.argv[2]))",
+  "    while data:",
+  "        data=data[os.write(fd,data):]",
+  "except OSError as e:",
+  "    if e.errno in GONE: gone()",
+  "    raise",
+  "finally:",
+  "    os.close(fd)",
+].join("\n");
 
 export function bridgeArgv({ provider, cwd, model, effort, permissionMode, resumeId }) {
   const providerId = provider === "codex" ? "codex" : "claude";

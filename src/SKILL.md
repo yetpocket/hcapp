@@ -133,8 +133,15 @@ for Claude Code and Codex driven through the stream-json control protocol or
 `codex app-server` JSON-RPC; it shows approvals, questions, plans and a trust
 folder card in chat instead of requiring the terminal.
 Chat sessions also appear in the Agents sidebar (published as `chat.agents`)
-with terminal-aligned status and Needs you entries; clicking one selects its
-tab and switches to Chat, and its × ends the chat thread.
+with terminal-aligned status, Needs you entries and right-click Pin/Unpin;
+clicking one selects its tab and switches to Chat, and its × ends the chat
+thread. Working chat tabs nest under their space in the Spaces sidebar just
+like terminal agent tabs, and clicking either a nested tab or a top tab
+switches the workspace to Chat or Terminal to match that tab. The Picker lists
+chat tabs with their status and filters, opens them in Chat, and closes the
+chat thread on Ctrl/Cmd+D; closing a chat tab anywhere ends its bridge session.
+If the last tab is closed while Chat is shown, the newest conversation stays
+open in the workspace and moves to the next tab that opens.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

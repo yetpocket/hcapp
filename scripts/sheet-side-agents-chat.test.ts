@@ -42,6 +42,7 @@ function findById(node: unknown, id: string): any {
 
 function harness({ chatAgents = [] as any[], terminalAgents = [] as any[] } = {}) {
   const calls: unknown[][] = [];
+  const overlays: unknown[] = [];
   const sharedStore = new Map<string, unknown>([["chat.agents", chatAgents]]);
   const storage = new Map<string, string>();
   const spaces = [{
@@ -68,7 +69,7 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[] } = {}
     setAgentOrder: () => {},
     window: () => ({ visible: true }),
     layoutOptions: () => ({}),
-    openOverlay: () => {},
+    openOverlay: (opts: unknown) => overlays.push(opts),
     EXTERNAL_AGENT_KEY: "external.preview",
     discoverAllExternalAgents: async () => [],
     externalAgentIcon: () => null,
@@ -83,7 +84,7 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[] } = {}
   };
   const AgentList = new Function(...Object.keys(values), `${source}\nreturn AgentList;`)(...Object.values(values));
   const list = new AgentList({ timer: { every() {}, after() {} }, spawn() {}, notify() {} }, false);
-  return { list, calls, sharedStore };
+  return { list, calls, sharedStore, overlays };
 }
 
 const theme = new Proxy({}, { get: () => "#ffffff" });
@@ -159,6 +160,57 @@ test("clicking a terminal agent while chat is open switches back to the terminal
   const { main } = list.splitRows(theme, false, null, 268);
   const row = findById(main, "agent-term1");
   STATES.get(row)!.clicks[0]({}, { notify() {}, stop_propagation() {} });
+  expect(calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
+  expect(calls).toContainEqual(["pane.focus", { pane: "p1" }]);
+});
+
+
+test("right-clicking a chat agent opens the same pin menu as a terminal agent", () => {
+  const { list, overlays } = harness({ chatAgents: [chatAgent({ pinned: true })] });
+  const { main } = list.splitRows(theme, false, null, 268);
+  const row = findById(main, "agent-chat:thread1");
+  const right = STATES.get(row)!.mouseDown.find(([button]) => button === "right");
+  expect(right).toBeDefined();
+  right![1]({}, { stop_propagation() {} });
+  expect(overlays).toContainEqual({
+    mod: "menu",
+    kind: "popup",
+    width: 200,
+    props: {
+      tab: "agent",
+      target: { chat: true, threadId: "thread1", address: "chat:thread1", pinned: true },
+    },
+  });
+});
+
+test("a pinned chat agent joins the Pinned group and sidebar labels follow the renamed tab", () => {
+  const { list, calls } = harness({ chatAgents: [chatAgent({ pinned: true, tab_name: "Renamed tab", title: "Thread title" })] });
+  const split = list.splitRows(theme, false, null, 268);
+  const pinnedHeader = findById(split.main, "agent-section-pinned");
+  expect(pinnedHeader).not.toBeNull();
+  const row = findById(split.main, "agent-chat:thread1");
+  expect(row).not.toBeNull();
+  const { main } = list.splitRows(theme, false, null, 268);
+  const again = findById(main, "agent-chat:thread1");
+  expect(again).not.toBeNull();
+  // The visible label aligns with the tab bar name, not a stale thread title.
+  const nameEl = findById(again, "agent-name-chat:thread1");
+  expect(nameEl).not.toBeNull();
+  const texts: string[] = [];
+  walk(nameEl, el => { for (const node of STATES.get(el)!.nodes) if (typeof node === "string") texts.push(node); });
+  expect(texts).toContain("Renamed tab");
+});
+
+test("jumping to the next Needs you item from a focused chat thread moves to the next blocked task", () => {
+  const terminal = {
+    address: "term1", pane: "p1", space: "s1", space_name: "hcapp", tab: "t1", tab_index: 0, tab_name: "terminal",
+    status: "blocked", since: Date.now(), app: "claude-code",
+    program: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, agent: true },
+    title: "terminal", pane_name: null, seq: 1, pinned: false, focused: false, labels: {},
+  };
+  const { list, calls } = harness({ chatAgents: [chatAgent({ status: "blocked", focused: true })], terminalAgents: [terminal] });
+  list.splitRows(theme, false, null, 268);
+  expect(list.jumpNextNeedsYou()).toBe(true);
   expect(calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
   expect(calls).toContainEqual(["pane.focus", { pane: "p1" }]);
 });

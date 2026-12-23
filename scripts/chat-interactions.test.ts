@@ -1,0 +1,704 @@
+import { expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+
+const modules = ["providers", "commands", "scroll", "minimap", "voice", "artifacts", "storage", "bridge", "session", "main"];
+const stripped = async (name: string) => {
+  const src = await readFile(new URL(`../defaults/mods/chat/${name}.js`, import.meta.url), "utf8");
+  return src
+    .replace(/^import\b[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export default /gm, "")
+    .replace(/^export /gm, "");
+};
+const sources = Object.fromEntries(await Promise.all(modules.map(async (name) => [name, await stripped(name)])));
+
+const STATES = new WeakMap<object, { id: string; nodes: unknown[]; clicks: ((e: unknown, cx: unknown) => void)[]; mouseDown: [string, (e: unknown, cx: unknown) => void][] }>();
+function element(): any {
+  const state = { id: "", nodes: [] as unknown[], clicks: [] as ((e: unknown, cx: unknown) => void)[], mouseDown: [] as [string, (e: unknown, cx: unknown) => void][] };
+  let proxy: any;
+  proxy = new Proxy(function () {} as any, {
+    get: (_target, key: string) => key === "then" || key === "catch" ? undefined : (...args: unknown[]) => {
+      if (key === "id") state.id = args[0] as string;
+      if (key === "when" && args[0]) (args[1] as (el: unknown) => void)(proxy);
+      if (key === "child") state.nodes.push(args[0]);
+      if (key === "children") state.nodes.push(...(args[0] as unknown[]));
+      if (key === "on_click") state.clicks.push(args[0] as (e: unknown, cx: unknown) => void);
+      if (key === "on_mouse_down") state.mouseDown.push([args[0] as string, args[1] as (e: unknown, cx: unknown) => void]);
+      return proxy;
+    },
+    apply: () => proxy,
+  });
+  STATES.set(proxy, state);
+  return proxy;
+}
+function walk(node: unknown, visit: (el: any) => void) {
+  if (Array.isArray(node)) { for (const child of node) walk(child, visit); return; }
+  if (!node || (typeof node !== "object" && typeof node !== "function")) return;
+  const state = STATES.get(node);
+  if (!state) return;
+  visit(node);
+  for (const child of state.nodes) walk(child, visit);
+}
+function findById(node: unknown, id: string): any {
+  let found: any = null;
+  walk(node, el => { if (!found && STATES.get(el)!.id === id) found = el; });
+  return found;
+}
+function textOf(node: unknown): string {
+  if (typeof node === "string") return node;
+  if (Array.isArray(node)) return node.map(textOf).join(" ");
+  const state = STATES.get(node as object);
+  if (!state) return "";
+  return state.nodes.map(textOf).join(" ");
+}
+
+function makeInput(initial = "") {
+  let value = initial;
+  const handlers: Record<string, (e: unknown, cx: unknown) => void> = {};
+  return {
+    value: () => value,
+    set_value: (v: string) => { value = v; },
+    on: (ev: string, fn: (e: unknown, cx: unknown) => void) => { handlers[ev] = fn; },
+    focus() {},
+    set_auto_grow() {}, set_soft_wrap() {}, set_submit_on_enter() {}, set_masked() {},
+    _handlers: handlers,
+    _trigger(ev: string, cx: unknown, event: unknown = {}) { handlers[ev]?.(event, cx); },
+  };
+}
+
+function makeScrollHandle() {
+  let offset = { x: 0, y: 0 };
+  return {
+    content_size: () => ({ width: 0, height: 0 }),
+    viewport_size: () => ({ width: 0, height: 0 }),
+    offset: () => offset,
+    set_offset: (x: number, y: number) => { offset = { x, y }; },
+    scroll_to_bottom() { offset = { x: 0, y: 0 }; },
+    scroll_to_item() {},
+  };
+}
+
+function harness(options: {
+  spaces?: any[];
+  panes?: any[];
+  terminalAgents?: any[];
+  homeDir?: string;
+  files?: Record<string, string>;
+  initialShared?: Record<string, unknown>;
+  initialStorage?: Record<string, string>;
+  layoutActive?: string;
+} = {}) {
+  const state = {
+    spaces: options.spaces ?? [{
+      id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+      tabs: [
+        { id: "t1", name: "terminal", named: true, active: false, settled: false },
+        { id: "t2", name: "2", named: false, active: true, settled: false },
+      ],
+    }],
+    panes: options.panes ?? [],
+    layout: { id: "root", children: [{ id: "work-mode", type: "stack", active: options.layoutActive ?? "chat" }] },
+    focused: null as any,
+    visible: true,
+  };
+  const homeDir = options.homeDir ?? "/home";
+  const files = new Map<string, string>(Object.entries(options.files ?? {
+    [`${homeDir}/.claude.json`]: JSON.stringify({ projects: { "/repo": { hasTrustDialogAccepted: true } } }),
+  }));
+  const storageData = new Map<string, string>(Object.entries(options.initialStorage ?? {}));
+  const sharedStore = new Map<string, unknown>(Object.entries(options.initialShared ?? {}));
+  const calls: unknown[][] = [];
+  const fifoWrites: { path: string; command: any; opts: any }[] = [];
+  const execCalls: unknown[][] = [];
+  const notifications: any[] = [];
+  const streamStops: string[] = [];
+  const tasks: Promise<unknown>[] = [];
+  const errors: unknown[] = [];
+  const afterTimers: { ms: number; fn: (cx: unknown) => void }[] = [];
+  const everyTimers: { ms: number; fn: (cx: unknown) => void }[] = [];
+  const streams = new Map<string, { id: string; cmd: string; args: string[]; opts: any; events: any[]; waiter: ((v: any) => void) | null; ended: boolean; stopped: boolean; push(ev: any): void; end(): void; next(): Promise<any> }>();
+  let streamSeq = 0;
+  const commandQueue: string[] = [];
+  const commandWaiters: ((cmd: string) => void)[] = [];
+  let fifoFailure: ((path: string, command: any) => { code: number; stdout: string; stderr: string } | null) | null = null;
+  let notifyCount = 0;
+
+  const values: Record<string, any> = {
+    View: class {},
+    div: element, svg: element, image: element, h_flex: element, v_flex: element,
+    InputState: { new: (o: any = {}) => makeInput(o.value ?? "") },
+    Input: { new: () => element() },
+    TextareaState: { new: (o: any = {}) => makeInput(o.value ?? "") },
+    Textarea: { new: () => element() },
+    TextView: { html: () => element(), markdown: () => element() },
+    ScrollHandle: { new: () => makeScrollHandle() },
+    Scrollbar: { horizontal: () => element(), vertical: () => element(), new: () => element() },
+    spaces: () => state.spaces,
+    panes: () => state.panes,
+    agents: () => options.terminalAgents ?? [],
+    focused: () => state.focused,
+    home: () => homeDir,
+    appHome: () => `${homeDir}/.config/herdr-app`,
+    checking: () => false,
+    theme: () => new Proxy({}, { get: () => "#808080" }),
+    settings: () => ({}),
+    window: () => ({ visible: state.visible, platform: "macos" }),
+    layout: () => state.layout,
+    run: (...args: unknown[]) => calls.push(args),
+    exec: async (cmd: string, args: string[], opts: any = {}) => {
+      execCalls.push([cmd, args, opts]);
+      if (cmd === "python3" && args[0] === "-c" && args[1] === bridge.FIFO_WRITE_SCRIPT) {
+        const command = JSON.parse(Buffer.from(args[3], "hex").toString("utf8"));
+        const fail = fifoFailure?.(args[2], command);
+        if (fail) return fail;
+        fifoWrites.push({ path: args[2], command, opts });
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "git" && args[0] === "rev-parse") return { code: 0, stdout: "/repo\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    shared: (k: string) => sharedStore.has(k) ? sharedStore.get(k) : null,
+    setShared: (k: string, v: unknown) => { sharedStore.set(k, v); },
+    openOverlay: (...args: unknown[]) => calls.push(["openOverlay", ...args]),
+    readTextFile: async (path: string) => files.get(path) ?? null,
+    writeTextFile: async (path: string, text: string, expected: string | null) => {
+      if ((files.get(path) ?? null) !== expected) throw new Error("stale");
+      files.set(path, text);
+      return null;
+    },
+    knownAgents: async () => options.terminalAgents ?? [],
+    pickFiles: async () => null,
+    pasteClipboard: () => null,
+    stageImage: () => null,
+    streamStart: (cmd: string, args: string[], opts: any = {}) => {
+      const id = `stream-${++streamSeq}`;
+      let waiter: ((v: any) => void) | null = null;
+      const events: any[] = [];
+      const wake = () => {
+        if (!waiter) return;
+        const w = waiter; waiter = null;
+        if (events.length) w(events.shift());
+        else if (s.ended) w(null);
+        else waiter = w;
+      };
+      const s: any = {
+        id, cmd, args, opts, events, ended: false, stopped: false,
+        push(ev: any) { events.push(ev); wake(); },
+        end() { s.ended = true; wake(); },
+        next() {
+          if (events.length) return Promise.resolve(events.shift());
+          if (s.ended) return Promise.resolve(null);
+          return new Promise(res => { waiter = res; });
+        },
+      };
+      streams.set(id, s);
+      return id;
+    },
+    streamNext: (id: string) => streams.get(id)?.next() ?? Promise.resolve(null),
+    streamStop: (id: string) => { streamStops.push(id); const s = streams.get(id); if (s) { s.stopped = true; s.end(); } },
+    nextCommand: () => new Promise<string>(res => {
+      if (commandQueue.length) res(commandQueue.shift()!);
+      else commandWaiters.push(res);
+    }),
+    notify: (n: any) => notifications.push(n),
+  };
+
+  const providers = new Function(`${sources.providers}\nreturn { DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath, parseCodexToml, buildCatalog, findModelInfo, createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError, computeDiffSummary, estimateContextLimit };`)();
+  const commands = new Function("estimateContextLimit", `${sources.commands}\nreturn { BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems, buildPromptHistoryStep, findTimelineMatches, proposedPlanTitle, collapsedPlanPreview, formatTokenCount, computeContextMeter };`)(providers.estimateContextLimit);
+  const scroll = new Function(`${sources.scroll}\nreturn { timelineScrollStep };`)();
+  const minimap = new Function(`${sources.minimap}\nreturn { TIMELINE_MINIMAP_MIN_ITEMS, deriveMinimapItems, buildMinimapMarks, minimapBarWidth, estimateCurrentMinimapIndex, minimapPreviewOffsetPx };`)();
+  const voice = new Function(`${sources.voice}\nreturn { nextTtsRate, buildTtsInvocation, buildDictationInvocation, parseDictationEvent, appendTranscriptToDraft, formatVoiceElapsed };`)();
+  const artifacts = new Function(`${sources.artifacts}\nreturn { extractMarkdownArtifacts, tableToCsv, tableToSvg, EXPORT_SVG_TO_PNG_SCRIPT };`)();
+  const storageApi = new Function("localStorage", `${sources.storage}\nreturn { makeId, loadPrefs, savePrefs, loadThreads, saveThreads, loadActiveMap, saveActiveMap, loadStash, saveStash, createThread, deriveThreadTitle, threadScopeKey };`)({
+    getItem: (k: string) => storageData.has(k) ? storageData.get(k)! : null,
+    setItem: (k: string, v: string) => { storageData.set(k, v); },
+    removeItem: (k: string) => { storageData.delete(k); },
+  });
+  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, encodeFifoCommand };`)();
+  const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
+
+  const mainValues = {
+    ...values,
+    ...providers, ...commands, ...scroll, ...minimap, ...voice, ...artifacts, ...storageApi, ...session,
+    bridgeArgv: bridge.bridgeArgv,
+  };
+  const Chat = new Function(...Object.keys(mainValues), `${sources.main}\nreturn Chat;`)(...Object.values(mainValues));
+  const chat = new Chat();
+  const cx: any = {
+    focus_handle: () => ({ focus() {} }),
+    notify() { notifyCount++; },
+    spawn(fn: (cx: unknown) => unknown) {
+      const result = fn(cx);
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        tasks.push((result as Promise<unknown>).catch(err => { errors.push(err); }));
+      }
+      return result;
+    },
+    timer: {
+      every(ms: number, fn: (cx: unknown) => void) { everyTimers.push({ ms, fn }); },
+      after(ms: number, fn: (cx: unknown) => void) { afterTimers.push({ ms, fn }); },
+    },
+    stop_propagation() {},
+    write_to_clipboard() {},
+  };
+  chat.init({}, cx);
+  const tick = async () => { for (let i = 0; i < 4; i++) await new Promise<void>(res => setTimeout(res, 0)); };
+  const stream = (argvPrefix = "python3") => {
+    const found = [...streams.values()].find(s => s.cmd === argvPrefix);
+    return found;
+  };
+  const pushStreamEvent = (s: any, event: any) => {
+    if (!s) throw new Error("no stream");
+    if (event.kind === "exit") { s.push(event); s.end(); }
+    else s.push(event);
+  };
+  const pushBridge = (s: any, msg: any) => pushStreamEvent(s, { kind: "stdout", line: JSON.stringify(msg) });
+  const pushCommand = (cmd: string) => {
+    if (commandWaiters.length) commandWaiters.shift()!(cmd);
+    else commandQueue.push(cmd);
+  };
+  const runAfterTimers = () => { const list = afterTimers.splice(0); for (const t of list) t.fn(cx); };
+  const runEveryTimers = () => { for (const t of everyTimers) t.fn(cx); };
+  return {
+    chat, cx, state, files, storageData, sharedStore, calls, fifoWrites, execCalls, notifications,
+    streamStops, tasks, errors, streams, stream, pushStreamEvent, pushBridge, pushCommand,
+    runAfterTimers, runEveryTimers, tick, cxNotify: () => notifyCount,
+    failFifo(fn: typeof fifoFailure) { fifoFailure = fn; },
+    render: () => chat.render(cx),
+    get lastStream() { return [...streams.values()].at(-1); },
+  };
+}
+
+const launch = {
+  id: "launch-1", provider: "claude", cwd: "/repo", machine: null,
+  model: "", effort: "high", permissionMode: "acceptEdits", prompt: "Fix the bug",
+  attachments: [], at: Date.now(),
+};
+const claudeAssistant = (text: string) => ({
+  t: "agent",
+  msg: { type: "assistant", session_id: "sess-1", message: { id: "m1", model: "claude-test", content: [{ type: "text", text }] } },
+});
+
+test("launching chat streams a turn, publishes the sidebar agent, and focus/close drive the thread", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch } });
+  h.pushCommand("launch");
+  await h.tick();
+
+  const thread = h.chat.threads[0];
+  expect(thread).toBeDefined();
+  expect(thread.title).toBe("Fix the bug");
+  expect(h.calls).toContainEqual(["tab.rename", { id: "t2", name: "Fix the bug" }]);
+  expect(h.chat.sessions.has(thread.id)).toBe(true);
+  expect((h.sharedStore.get("chat.agents") as any[])[0]).toMatchObject({
+    chat: true, threadId: thread.id, tab: "t2", title: "Fix the bug", status: "working", focused: true,
+  });
+
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/herdr-chat-test/in.fifo" });
+  await h.tick();
+  expect(h.fifoWrites.at(-1)).toMatchObject({
+    path: "/tmp/herdr-chat-test/in.fifo",
+    command: { cmd: "user", text: "Fix the bug" },
+  });
+
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.pushBridge(s, claudeAssistant("Here is the fix."));
+  await h.tick();
+  expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "Here is the fix.", streaming: true });
+
+  // While Chat is shown, a finished turn is seen immediately and returns to idle.
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  expect(thread.messages.at(-1)).toMatchObject({ streaming: false });
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("idle");
+
+  // With Chat hidden, completion marks the thread done until the agent is focused.
+  h.state.layout.children[0].active = "main";
+  h.chat.replyTo = null;
+  h.chat.draft = "Second";
+  h.chat.input.set_value("Second");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  const s2 = h.lastStream!;
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "user", text: "Second" });
+  h.pushBridge(s2, { t: "turn", status: "started" });
+  h.pushBridge(s2, { t: "turn", status: "completed" });
+  await h.tick();
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("done");
+  expect((h.sharedStore.get("chat.agents") as any[])[0].focused).toBe(false);
+
+  h.sharedStore.set("chat.focusAgent", { threadId: thread.id, tabId: "t2", spaceId: "s1", at: 1 });
+  h.pushCommand("focusAgent");
+  await h.tick();
+  expect(h.sharedStore.get("chat.focusAgent")).toBeNull();
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("idle");
+
+  h.sharedStore.set("chat.closeAgent", { threadId: thread.id, tabId: "t2", spaceId: "s1", at: 2 });
+  h.pushCommand("closeAgent");
+  await h.tick();
+  expect(h.chat.threads).toHaveLength(0);
+  expect(h.chat.sessions.size).toBe(0);
+  expect(h.calls).toContainEqual(["tab.close", { id: "t2" }]);
+  expect(h.sharedStore.get("chat.agents")).toEqual([]);
+});
+
+test("a prompt queued before bridge ready is written once ready, and a prompt while running queues until completion", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  expect(h.fifoWrites).toHaveLength(0);
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  expect(h.fifoWrites).toHaveLength(1);
+  expect(h.fifoWrites[0].command).toMatchObject({ cmd: "user", text: "Fix the bug" });
+
+  // Mid-turn prompt is queued in the thread, then sent when the turn completes.
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.chat.draft = "Also add tests";
+  h.chat.input.set_value("Also add tests");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  expect(h.chat.threads[0].messages.at(-1)).toMatchObject({ role: "user", text: "Also add tests", queued: true });
+  expect(h.fifoWrites).toHaveLength(1);
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  expect(h.fifoWrites).toHaveLength(2);
+  expect(h.fifoWrites[1].command).toMatchObject({ cmd: "user", text: "Also add tests" });
+  expect(h.chat.threads[0].messages.find(m => m.text === "Also add tests")).toMatchObject({ queued: false });
+
+  // A queued message can be removed before it is sent.
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.chat.draft = "Never mind";
+  h.chat.input.set_value("Never mind");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  const queued = h.chat.threads[0].messages.find(m => m.text === "Never mind");
+  expect(queued?.queued).toBe(true);
+  h.chat.removeQueuedMessage(h.chat.threads[0], queued.id, h.cx);
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  expect(h.fifoWrites).toHaveLength(2);
+  expect(h.chat.threads[0].messages.some(m => m.text === "Never mind")).toBe(false);
+});
+
+test("approvals and questions block the chat agent and answer through the FIFO", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.pushBridge(s, {
+    t: "prompt", id: "p1",
+    prompt: { kind: "approval", requestId: "r1", requestKind: "command", toolName: "Bash", detail: "rm -rf build", input: { command: "rm -rf build" }, suggestions: [] },
+  });
+  await h.tick();
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("blocked");
+  expect(h.chat.activePrompt(h.chat.threads[0])).toMatchObject({ kind: "approval", detail: "rm -rf build" });
+  // Pressing 1 approves the request.
+  h.chat.inputFocused = false;
+  h.chat.onKeyDown({ key: "1", modifiers: {} }, h.cx);
+  await h.tick();
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({
+    cmd: "respond", id: "p1", response: { decision: "accept" },
+  });
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("working");
+});
+
+test("a cleaned-up FIFO ends the session without a Python traceback and the next send starts fresh", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/gone/in.fifo" });
+  await h.tick();
+  expect(h.fifoWrites).toHaveLength(1);
+  // Finish the first turn so the next send writes the FIFO immediately.
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  expect(h.fifoWrites).toHaveLength(1);
+  expect(h.chat.sessions.get(h.chat.threads[0].id).running).toBe(false);
+
+  // The bridge cleaned up its FIFO before the next prompt: exit code 2 is a clean ended-session signal.
+  h.failFifo(() => ({ code: 2, stdout: "", stderr: "Chat session ended" }));
+  h.chat.draft = "Retry";
+  h.chat.input.set_value("Retry");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  // The stream reports the provider's own fatal error; no traceback reaches the turn.
+  h.pushBridge(s, { t: "fatal", message: "Failed to start claude: not found" });
+  await h.tick();
+  const lastAssistant = h.chat.threads[0].messages.at(-1);
+  expect(lastAssistant.error).toBe("Failed to start claude: not found");
+  expect(lastAssistant.error).not.toContain("Traceback");
+  expect(h.chat.sessions.size).toBe(0);
+  // The next send starts a brand new bridge session.
+  h.failFifo(() => null);
+  h.chat.draft = "Again";
+  h.chat.input.set_value("Again");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  expect(h.chat.sessions.size).toBe(1);
+  expect(h.streams.size).toBe(2);
+});
+
+test("an untrusted folder blocks on the trust prompt, records trust, and then sends the pending prompt", async () => {
+  const h = harness({
+    files: {},
+    spaces: [{
+      id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+      tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+    }],
+  });
+  h.chat.draft = "Fix the bug";
+  h.chat.input.set_value("Fix the bug");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  let thread = h.chat.threads[0];
+  expect(thread).toBeDefined();
+  expect(h.chat.sessions.size).toBe(0);
+  expect(h.chat.trustPrompts.get(thread.id)).toMatchObject({ kind: "trust" });
+  expect(h.chat.sessions.size).toBe(0);
+  expect(h.sharedStore.get("chat.agents")).toEqual([]);
+
+  h.chat.respondToPrompt(h.cx, h.chat.trustPrompts.get(thread.id), { type: "option", optionIndex: 0 });
+  await h.tick();
+  expect(thread.trusted).toBe(true);
+  expect(JSON.parse(h.files.get("/home/.claude.json")!)).toMatchObject({
+    projects: { "/repo": { hasTrustDialogAccepted: true } },
+  });
+  expect(h.chat.sessions.size).toBe(1);
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "user", text: "Fix the bug" });
+});
+
+test("stopping a running turn sends interrupt and Esc stops a stuck turn", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  const thread = h.chat.threads[0];
+  h.pushBridge(s, { t: "turn", status: "started" });
+  await h.tick();
+  expect(h.chat.isThreadRunning(thread)).toBe(true);
+  h.chat.stopThread(thread.id, h.cx);
+  await h.tick();
+  expect(h.fifoWrites.at(-1)?.command).toEqual({ cmd: "interrupt" });
+  // While stopping, a second stop does not send another interrupt.
+  h.chat.stopThread(thread.id, h.cx);
+  await h.tick();
+  expect(h.fifoWrites.filter(w => w.command.cmd === "interrupt")).toHaveLength(1);
+  // The bridge confirms interruption.
+  h.pushBridge(s, { t: "turn", status: "interrupted" });
+  await h.tick();
+  expect(thread.messages.at(-1)).toMatchObject({ streaming: false, text: "*Stopped.*" });
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("idle");
+});
+
+test("renaming a thread updates its tab, and forking copies the selected turn into a new thread", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const thread = h.chat.threads[0];
+  h.chat.startThreadRename(thread, h.cx);
+  h.chat.renameInput.set_value("Renamed chat");
+  h.chat.commitThreadRename(h.cx);
+  expect(thread.title).toBe("Renamed chat");
+  expect(h.calls).toContainEqual(["tab.rename", { id: "t2", name: "Renamed chat" }]);
+
+  h.pushBridge(h.lastStream!, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  h.pushBridge(h.lastStream!, claudeAssistant("First reply"));
+  h.pushBridge(h.lastStream!, { t: "turn", status: "completed" });
+  await h.tick();
+  const before = thread.messages.length;
+  h.chat.forkFromMessage(before - 1, h.cx);
+  expect(h.chat.threads).toHaveLength(2);
+  const forked = h.chat.threads[0];
+  expect(forked.title).toBe("Renamed chat (fork)");
+  expect(forked.messages.at(-2)).toMatchObject({ role: "assistant", text: "First reply", streaming: false });
+  expect(forked.messages.at(-1)).toMatchObject({ role: "system", kind: "fork" });
+  expect(h.chat.activeMap["tab:t2"]).toBe(forked.id);
+  // Both threads for the tab are published to the Agents sidebar.
+  h.render();
+  expect((h.sharedStore.get("chat.agents") as any[]).length).toBe(2);
+});
+
+test("pinning a chat agent publishes the pinned flag and survives persistence", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const thread = h.chat.threads[0];
+  expect((h.sharedStore.get("chat.agents") as any[])[0].pinned).toBe(false);
+  h.sharedStore.set("chat.pinAgent", { threadId: thread.id, pinned: true });
+  h.pushCommand("pinAgent");
+  await h.tick();
+  expect(thread.pinned).toBe(true);
+  expect((h.sharedStore.get("chat.agents") as any[])[0].pinned).toBe(true);
+  const saved = JSON.parse(h.storageData.get("chat.threads.v1")!);
+  expect(saved[0].pinned).toBe(true);
+
+  h.sharedStore.set("chat.pinAgent", { threadId: thread.id, pinned: false });
+  h.pushCommand("pinAgent");
+  await h.tick();
+  expect((h.sharedStore.get("chat.agents") as any[])[0].pinned).toBe(false);
+});
+
+test("closing a chat tab from outside ends its bridge session and removes the thread", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [
+      { id: "t1", name: "terminal", named: true, active: false, settled: false },
+      { id: "t2", name: "2", named: false, active: true, settled: false },
+    ],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  const oldThreadId = h.chat.threads[0].id;
+  expect(h.chat.threads).toHaveLength(1);
+  expect(h.chat.sessions.size).toBe(1);
+
+  // The tab bar / tab menu removes the last chat tab; the terminal tab stays.
+  h.state.spaces[0].tabs = [{ id: "t1", name: "terminal", named: true, active: true, settled: false }];
+  h.render();
+  expect(h.chat.threads.some(t => t.id === oldThreadId)).toBe(false);
+  expect(h.chat.sessions.size).toBe(0);
+  expect(h.streamStops).toContain(s.id);
+  expect(h.sharedStore.get("chat.agents")).toEqual([]);
+});
+
+test("changing model or permission restarts an idle Claude session so the next turn uses the new settings", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  const thread = h.chat.threads[0];
+  expect(h.chat.sessions.size).toBe(1);
+
+  // Claude takes effort at launch: an idle change stops the old bridge.
+  h.chat.selectModel("claude", thread.model, "max", h.cx);
+  await h.tick();
+  expect(thread.effort).toBe("max");
+  expect(h.chat.sessions.size).toBe(0);
+  expect(h.streamStops).toContain(s.id);
+
+  h.chat.draft = "Next";
+  h.chat.input.set_value("Next");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  const nextStream = h.lastStream!;
+  expect(nextStream.args).toContain("max");
+
+  // A running Claude session receives permission changes via set_permission_mode.
+  h.pushBridge(nextStream, { t: "ready", fifo: "/tmp/fifo2" });
+  await h.tick();
+  h.pushBridge(nextStream, { t: "turn", status: "started" });
+  h.chat.selectPermissionMode("plan", h.cx);
+  await h.tick();
+  expect(h.fifoWrites.at(-1)?.command).toEqual({ cmd: "set_permission_mode", mode: "plan" });
+});
+
+
+test("/fork forks a new thread from the latest completed response", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  h.chat.runBuiltinCommand("fork", h.cx);
+  expect(h.chat.threads).toHaveLength(1);
+  expect(h.notifications.at(-1)).toMatchObject({ title: "Nothing to fork" });
+
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.pushBridge(s, claudeAssistant("Finished answer"));
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  h.chat.runBuiltinCommand("fork", h.cx);
+  expect(h.chat.threads).toHaveLength(2);
+  const forked = h.chat.threads[0];
+  expect(forked.title).toContain("(fork)");
+  expect(forked.messages.some(m => m.text === "Finished answer")).toBe(true);
+});
+
+test("deleting every tab while Chat is open keeps the conversation and reattaches it to the next tab", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  h.pushBridge(s, claudeAssistant("Keep me"));
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  const keptId = h.chat.threads[0].id;
+
+  // The last tab (and its space) is closed: Chat keeps the thread in the workspace.
+  h.state.spaces = [];
+  let tree = h.render();
+  expect(findById(tree, "chat-root")).not.toBeNull();
+  expect(findById(tree, "chat-composer-wrap")).not.toBeNull();
+  expect(h.chat.threads).toHaveLength(1);
+  const kept = h.chat.threads[0];
+  expect(kept.id).toBe(keptId);
+  expect(kept.messages.some(m => m.text === "Keep me")).toBe(true);
+  expect(kept.scopeKey).toBe("space:__global__");
+  expect(kept.tabId).toBeNull();
+  // The bridge session is kept so a running turn can finish.
+  expect(h.chat.sessions.size).toBe(1);
+  // The timeline is rendered with the kept thread rather than an empty state.
+  expect(findById(tree, `row-${kept.messages.at(-1).id}`)).not.toBeNull();
+
+  // A new tab picks the carried conversation back up.
+  h.state.spaces = [{
+    id: "s2", name: "next", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t3", name: "3", named: false, active: true, settled: false }],
+  }];
+  h.render();
+  expect(kept.scopeKey).toBe("tab:t3");
+  expect(kept.tabId).toBe("t3");
+  expect(kept.agentVisible).toBe(true);
+  expect(kept.carried).toBe(false);
+  expect(h.chat.activeMap["tab:t3"]).toBe(kept.id);
+  expect((h.sharedStore.get("chat.agents") as any[])?.some(a => a.threadId === kept.id)).toBe(true);
+});

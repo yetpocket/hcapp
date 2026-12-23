@@ -155,7 +155,7 @@ export class SpaceList {
   // currently working. Non-agent command tabs stay in the top tab bar rather
   // than cluttering the Spaces sidebar. Read once by the caller (spaces() and
   // panes() each copy a list).
-  busyTabs(space, ps, list) {
+  busyTabs(space, ps, list, chatList = []) {
     const tabIds = new Set((space.tabs ?? []).map((c) => c.id));
     const paneById = new Map();
     const cwdByTab = new Map();
@@ -183,6 +183,12 @@ export class SpaceList {
         busy.set(a.tab, { agent: true, name, program: a.program, cwd });
       }
     }
+    for (const a of Array.isArray(chatList) ? chatList : []) {
+      if (!a || !a.chat || a.space !== space.id || a.status !== "working" || !tabIds.has(a.tab)) continue;
+      const prog = a.program?.name;
+      const name = a.title || a.tab_name || prog || "Chat";
+      busy.set(a.tab, { agent: true, name, program: a.program, cwd: a.cwd || space.folder || "", chat: a });
+    }
     const rows = [];
     for (const tab of space.tabs ?? []) {
       if (tab.settled) continue;
@@ -190,7 +196,7 @@ export class SpaceList {
       if (!work) continue;
       const prog = work.program?.name;
       const name = tab.named && tab.name && tab.name !== prog ? tab.name : work.name;
-      rows.push({ id: tab.id, name, program: work.program, agent: work.agent, cwd: work.cwd });
+      rows.push({ id: tab.id, name, program: work.program, agent: work.agent, cwd: work.cwd, chat: work.chat ?? null });
     }
     return rows;
   }
@@ -501,10 +507,10 @@ export class SpaceList {
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     // A space's busy tabs sit under it, and take the space's place in the scroll
     // count, so the open space is still revealed with them open or folded.
-    const ps = panes(), list = agents();
+    const ps = panes(), list = agents(), chatList = shared("chat.agents");
     const { locations } = spaceLocations(sp, ps);
     const cwdBySpace = new Map(sp.map((s, i) => [s.id, locations[i].cwd ?? s.folder ?? ""]));
-    const allBusy = new Map(rows.map((r) => [r.w.id, collapsed ? [] : this.busyTabs(r.w, ps, list)]));
+    const allBusy = new Map(rows.map((r) => [r.w.id, collapsed ? [] : this.busyTabs(r.w, ps, list, chatList)]));
     const shownBusy = new Map(rows.map((r) => [r.w.id, this.tabsFolded(r.w.id) ? [] : allBusy.get(r.w.id)]));
     const draw = (indented) => (r) => {
       const fill = markFill(t, colors[r.w.id]);
@@ -631,10 +637,34 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
+  focusSpaceTab(tab) {
+    const a = tab.chat;
+    if (shared("external.preview")) setShared("external.preview", null);
+    if (a) {
+      setShared("chat.focusAgent", {
+        threadId: a.threadId,
+        scopeKey: a.scopeKey,
+        tabId: a.tab,
+        spaceId: a.space,
+        at: Date.now(),
+      });
+      if (a.space && spaces().some(s => s.id === a.space)) run("space.select", { id: a.space });
+      run("tab.select", { id: tab.id });
+      run("layout.select", { stack: "work-mode", child: "chat" });
+      setShared("work.mode", "chat");
+      run("chat.focusAgent");
+      return;
+    }
+    run("layout.select", { stack: "work-mode", child: "main" });
+    setShared("work.mode", "main");
+    run("tab.select", { id: tab.id });
+  }
+
   // One of a space's busy tabs, under its row: the program's icon, its name, a
   // spinner for an agent (a dot for a command), and its current path. Click goes
   // to it; the arrow folds it away with the rest of the space's tabs.
-  tabRow({ id, name, program, agent, cwd }, t, machine = null, indented = false, tree = false) {
+  tabRow(tab, t, machine = null, indented = false, tree = false) {
+    const { id, name, program, agent, cwd } = tab;
     const pic = program?.icon
       ? (program.tint ? svg(program.icon).size(12).flex_none().text_color(t.muted) : image(program.icon).size(12).flex_none())
       : null;
@@ -657,7 +687,7 @@ export class SpaceList {
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .cursor_pointer()
       .tooltip(pathText ? `${name}\n${cwd || pathText}` : name)
-      .on_click(() => { if (shared("external.preview")) { setShared("external.preview", null); run("layout.select", { stack: "work-mode", child: "main" }); } run("tab.select", { id }); })
+      .on_click(() => this.focusSpaceTab(tab))
       .child(
         h_flex()
           .gap(6)

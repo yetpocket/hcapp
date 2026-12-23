@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, shared, setShared } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -27,6 +27,15 @@ function items(p, git) {
   switch (p.tab) {
     case "agent": {
       // An agent row's own menu: the pin every client shares.
+      if (tg.chat) {
+        const list = typeof shared === "function" ? shared("chat.agents") : null;
+        const a = Array.isArray(list) ? list.find(x => x && x.chat && x.threadId === tg.threadId) : null;
+        if (!a) return [];
+        const pinned = Boolean(a.pinned ?? tg.pinned);
+        return [
+          [pinned ? "Unpin" : "Pin to the top", "chat.pinAgent", { threadId: a.threadId, pinned: !pinned }],
+        ];
+      }
       const term = terminals().find((t) => t.address === tg.terminal);
       if (!term) return [];
       const pinned = Boolean(term.labels?.["herdr.pinned"]);
@@ -90,7 +99,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : command === "terminal.pin" ? "pin" : "terminal";
+  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : command === "terminal.pin" || command === "chat.pinAgent" ? "pin" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -170,7 +179,10 @@ export default class Menu extends View {
     if (!it) return;
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
-    else run(it[1], it[2]);
+    else if (it[1] === "chat.pinAgent") {
+      if (typeof setShared === "function") setShared("chat.pinAgent", it[2]);
+      run(it[1]);
+    } else run(it[1], it[2]);
   }
 
   render(cx) {
