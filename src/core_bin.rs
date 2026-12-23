@@ -113,12 +113,18 @@ fn pathext_names(pathext: &str) -> Vec<String> {
 /// Finder and Dock launches don't inherit the person's shell PATH.
 #[cfg(target_os = "macos")]
 pub fn fill_path() {
-    if std::os::unix::process::parent_id() != 1 {
-        return;
-    }
     let home = crate::mods::home();
     let current = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(path) = merged_path(login_shell_path().as_deref(), &usual_dirs(&home)[..3], &current) {
+    let login = login_shell_path();
+    let usual = &usual_dirs(&home)[..3];
+    // A launcher started us with a minimal PATH; a terminal has its own order,
+    // so keep that first and only add the folders it was missing.
+    let path = if std::os::unix::process::parent_id() == 1 {
+        merged_path(login.as_deref(), usual, &current)
+    } else {
+        merged_path_after(&current, login.as_deref(), usual)
+    };
+    if let Some(path) = path {
         // SAFETY: called at startup, before other threads read the environment.
         unsafe { std::env::set_var("PATH", path) };
     }
@@ -129,8 +135,24 @@ fn merged_path(login: Option<&std::ffi::OsStr>, usual: &[PathBuf], current: &std
     let mut dirs: Vec<PathBuf> = login.map(|path| dirs_on(path).collect()).unwrap_or_default();
     dirs.extend_from_slice(usual);
     dirs.extend(dirs_on(current));
+    dedup_paths(dirs)
+}
+
+/// The current PATH unchanged, then the login shell's and usual folders it lacks.
+#[cfg(any(target_os = "macos", test))]
+fn merged_path_after(current: &std::ffi::OsStr, login: Option<&std::ffi::OsStr>, usual: &[PathBuf]) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = dirs_on(current).collect();
+    if let Some(login) = login {
+        dirs.extend(dirs_on(login));
+    }
+    dirs.extend_from_slice(usual);
+    dedup_paths(dirs)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn dedup_paths(dirs: Vec<PathBuf>) -> Option<std::ffi::OsString> {
     let mut seen = std::collections::HashSet::new();
-    dirs.retain(|dir| seen.insert(dir.clone()));
+    let dirs: Vec<PathBuf> = dirs.into_iter().filter(|dir| seen.insert(dir.clone())).collect();
     std::env::join_paths(dirs).ok()
 }
 
@@ -208,24 +230,31 @@ fn usual_dirs(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn login_shell_path_args(shell: &str) -> [&'static str; 2] {
+fn login_shell_path_args(shell: &str, interactive: bool) -> [&'static str; 2] {
     let name = Path::new(shell).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let flag = if interactive { "-lic" } else { "-lc" };
     if name == "fish" {
         // In fish, "$PATH" expands as a space-separated list; join with ":" for split_paths.
-        ["-lc", "printf 'herdr-path[%s]herdr-path' (string join : $PATH)"]
+        [flag, "printf 'herdr-path[%s]herdr-path' (string join : $PATH)"]
     } else {
-        ["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""]
+        [flag, "printf 'herdr-path[%s]herdr-path' \"$PATH\""]
     }
 }
 
 /// The PATH the person's login shell sets up, or None if it doesn't answer quickly.
+/// Interactive first: tools such as nvm only add node's bin folder for an
+/// interactive shell, which is where CLIs like `claude` live.
 fn login_shell_path() -> Option<std::ffi::OsString> {
     if cfg!(windows) {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = crate::spawn::detached_command(&shell)
-        .args(login_shell_path_args(&shell))
+    probe_login_shell(&shell, true).or_else(|| probe_login_shell(&shell, false))
+}
+
+fn probe_login_shell(shell: &str, interactive: bool) -> Option<std::ffi::OsString> {
+    let mut child = crate::spawn::detached_command(shell)
+        .args(login_shell_path_args(shell, interactive))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -385,9 +414,11 @@ mod tests {
 
     #[test]
     fn fish_login_shell_path_joins_with_colons() {
-        assert!(login_shell_path_args("/opt/homebrew/bin/fish")[1].contains("string join : $PATH"));
-        assert!(login_shell_path_args("/bin/zsh")[1].contains("\"$PATH\""));
-        assert!(login_shell_path_args("/bin/bash")[1].contains("\"$PATH\""));
+        assert!(login_shell_path_args("/opt/homebrew/bin/fish", true)[1].contains("string join : $PATH"));
+        assert_eq!(login_shell_path_args("/opt/homebrew/bin/fish", true)[0], "-lic");
+        assert_eq!(login_shell_path_args("/bin/zsh", false)[0], "-lc");
+        assert!(login_shell_path_args("/bin/zsh", true)[1].contains("\"$PATH\""));
+        assert!(login_shell_path_args("/bin/bash", true)[1].contains("\"$PATH\""));
     }
 
     #[test]
@@ -454,6 +485,8 @@ mod tests {
         assert_eq!(std::env::split_paths(&merged).collect::<Vec<_>>(), ["/custom/bin", "/opt/homebrew/bin", "/usr/bin", "/home/test/.local/bin", "/bin"].map(PathBuf::from));
         let fallback = merged_path(None, &usual, &current).unwrap();
         assert_eq!(std::env::split_paths(&fallback).collect::<Vec<_>>(), ["/home/test/.local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+        let after = merged_path_after(&current, Some(&login), &usual).unwrap();
+        assert_eq!(std::env::split_paths(&after).collect::<Vec<_>>(), ["/usr/bin", "/bin", "/custom/bin", "/opt/homebrew/bin", "/home/test/.local/bin"].map(PathBuf::from));
     }
 
     #[cfg(unix)]
