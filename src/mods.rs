@@ -2067,16 +2067,73 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
     (copy, policy)
 }
 
+// An overlay's `overlay` prop is its per-open handle (o1, o2, ...), not part
+// of the view's identity: hashing it would give every open of the same dialog
+// a fresh localStorage file, losing its recents and drafts.
+fn stable_props(props: &Value) -> Value {
+    match props {
+        Value::Object(map) if map.contains_key("overlay") => {
+            let mut stable = map.clone();
+            stable.remove("overlay");
+            Value::Object(stable)
+        }
+        other => other.clone(),
+    }
+}
+
+fn store_file_name(props: &Value) -> String {
+    if props.is_null() {
+        return "store.json".to_owned();
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    props.to_string().hash(&mut h);
+    format!("store-{:016x}.json", h.finish())
+}
+
+// Before `overlay` was left out of the store key, every open of an overlay
+// wrote its own store file keyed by its per-open id (o1, o2, ...). Recover the
+// newest one so existing recent lists and drafts survive the fix.
+fn legacy_overlay_store(dir: &Path, props: &Value) -> Option<PathBuf> {
+    let Value::Object(map) = props else { return None };
+    if !map.contains_key("overlay") {
+        return None;
+    }
+    let files: std::collections::HashSet<String> = std::fs::read_dir(dir).ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("store-") && name.ends_with(".json"))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    let mut probe = map.clone();
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for n in 1..=4096 {
+        probe.insert("overlay".into(), Value::String(format!("o{n}")));
+        let name = store_file_name(&Value::Object(probe.clone()));
+        if !files.contains(&name) {
+            continue;
+        }
+        let path = dir.join(&name);
+        let when = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(newest, _)| when > *newest) {
+            best = Some((when, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 fn mod_store_path(home: &Path, inst: &Instance) -> PathBuf {
-    let file = if inst.props.is_null() {
-        "store.json".to_owned()
-    } else {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        inst.props.to_string().hash(&mut h);
-        format!("store-{:016x}.json", h.finish())
-    };
-    home.join("data").join(&inst.name).join(file)
+    let dir = home.join("data").join(&inst.name);
+    let path = dir.join(store_file_name(&stable_props(&inst.props)));
+    if !path.exists()
+        && let Some(legacy) = legacy_overlay_store(&dir, &inst.props)
+    {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::copy(&legacy, &path);
+    }
+    path
 }
 
 pub fn handle_link(
@@ -2936,6 +2993,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("main.json")).unwrap(), shipped);
         assert_eq!(std::fs::read_to_string(path).unwrap(), oversized_copy);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overlay_stores_ignore_the_per_open_id_and_recover_legacy_data() {
+        let root = std::env::temp_dir().join(format!("herdr-overlay-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data/sheet-side");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = Instance { name: "sheet-side".into(), props: json!({"dialog": "new-agent", "overlay": "o1"}) };
+        let second = Instance { name: "sheet-side".into(), props: json!({"dialog": "new-agent", "overlay": "o9"}) };
+        let other = Instance { name: "sheet-side".into(), props: json!({"dialog": "new-space", "overlay": "o2"}) };
+        let stable = mod_store_path(&root, &first);
+        assert_eq!(stable, mod_store_path(&root, &second));
+        assert_ne!(stable, mod_store_path(&root, &other));
+        assert_eq!(
+            mod_store_path(&root, &Instance { name: "sheet-side".into(), props: Value::Null }),
+            dir.join("store.json")
+        );
+
+        // A store written before the fix (hashed with its per-open id) is carried over.
+        let legacy = dir.join(store_file_name(&json!({"dialog": "new-agent", "overlay": "o7"})));
+        std::fs::write(&legacy, r#"{"new-agent.recents":"[]"}"#).unwrap();
+        assert_eq!(mod_store_path(&root, &first), stable);
+        assert_eq!(std::fs::read_to_string(&stable).unwrap(), r#"{"new-agent.recents":"[]"}"#);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
