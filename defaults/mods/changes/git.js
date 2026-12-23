@@ -337,7 +337,7 @@ export async function loadRepoSummary(root, on, knownDirty = null) {
   return { root, name, branch, upstream, ahead, behind, dirty };
 }
 
-// Discovers Git repositories under `cwd` (current repo + up to 2 nested levels) and other open space folders.
+// Discovers Git repositories under `cwd` (current repo + up to 2 nested levels) and any explicit extra folders.
 export async function discoverRepositories(cwd, on, extraFolders = []) {
   const roots = new Set();
   const ordered = [];

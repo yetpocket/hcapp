@@ -976,15 +976,15 @@ export default class Changes extends View {
     const { cwd, on } = location();
     if (!cwd || !context || context.reposLoading) return;
     context.reposLoading = true;
-    const extraFolders = (spaces() ?? [])
-      .filter((s) => (s.machine ?? null) === on && s.folder && s.folder !== cwd)
-      .map((s) => s.folder);
 
     cx.spawn(async (cx) => {
       try {
-        const roots = await discoverRepositories(cwd, on, extraFolders);
+        const roots = await discoverRepositories(cwd, on, []);
         if (!this.current(context)) return;
-        if (this.root && !roots.includes(this.root)) roots.unshift(this.root);
+        if (this.root && !roots.some((r) => sameRoot(r, this.root, on))) roots.unshift(this.root);
+        for (const visible of this.visibleRepos) {
+          if (visible && !roots.some((r) => sameRoot(r, visible, on))) roots.push(visible);
+        }
         const summaries = await Promise.all(
           roots.map((r) => loadRepoSummary(r, on, sameRoot(r, this.root, on) ? this.files.length : null).catch(() => null)),
         );

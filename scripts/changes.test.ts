@@ -298,7 +298,7 @@ async function panel(
   reads: Record<string, Answer<{ text: string }>[]> = {},
   both = false,
   startDelay = 50,
-  extra: { hasHead?: boolean; diff?: Record<string, string>; lastCommitMsg?: string; centerDiffLayout?: boolean; openDiffTab?: string; initialShared?: Record<string, unknown>; machine?: string | null; cwd?: string } = {},
+  extra: { hasHead?: boolean; diff?: Record<string, string>; lastCommitMsg?: string; centerDiffLayout?: boolean; openDiffTab?: string; initialShared?: Record<string, unknown>; machine?: string | null; cwd?: string; otherSpaces?: { folder: string; machine: string | null }[] } = {},
 ) {
   const at = { cwd: extra.cwd ?? "/repo-a", machine: extra.machine ?? null as string | null, active: true };
   const directoryEntries = new Set(["a.txt"]);
@@ -399,7 +399,10 @@ async function panel(
   const layoutMock = () => extra.centerDiffLayout
     ? { root: { id: "work-mode", type: "stack", active: "main", children: [{ id: "main" }, { id: "external-preview" }, { id: "diff" }] } }
     : { root: { id: "standalone", type: "block" } };
-  const spacesMock = () => [{ active: true, folder: at.cwd, machine: at.machine, tabs: extra.openDiffTab ? [{ id: extra.openDiffTab, name: "Changes", active: true }] : [] }];
+  const spacesMock = () => [
+    { active: true, folder: at.cwd, machine: at.machine, tabs: extra.openDiffTab ? [{ id: extra.openDiffTab, name: "Changes", active: true }] : [] },
+    ...(extra.otherSpaces ?? []).map((s) => ({ active: false, folder: s.folder, machine: s.machine, tabs: [] })),
+  ];
   const panesMock = () => extra.openDiffTab
     ? [{ pane: "p-diff", terminal: null, mod: "changes", tab: extra.openDiffTab, title: "changes", name: "Changes", focused: true, zoomed: false }]
     : [];
@@ -1242,4 +1245,16 @@ test("Secondary repository snapshot failures report the git stderr detail", asyn
   const secondary = h.view.visibleSources().find((s: any) => s.root === "/repo-b");
   expect(secondary?.error).toContain("bad object HEAD");
 });
+
+test("Repository discovery stays scoped to the active space and excludes other open spaces", async () => {
+  const h = await panel({}, {}, false, 50, {
+    cwd: "/repo-a",
+    machine: null,
+    otherSpaces: [{ folder: "/repo-b", machine: null }],
+  });
+  await settled();
+  await h.wait(50);
+  expect(h.view.repos.map((r: any) => r.root)).toEqual(["/repo-a"]);
+});
+
 
