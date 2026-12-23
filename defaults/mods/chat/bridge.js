@@ -199,6 +199,21 @@ def build_claude_content(text, attachments):
         blocks.insert(0, {"type": "text", "text": txt})
     return blocks
 
+def claude_message_output(msg):
+    typ = msg.get("type")
+    if typ == "stream_event":
+        inner = msg.get("event") or {}
+        return inner.get("type") in ("content_block_start", "content_block_delta", "content_block_stop")
+    if typ == "assistant":
+        content = ((msg.get("message") or {}).get("content") or [])
+        return bool(content)
+    if typ == "user":
+        content = ((msg.get("message") or {}).get("content") or [])
+        return any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    if typ == "result":
+        return bool(str(msg.get("result") or "").strip())
+    return False
+
 class ClaudeBridge:
     def __init__(self, cwd, model, effort, permission_mode, resume_id, cmd_queue, stop_event):
         self.cwd = cwd or os.getcwd()
@@ -215,6 +230,8 @@ class ClaudeBridge:
         self.session_id = self.resume_id
         self.emitted_session_id = self.resume_id
         self.stderr_tail = []
+        self.turn_output = False
+        self.interrupted = False
 
     def send(self, obj):
         with self.write_lock:
@@ -272,6 +289,7 @@ class ClaudeBridge:
             pass
 
     def handle_control_request(self, msg):
+        self.turn_output = True
         request_id = msg.get("request_id")
         req = msg.get("request") or {}
         subtype = req.get("subtype")
@@ -367,11 +385,17 @@ class ClaudeBridge:
                     continue
                 if typ == "control_response":
                     continue
+                if claude_message_output(msg):
+                    self.turn_output = True
                 emit({"t": "agent", "provider": "claude", "msg": msg})
                 if typ == "result":
                     failed = bool(msg.get("is_error")) or msg.get("subtype") in ("error_during_execution", "error_max_turns")
+                    status = "failed" if failed else "completed"
                     error = None
-                    if failed:
+                    if self.interrupted:
+                        status = "interrupted"
+                        failed = False
+                    elif failed:
                         errors = msg.get("errors")
                         if isinstance(errors, list) and errors:
                             error = "\n".join(str(x) for x in errors)
@@ -379,7 +403,19 @@ class ClaudeBridge:
                             error = msg.get("result").strip()
                         else:
                             error = "Provider returned error (%s)" % (msg.get("subtype") or "error")
-                    emit({"t": "turn", "status": "failed" if failed else "completed", "error": error})
+                    elif not self.turn_output:
+                        # A success result with nothing said: never leave the turn
+                        # blank. Name what the provider reported, and any stderr.
+                        status = "failed"
+                        detail = "Provider returned no reply (subtype=%s, turns=%s)" % (
+                            msg.get("subtype") or "success",
+                            msg.get("num_turns") if msg.get("num_turns") is not None else "?",
+                        )
+                        tail = "\n".join(self.stderr_tail[-3:]).strip()
+                        error = detail + ("\n" + tail if tail else " (no provider output on stderr)")
+                    self.turn_output = False
+                    self.interrupted = False
+                    emit({"t": "turn", "status": status, "error": error})
         except Exception as exc:
             emit({"t": "error", "message": str(exc)})
 
@@ -397,6 +433,7 @@ class ClaudeBridge:
             self.send(message)
             return True
         if name == "interrupt":
+            self.interrupted = True
             self.control_request({"subtype": "interrupt"})
             return True
         if name == "set_model":

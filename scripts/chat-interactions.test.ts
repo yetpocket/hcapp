@@ -750,3 +750,23 @@ test("deleting every tab while Chat is open keeps the conversation and reattache
   expect(h.chat.activeMap["tab:t3"]).toBe(kept.id);
   expect((h.sharedStore.get("chat.agents") as any[])?.some(a => a.threadId === kept.id)).toBe(true);
 });
+
+
+test("a completed turn with no reply shows an explicit error instead of a blank message", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  const last = h.chat.threads[0].messages.at(-1);
+  expect(last).toMatchObject({ role: "assistant", text: "", streaming: false });
+  expect(last.error).toBe("The agent finished its turn without a reply.");
+  expect(h.chat.threads[0].bannerError).toBe(last.error);
+});

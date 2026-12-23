@@ -819,6 +819,10 @@ export default class Chat extends View {
         am.error = st.error;
         thread.bannerError = st.error;
       }
+      if (status === "completed" && !am.text && !am.error && !am.proposedPlan) {
+        am.error = "The agent finished its turn without a reply.";
+        thread.bannerError = am.error;
+      }
     }
     session.assistantMsg = null;
     session.turnState = null;

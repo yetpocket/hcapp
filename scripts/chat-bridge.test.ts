@@ -203,3 +203,28 @@ print("has_nvm:", str(any(p in os.environ["PATH"] for p in extra)).lower())
   expect(stdout).toContain(`has_nvm: ${hasNvm}`);
   expect(stdout).not.toContain("Traceback");
 });
+
+
+test("a Claude success result with no reply is reported as an error with stderr context", async () => {
+  const bin = await fakeBin("claude", `#!/usr/bin/env python3
+import sys, json
+sys.stderr.write("api key helper failed\\n")
+sys.stderr.flush()
+for line in sys.stdin:
+    if not line.strip(): continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    if msg.get("type") == "user":
+        sys.stdout.write(json.dumps({"type":"result","subtype":"success","session_id":"sess-empty","result":"","num_turns":1,"duration_ms":12})+"\\n")
+        sys.stdout.flush()
+`);
+  const events = await runBridge("claude", bin, (ev, fifo) => {
+    if (ev.t === "ready") send(fifo, { cmd: "user", text: "hi", attachments: [] });
+    if (ev.t === "turn" && ev.status === "failed") send(fifo, { cmd: "stop" });
+  });
+  const turn = events.find(e => e.t === "turn");
+  expect(turn.status).toBe("failed");
+  expect(turn.error).toContain("Provider returned no reply");
+  expect(turn.error).toContain("subtype=success");
+  expect(turn.error).toContain("api key helper failed");
+});
