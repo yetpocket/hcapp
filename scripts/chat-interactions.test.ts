@@ -310,6 +310,7 @@ test("launching chat streams a turn, publishes the sidebar agent, and focus/clos
   await h.tick();
   expect(thread.messages.at(-1)).toMatchObject({ streaming: false });
   expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("idle");
+  expect(h.notifications).toHaveLength(0);
 
   // With Chat hidden, completion marks the thread done until the agent is focused.
   h.state.layout.children[0].active = "main";
@@ -325,6 +326,8 @@ test("launching chat streams a turn, publishes the sidebar agent, and focus/clos
   await h.tick();
   expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("done");
   expect((h.sharedStore.get("chat.agents") as any[])[0].focused).toBe(false);
+  expect(h.notifications).toHaveLength(1);
+  expect(h.notifications[0]).toMatchObject({ title: "Fix the bug finished", action: { name: "chat.focusAgent" } });
 
   h.sharedStore.set("chat.focusAgent", { threadId: thread.id, tabId: "t2", spaceId: "s1", at: 1 });
   h.pushCommand("focusAgent");
@@ -339,6 +342,51 @@ test("launching chat streams a turn, publishes the sidebar agent, and focus/clos
   expect(h.chat.sessions.size).toBe(0);
   expect(h.calls).toContainEqual(["tab.close", { id: "t2" }]);
   expect(h.sharedStore.get("chat.agents")).toEqual([]);
+});
+
+test("a finished turn says so with its reply, and the toast opens the conversation", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch } });
+  h.pushCommand("launch");
+  await h.tick();
+  const thread = h.chat.threads[0];
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.pushBridge(s, claudeAssistant("Fixed the parser."));
+  await h.tick();
+  h.pushBridge(s, { t: "turn", status: "completed" });
+  await h.tick();
+  expect(h.notifications).toHaveLength(0, "seen in Chat: no toast");
+
+  // Chat hidden: the turn's reply arrives as a notification.
+  h.state.layout.children[0].active = "main";
+  h.chat.draft = "Second";
+  h.chat.input.set_value("Second");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  const s2 = h.lastStream!;
+  h.pushBridge(s2, { t: "turn", status: "started" });
+  h.pushBridge(s2, claudeAssistant("Tests pass; nothing else changed."));
+  h.pushBridge(s2, { t: "turn", status: "completed" });
+  await h.tick();
+  expect(h.notifications).toHaveLength(1);
+  expect(h.notifications[0]).toMatchObject({
+    title: "Fix the bug finished",
+    body: "Tests pass; nothing else changed.",
+    level: "info",
+    action: { name: "chat.focusAgent" },
+  });
+  expect(h.chat.lastFinishedThreadId).toBe(thread.id);
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("done");
+
+  // Clicking the toast runs chat.focusAgent with nothing else set: it opens
+  // the conversation that last finished.
+  h.pushCommand("focusAgent");
+  await h.tick();
+  expect(h.calls).toContainEqual(["space.select", { id: "s1" }]);
+  expect(h.calls).toContainEqual(["tab.select", { id: "t2" }]);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("idle");
 });
 
 test("a prompt queued before bridge ready is written once ready, and a prompt while running queues until completion", async () => {

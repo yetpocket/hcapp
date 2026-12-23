@@ -166,6 +166,7 @@ export default class Chat extends View {
     this.sessions = new Map(); // threadId -> structured provider bridge session
     this.trustChecks = new Map(); // `${provider}:${machine}:${cwd}` -> { loading, trusted, path }
     this.lastLaunchId = null;
+    this.lastFinishedThreadId = null;
     this.chatAgentsSig = "";
     this.carriedThreadId = null;
     this.trustPrompts = new Map(); // threadId -> trust folder prompt
@@ -826,6 +827,7 @@ export default class Chat extends View {
     thread.updatedAt = Date.now();
     thread.finishedAt = thread.updatedAt;
     const ctx = this.currentContext();
+    const looking = this.isChatViewShown() && window()?.active !== false && this.findThread(ctx)?.id === thread.id;
     if (this.isChatViewShown() && this.findThread(ctx)?.id === thread.id) {
       thread.seenAt = thread.finishedAt;
     }
@@ -859,6 +861,7 @@ export default class Chat extends View {
       return;
     }
     if (status !== "completed" && Array.isArray(session.queuedSends)) session.queuedSends = [];
+    if (!looking) this.announceFinished(thread, am, status, error);
     this.persist();
     this.publishChatAgents();
     cx?.notify();
@@ -868,6 +871,22 @@ export default class Chat extends View {
       this.stopSessionProcess(thread.id, cx, { stopped: false });
       thread.sessionId = sid;
     }
+  }
+
+  // A turn that ends while the person isn't looking at this conversation
+  // says so, with the start of the reply; the toast opens the chat.
+  announceFinished(thread, am, status, error) {
+    if (status !== "completed" && status !== "failed") return;
+    const failed = status === "failed";
+    const text = String(failed ? cleanProviderError(String(error || am?.error || "Turn failed")) : am?.text ?? "");
+    const line = text.split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? "";
+    this.lastFinishedThreadId = thread.id;
+    notify({
+      title: `${thread.title || "Chat"} ${failed ? "failed" : "finished"}`,
+      body: line ? (line.length > 300 ? `${line.slice(0, 299)}…` : line) : undefined,
+      level: failed ? "error" : "info",
+      action: { name: "chat.focusAgent" },
+    });
   }
 
   beginTurn(session, thread, assistantMsg, text, files, model, effort, permissionMode, cx) {
@@ -1464,12 +1483,24 @@ export default class Chat extends View {
 
   focusChatAgent(cx) {
     const req = shared("chat.focusAgent");
-    if (!req || typeof req !== "object" || !req.threadId) return;
-    try { setShared("chat.focusAgent", null); } catch {}
-    const thread = this.threads.find(t => t.id === req.threadId);
+    if (req) {
+      if (typeof req !== "object" || !req.threadId) return;
+      try { setShared("chat.focusAgent", null); } catch {}
+    }
+    // A notification's action runs the command with no request: it opens the
+    // latest finished chat.
+    const id = (req && req.threadId) || this.lastFinishedThreadId;
+    const thread = id ? this.threads.find(t => t.id === id) : null;
     if (!thread) return;
     const scope = threadScopeKey(thread);
     this.activeMap[scope] = thread.id;
+    // Show the conversation too, as a sidebar click does.
+    const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
+    const spaceId = thread.spaceId;
+    if (spaceId && spaceId !== "__global__" && spaces().some(s => s.id === spaceId)) run("space.select", { id: spaceId });
+    if (tabId) run("tab.select", { id: tabId });
+    run("layout.select", { stack: "work-mode", child: "chat" });
+    if (typeof setShared === "function") setShared("work.mode", "chat");
     thread.seenAt = Date.now();
     if (thread.finishedAt && thread.seenAt < thread.finishedAt) thread.seenAt = thread.finishedAt;
     this.persist();

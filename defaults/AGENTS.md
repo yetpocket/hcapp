@@ -270,7 +270,9 @@ reports the provider's own error cleanly instead of a Python traceback, and
 the next send starts a fresh session. The bridge resolves the provider CLI
 through the app's PATH, the login shell's PATH (including interactive nvm
 credentials), and node's usual bin folders, so remote and launcher-started
-chats find `claude`/`codex` too.
+chats find `claude`/`codex` too. A turn that ends while you are not looking
+at that conversation posts a notification with the start of its reply; click
+it to open the chat (a failed turn says it failed).
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows
