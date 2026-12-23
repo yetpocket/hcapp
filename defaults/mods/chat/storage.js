@@ -144,7 +144,7 @@ export function saveActiveMap(map) {
   } catch {}
 }
 
-export function createThread({ scopeKey, terminalId, spaceId, cwd, machine, prefs }) {
+export function createThread({ scopeKey, terminalId, spaceId, tabId, cwd, machine, prefs }) {
   const now = Date.now();
   const resolvedSpaceId = spaceId ?? "__global__";
   const resolvedTerminalId = terminalId ?? null;
@@ -155,6 +155,7 @@ export function createThread({ scopeKey, terminalId, spaceId, cwd, machine, pref
     scopeKey: resolvedScopeKey,
     terminalId: resolvedTerminalId,
     spaceId: resolvedSpaceId,
+    tabId: tabId ?? null,
     cwd: cwd ?? "",
     machine: machine ?? null,
     provider: prefs?.provider ?? "claude",

@@ -165,6 +165,10 @@ function labelsFor(list, allPanes, allSpaces) {
   for (const a of list) counts.set(a.tab, (counts.get(a.tab) ?? 0) + 1);
   const labels = new Map();
   for (const a of list) {
+    if (a.chat) {
+      labels.set(a.address, { label: a.title || a.tab_name || a.space_name || "Chat", detail: a.tab_name ?? null, cwd: a.cwd || spaceById.get(a.space)?.folder || "" });
+      continue;
+    }
     const tab = tabs.get(a.tab);
     const many = counts.get(a.tab) > 1;
     const lead = many ? a : leads.get(a.tab);
@@ -236,6 +240,14 @@ const clearExternalSelection = () => {
     run("layout.select", { stack: "work-mode", child: "main" });
   }
 };
+const chatAgentsList = () => {
+  const list = shared("chat.agents");
+  return Array.isArray(list) ? list.filter(a => a && a.chat && a.threadId) : [];
+};
+const ensureTerminalView = () => {
+  run("layout.select", { stack: "work-mode", child: "main" });
+  if (typeof setShared === "function") setShared("work.mode", "main");
+};
 const filterExternal = (list, all, raw) => (typeof filterExternalAgents === "function" ? filterExternalAgents(list, all, raw) : []);
 const discoverExternal = opts => (typeof discoverAllExternalAgents === "function" ? discoverAllExternalAgents(opts) : Promise.resolve([]));
 const stopExternalProc = agent => (typeof stopExternalAgent === "function" ? stopExternalAgent(agent) : Promise.resolve({ ok: false }));
@@ -253,6 +265,7 @@ export class AgentList {
     this.heldDone = new Set();
     this.externalAgents = [];
     this.externalSig = "";
+    this.hiddenChat = new Set();
     this.externalOpen = localStorage.getItem("external.open") !== "false";
     this.externalScanning = false;
     this.stoppingExternal = new Set();
@@ -310,17 +323,76 @@ export class AgentList {
     return filterExternal(this.externalAgents, terminals(), agents()).length;
   }
 
+  chatAgents() {
+    const list = chatAgentsList();
+    for (const addr of this.hiddenChat) {
+      if (!list.some(a => a.address === addr)) this.hiddenChat.delete(addr);
+    }
+    return list.filter(a => !this.hiddenChat.has(a.address));
+  }
+
+  chatCount() {
+    return this.chatAgents().length;
+  }
+
+  focusChat(agent) {
+    if (!agent?.threadId) return;
+    clearExternalSelection();
+    if (typeof setShared === "function") {
+      setShared("chat.focusAgent", {
+        threadId: agent.threadId,
+        scopeKey: agent.scopeKey,
+        tabId: agent.tab,
+        spaceId: agent.space,
+        at: Date.now(),
+      });
+    }
+    if (agent.space && spaces().some(s => s.id === agent.space)) run("space.select", { id: agent.space });
+    if (agent.tab) run("tab.select", { id: agent.tab });
+    run("layout.select", { stack: "work-mode", child: "chat" });
+    if (typeof setShared === "function") setShared("work.mode", "chat");
+    run("chat.focusAgent");
+  }
+
+  closeChat(agent, cx) {
+    if (!agent?.threadId) return;
+    if (agent.address) this.hiddenChat.add(agent.address);
+    if (typeof setShared === "function") {
+      setShared("chat.closeAgent", {
+        threadId: agent.threadId,
+        scopeKey: agent.scopeKey,
+        tabId: agent.tab,
+        at: Date.now(),
+      });
+    }
+    run("chat.closeAgent");
+    cx?.notify();
+  }
+
+  focusTerminal(agent, target = null) {
+    clearExternalSelection();
+    ensureTerminalView();
+    if (target?.kind === "helper") run("terminal.peek", { terminal: target.terminal });
+    else if (agent?.pane) run("pane.focus", { pane: agent.pane });
+    else if (agent?.address) run("agent.focus", { terminal: agent.address });
+  }
+
   needsYouItems() {
     return this.needsYouCache ?? [];
   }
 
   focusNeedsYou(item) {
     if (!item) return;
+    if (item.kind === "chat" && item.agent) {
+      this.focusChat(item.agent);
+      return;
+    }
     if (item.kind === "external" && item.agent) {
       this.previewExternal(item.agent);
       return;
     }
     clearExternalSelection();
+    ensureTerminalView();
     if (item.kind === "helper") {
       run("terminal.peek", { terminal: item.terminal });
     } else if (item.pane) {
@@ -335,9 +407,12 @@ export class AgentList {
     if (!items.length) return false;
     const f = focused();
     const extKey = shared(EXTERNAL_KEY)?.key ?? null;
+    const activeChat = chatAgentsList().find(a => a.focused);
     const curIdx = extKey
       ? items.findIndex(item => item.kind === "external" && item.id === `ext:${extKey}`)
-      : items.findIndex(item => (item.pane && item.pane === f?.pane) || (item.terminal && item.terminal === f?.terminal));
+      : activeChat
+        ? items.findIndex(item => item.kind === "chat" && item.id === activeChat.address)
+        : items.findIndex(item => (item.pane && item.pane === f?.pane) || (item.terminal && item.terminal === f?.terminal));
     const next = items[(curIdx + 1) % items.length];
     this.focusNeedsYou(next);
     return true;
@@ -503,6 +578,10 @@ export class AgentList {
   // Permanently closes a Working, Done, or Idle agent's pane (ending its terminal, and its tab or space if sole).
   remove(agent, cx) {
     if (this.hovered === agent.address) this.hovered = null;
+    if (agent.chat) {
+      this.closeChat(agent, cx);
+      return;
+    }
     if (agent.pane) run("pane.close", { pane: agent.pane });
     else run("terminal.kill", { terminal: agent.address });
     cx.notify();
@@ -515,7 +594,7 @@ export class AgentList {
       cx.notify();
     };
     const duration = age(now - this.changed[a.address].at);
-    const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
+    const machine = a.machine ?? (a.address.includes("/") ? a.address.split("/")[0] : null);
     const machineLabel = machine ?? "This computer";
     const pic = appIcon(a.program, 15, t);
     const title = label || a.space_name || a.program?.name || a.address;
@@ -540,9 +619,9 @@ export class AgentList {
         else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => { clearExternalSelection(); run("pane.focus", { pane: a.pane }); })
+      .on_click(() => { if (a.chat) this.focusChat(a); else this.focusTerminal(a); })
       // Right-click: the row's menu (pin).
-      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "agent", target: { terminal: a.address } } }); })
+      .when(!a.chat, el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "agent", target: { terminal: a.address } } }); }))
       .child(h_flex().gap(7).items_center()
         .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
           .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
@@ -573,7 +652,7 @@ export class AgentList {
     const pic = appIcon(k.program, 14, t);
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-      .on_click(() => { clearExternalSelection(); run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }); })
+      .on_click(() => { clearExternalSelection(); ensureTerminalView(); run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }); })
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
@@ -604,15 +683,18 @@ export class AgentList {
     }
     const all = terminals();
     if (this.persist) this.restorePins(all);
-    const rawList = agents().map(agent => {
-      const request = this.pendingPins.get(agent.address);
-      if (!request?.visible) return agent;
-      if (request.accepted && agent.pinned === request.pinned) {
-        this.pendingPins.delete(agent.address);
-        return agent;
-      }
-      return { ...agent, pinned: request.pinned };
-    });
+    const rawList = [
+      ...agents().map(agent => {
+        const request = this.pendingPins.get(agent.address);
+        if (!request?.visible) return agent;
+        if (request.accepted && agent.pinned === request.pinned) {
+          this.pendingPins.delete(agent.address);
+          return agent;
+        }
+        return { ...agent, pinned: request.pinned };
+      }),
+      ...this.chatAgents(),
+    ];
     const liveAddresses = new Set(rawList.map(a => a.address));
     for (const addr of this.heldDone) {
       if (!liveAddresses.has(addr)) this.heldDone.delete(addr);
@@ -677,7 +759,11 @@ export class AgentList {
     for (const { agent } of ordered) {
       if (agent.status === "blocked" && !seenNeeds.has(agent.address)) {
         seenNeeds.add(agent.address);
-        needsYou.push({ kind: "agent", id: agent.address, terminal: agent.address, pane: agent.pane, label: agent.tab_name || agent.space_name || agent.address });
+        if (agent.chat) {
+          needsYou.push({ kind: "chat", id: agent.address, agent, label: agent.title || agent.space_name || "Chat" });
+        } else {
+          needsYou.push({ kind: "agent", id: agent.address, terminal: agent.address, pane: agent.pane, label: agent.tab_name || agent.space_name || agent.address });
+        }
       }
       for (const kid of helpers.get(agent.address) ?? []) {
         if (kid.status === "blocked" && !seenNeeds.has(kid.terminal.address)) {
@@ -715,7 +801,7 @@ export class AgentList {
       main: [
         ...ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
           .rounded(6).flex_none().items_center().when(a.focused && !selectedExtKey, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-          .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => { clearExternalSelection(); run("pane.focus", { pane: a.pane }); })
+          .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => { if (a.chat) this.focusChat(a); else this.focusTerminal(a); })
           .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
           .child(mark(t, shownStatus(a), true)))),
         ...external.map(a => h_flex().flex_none().justify_center().child(h_flex().id(`external-agent-${a.key}`).w(36).h(26).px(1).gap(3)

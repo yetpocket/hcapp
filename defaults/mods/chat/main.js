@@ -164,6 +164,7 @@ export default class Chat extends View {
     this.sessions = new Map(); // threadId -> structured provider bridge session
     this.trustChecks = new Map(); // `${provider}:${machine}:${cwd}` -> { loading, trusted, path }
     this.lastLaunchId = null;
+    this.chatAgentsSig = "";
     this.trustPrompts = new Map(); // threadId -> trust folder prompt
     this.pendingTrustSends = new Map(); // threadId -> pending send waiting for trust
     this.trustSeq = 0;
@@ -361,6 +362,9 @@ export default class Chat extends View {
 
     if (checking()) return;
 
+    if (shared("chat.focusAgent")) this.focusChatAgent(cx);
+    if (shared("chat.closeAgent")) this.closeChatAgent(cx);
+
     // Listen for focus commands from pane.go / keybindings.
     cx.spawn(async cx => {
       for (;;) {
@@ -374,6 +378,10 @@ export default class Chat extends View {
           this.openFindBar(cx);
         } else if (cmd === "launch") {
           this.consumeChatLaunch(cx);
+        } else if (cmd === "focusAgent") {
+          this.focusChatAgent(cx);
+        } else if (cmd === "closeAgent") {
+          this.closeChatAgent(cx);
         }
       }
     });
@@ -381,6 +389,9 @@ export default class Chat extends View {
     cx.timer.every(900, cx => {
       if (!window()?.visible) return;
       if (shared("chat.launch")) this.consumeChatLaunch(cx);
+      if (shared("chat.focusAgent")) this.focusChatAgent(cx);
+      if (shared("chat.closeAgent")) this.closeChatAgent(cx);
+      this.publishChatAgents();
       const ctx = this.currentContext();
       const thread = this.activeThread(ctx);
       // Keep the live elapsed working timer and voice recording clock ticking smoothly.
@@ -502,6 +513,7 @@ export default class Chat extends View {
         scopeKey: ctx.scopeKey,
         terminalId: null,
         spaceId: ctx.spaceId,
+        tabId: ctx.tabId,
         cwd: ctx.cwd,
         machine: ctx.machine,
         prefs: this.rawPrefs(),
@@ -700,6 +712,7 @@ export default class Chat extends View {
       const prompt = buildPromptFromBridge(msg);
       session.prompt = prompt;
       this.syncPromptUiState(prompt);
+      this.publishChatAgents();
       cx.notify();
       return;
     }
@@ -707,6 +720,7 @@ export default class Chat extends View {
       if (session.prompt && session.prompt.id === msg.id) {
         session.prompt = null;
         this.promptLastId = null;
+        this.publishChatAgents();
         cx.notify();
       }
       return;
@@ -807,6 +821,11 @@ export default class Chat extends View {
     session.prompt = null;
     if (this.promptLastId) this.promptLastId = null;
     thread.updatedAt = Date.now();
+    thread.finishedAt = thread.updatedAt;
+    const ctx = this.currentContext();
+    if (this.isChatViewShown() && this.findThread(ctx)?.id === thread.id) {
+      thread.seenAt = thread.finishedAt;
+    }
     if (status === "completed" && Array.isArray(session.queuedSends) && session.queuedSends.length > 0 && this.sessions.get(thread.id) === session) {
       const next = session.queuedSends.shift();
       const am = {
@@ -825,11 +844,13 @@ export default class Chat extends View {
       thread.messages.push(am);
       this.beginTurn(session, thread, am, next.text, next.files, next.model, next.effort, next.permissionMode, cx);
       this.persist();
+      this.publishChatAgents();
       cx?.notify();
       return;
     }
     if (status !== "completed" && Array.isArray(session.queuedSends)) session.queuedSends = [];
     this.persist();
+    this.publishChatAgents();
     cx?.notify();
     if (session.restartOnIdle && this.sessions.get(thread.id) === session && !session.running) {
       session.restartOnIdle = false;
@@ -930,6 +951,7 @@ export default class Chat extends View {
       if (thread) {
         thread.updatedAt = Date.now();
         this.persist();
+        this.publishChatAgents();
       }
     } else if (thread) {
       const last = thread.messages[thread.messages.length - 1];
@@ -1009,6 +1031,7 @@ export default class Chat extends View {
         if (pending) {
           this.dispatchUserMessage(thread, ctx, pending.text, pending.files, { overridePrompt: pending.overridePrompt }, cx);
         }
+        this.publishChatAgents();
       } finally {
         this.promptSending = false;
         cx.notify();
@@ -1046,6 +1069,7 @@ export default class Chat extends View {
       this.trustPrompts.delete(thread.id);
       this.promptLastId = null;
       if (pending) this.restorePendingDraft(pending, ctx);
+      this.publishChatAgents();
       cx.notify();
       return;
     }
@@ -1189,12 +1213,14 @@ export default class Chat extends View {
       thread.sessionId = null;
       thread.bannerError = null;
       thread.trusted = false;
+      thread.tabId = ctx.tabId;
       thread.updatedAt = Date.now();
     } else {
       thread = createThread({
         scopeKey: ctx.scopeKey,
         terminalId: null,
         spaceId: ctx.spaceId,
+        tabId: ctx.tabId,
         cwd,
         machine,
         prefs: { provider, model, effort, permissionMode },
@@ -1202,14 +1228,158 @@ export default class Chat extends View {
       thread.title = title;
       this.threads.unshift(thread);
     }
+    thread.agentVisible = true;
+    thread.finishedAt = null;
+    thread.seenAt = null;
     this.activeMap[ctx.scopeKey] = thread.id;
+    if (ctx.tabId) run("tab.rename", { id: ctx.tabId, name: title });
     this.persist();
     if (prompt || files.length) {
       this.sendCurrent(cx, prompt, { attachments: files });
     } else {
       try { this.input.focus(); } catch {}
     }
+    this.publishChatAgents();
     cx.notify();
+  }
+
+  chatLayoutRoot() {
+    try {
+      const l = layout();
+      return l?.root ?? l ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  isChatViewShown() {
+    const node = findLayoutNode(this.chatLayoutRoot(), "work-mode");
+    return Boolean(node && node.active === "chat");
+  }
+
+  threadStatus(thread) {
+    if (!thread) return "idle";
+    const session = this.sessionFor(thread);
+    if (session?.prompt || this.trustPrompts.get(thread.id)) return "blocked";
+    if (session?.running || session?.starting) return "working";
+    const last = thread.messages?.[thread.messages.length - 1];
+    if (last && last.role === "assistant" && last.streaming) return "working";
+    if (thread.finishedAt && thread.finishedAt > (thread.seenAt ?? 0)) return "done";
+    return "idle";
+  }
+
+  chatAgentRecords() {
+    const allSpaces = spaces();
+    const spaceById = new Map(allSpaces.map(s => [s.id, s]));
+    const tabById = new Map();
+    const tabSpace = new Map();
+    for (const space of allSpaces) {
+      for (const tab of space.tabs ?? []) {
+        tabById.set(tab.id, tab);
+        tabSpace.set(tab.id, space);
+      }
+    }
+    const ctx = this.currentContext();
+    const chatVisible = this.isChatViewShown();
+    const activeThread = this.findThread(ctx);
+    const out = [];
+    for (const thread of this.threads) {
+      if (!thread.agentVisible) continue;
+      const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
+      if (!tabId) continue;
+      const tab = tabById.get(tabId);
+      if (!tab) continue;
+      const space = tabSpace.get(tabId);
+      const status = this.threadStatus(thread);
+      if (thread._agentStatus !== status) {
+        thread._agentStatus = status;
+        thread.statusSince = Date.now();
+      }
+      const provider = thread.provider === "codex" ? "codex" : "claude";
+      out.push({
+        address: `chat:${thread.id}`,
+        chat: true,
+        threadId: thread.id,
+        scopeKey: thread.scopeKey,
+        tab: tabId,
+        space: space?.id ?? thread.spaceId ?? "__global__",
+        space_name: space?.name ?? "Workspace",
+        tab_name: tab.name ?? thread.title,
+        title: thread.title || "New chat",
+        cwd: thread.cwd || "",
+        machine: thread.machine ?? space?.machine ?? null,
+        provider,
+        app: provider === "codex" ? "codex" : "claude-code",
+        program: {
+          key: provider,
+          name: provider === "codex" ? "Codex" : "Claude Code",
+          icon: provider === "codex" ? "icons/codex.svg" : "icons/claude.svg",
+          tint: false,
+        },
+        status,
+        since: thread.statusSince ?? thread.updatedAt ?? Date.now(),
+        seq: thread.updatedAt ?? 0,
+        pinned: false,
+        focused: chatVisible && tabId === ctx.tabId && activeThread?.id === thread.id,
+        labels: {},
+        pane: null,
+        terminal: null,
+      });
+    }
+    return out;
+  }
+
+  publishChatAgents() {
+    if (checking()) return;
+    const list = this.chatAgentRecords();
+    const sig = JSON.stringify(list.map(a => [a.address, a.title, a.status, a.tab, a.space, a.focused, a.cwd, a.provider]));
+    if (sig === this.chatAgentsSig) return;
+    this.chatAgentsSig = sig;
+    try { setShared("chat.agents", list); } catch {}
+  }
+
+  focusChatAgent(cx) {
+    const req = shared("chat.focusAgent");
+    if (!req || typeof req !== "object" || !req.threadId) return;
+    try { setShared("chat.focusAgent", null); } catch {}
+    const thread = this.threads.find(t => t.id === req.threadId);
+    if (!thread) return;
+    const scope = threadScopeKey(thread);
+    this.activeMap[scope] = thread.id;
+    thread.seenAt = Date.now();
+    if (thread.finishedAt && thread.seenAt < thread.finishedAt) thread.seenAt = thread.finishedAt;
+    this.persist();
+    this.publishChatAgents();
+    try { this.input.focus(); } catch {}
+    cx?.notify();
+  }
+
+  closeChatAgent(cx) {
+    const req = shared("chat.closeAgent");
+    if (!req || typeof req !== "object" || !req.threadId) return;
+    try { setShared("chat.closeAgent", null); } catch {}
+    const thread = this.threads.find(t => t.id === req.threadId);
+    if (!thread) return;
+    const scope = threadScopeKey(thread);
+    const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
+    this.stopSessionProcess(thread.id, cx, { stopped: true });
+    this.trustPrompts.delete(thread.id);
+    this.pendingTrustSends.delete(thread.id);
+    this.threads = this.threads.filter(t => t.id !== thread.id);
+    if (this.activeMap[scope] === thread.id) {
+      const next = this.scopeThreads(scope)[0];
+      if (next) this.activeMap[scope] = next.id;
+      else delete this.activeMap[scope];
+    }
+    if (tabId) {
+      const otherThreads = this.threads.some(t => t.agentVisible && (t.tabId || (typeof t.scopeKey === "string" && t.scopeKey.startsWith("tab:") ? t.scopeKey.slice(4) : null)) === tabId);
+      const terminalAgentInTab = (agents() ?? []).some(a => a && a.tab === tabId);
+      const tabStillExists = spaces().some(s => (s.tabs ?? []).some(tab => tab.id === tabId));
+      if (tabStillExists && !otherThreads && !terminalAgentInTab) run("tab.close", { id: tabId });
+    }
+    this.persist();
+    this.publishChatAgents();
+    cx?.notify();
   }
 
   displayedMessages(ctx, thread, termInfo) {
@@ -1241,6 +1411,7 @@ export default class Chat extends View {
     const now = Date.now();
     thread.updatedAt = now;
 
+    thread.agentVisible = true;
     const existing = this.sessionFor(thread);
     if (existing && existing.running) {
       // The provider is mid-turn: keep the message queued and send it when the turn ends.
@@ -1260,6 +1431,7 @@ export default class Chat extends View {
       this.modeOpen = false;
       this.requestScrollBottom(false);
       this.persist();
+      this.publishChatAgents();
       cx.notify();
       return;
     }
@@ -1304,6 +1476,7 @@ export default class Chat extends View {
       return;
     }
     this.beginTurn(session, thread, assistantMsg, text, files, model, effort, permissionMode, cx);
+    this.publishChatAgents();
   }
 
   effectivePrefs() {
@@ -1784,6 +1957,7 @@ export default class Chat extends View {
       scopeKey: ctx.scopeKey,
       terminalId: null, // forked thread starts as an independent branch
       spaceId: ctx.spaceId,
+      tabId: ctx.tabId,
       cwd: ctx.cwd,
       machine: ctx.machine,
       prefs: {
@@ -2151,8 +2325,12 @@ export default class Chat extends View {
       thread.sessionId = null;
       thread.bannerError = null;
       thread.title = "New chat";
+      thread.agentVisible = false;
+      thread.finishedAt = null;
+      thread.seenAt = null;
       thread.updatedAt = Date.now();
       this.persist();
+      this.publishChatAgents();
       cx.notify();
       return;
     }
@@ -2251,6 +2429,7 @@ export default class Chat extends View {
       scopeKey: ctx.scopeKey,
       terminalId: null,
       spaceId: ctx.spaceId,
+      tabId: ctx.tabId,
       cwd: ctx.cwd,
       machine: ctx.machine,
       prefs: this.rawPrefs(),
@@ -2264,10 +2443,16 @@ export default class Chat extends View {
 
   switchThread(threadId, cx) {
     const ctx = this.currentContext();
+    const thread = this.threads.find(t => t.id === threadId);
     this.activeMap[ctx.scopeKey] = threadId;
+    if (thread) {
+      thread.seenAt = Date.now();
+      if (thread.finishedAt && thread.seenAt < thread.finishedAt) thread.seenAt = thread.finishedAt;
+    }
     this.historyOpen = false;
     this.requestScrollBottom(true);
     this.persist();
+    this.publishChatAgents();
     cx.notify();
   }
 
@@ -2283,6 +2468,7 @@ export default class Chat extends View {
       else delete this.activeMap[ctx.scopeKey];
     }
     this.persist();
+    this.publishChatAgents();
     cx.notify();
   }
 
@@ -2487,6 +2673,7 @@ export default class Chat extends View {
       this.trustPrompts.set(thread.id, prompt);
       this.syncPromptUiState(prompt);
       this.persist();
+      this.publishChatAgents();
       cx.notify();
     });
   }
@@ -4581,6 +4768,11 @@ export default class Chat extends View {
     }
 
     const thread = this.activeThread(ctx);
+    if (!checking() && this.isChatViewShown() && thread.finishedAt && (thread.seenAt ?? 0) < thread.finishedAt) {
+      thread.seenAt = thread.finishedAt;
+      this.persist();
+    }
+    this.publishChatAgents();
     const allScopeThreads = this.scopeThreads(ctx.scopeKey);
     const messages = thread.messages ?? [];
     const loading = null;

@@ -85,7 +85,7 @@ export default class SheetSide extends View {
   // (or when collapsed), no "Needs you" group says how many need you, so the heading does.
   agentsTitle(t, collapsed = false) {
     const list = agents();
-    const total = list.length + (this.agents ? this.agents.externalCount() : 0);
+    const total = list.length + (this.agents ? this.agents.externalCount() + this.agents.chatCount() : 0);
     const needsList = this.agents ? this.agents.needsYouItems() : list.filter(a => a.status === "blocked");
     const needs = (collapsed || groupedBySpace()) ? needsList.length : 0;
     return h_flex().gap(6).items_center().child("Agents")
@@ -203,7 +203,7 @@ export default class SheetSide extends View {
     const { order, main: rows, dockedIdle, dockedExternal } = folded
       ? { order: ["active", "idle", "external"], main: [], dockedIdle: null, dockedExternal: null }
       : this.agents.splitRows(t, narrow, cx, width);
-    const hasAny = agents().length > 0 || this.agents.externalCount() > 0;
+    const hasAny = agents().length > 0 || this.agents.externalCount() > 0 || this.agents.chatCount() > 0;
     const dockedRowCount = (dockedIdle ? 1 + (dockedIdle.open ? dockedIdle.rows.length : 0) : 0)
       + (dockedExternal ? 1 + (dockedExternal.open ? dockedExternal.rows.length : 0) : 0);
     // Fit content: the rows it shows, plus the heading (or the empty note).

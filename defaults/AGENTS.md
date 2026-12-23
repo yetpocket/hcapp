@@ -195,7 +195,7 @@ and optional worktree). When the model list overflows, scrolling over it
 moves only that list. Clicking the Spaces or Agents heading collapses that
 section independently to its header (so the other takes the remaining sidebar,
 or both stay collapsed).
-New Agent's Chat mode creates a tab for the chosen folder, switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab.
+New Agent's Chat mode creates a tab for the chosen folder, switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab. Chat threads publish to `chat.agents` and appear in the Agents sidebar like terminal agents (working/done/blocked/idle status, Needs you queue, click to focus their tab and switch to Chat, x to end the thread and close its tab).
 External terminal agents found outside Herdr appear under `终端 Agent`; clicking
 an external row previews its read-only conversation in `external-preview`, and
 its × stops the CLI process directly.

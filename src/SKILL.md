@@ -132,6 +132,9 @@ Terminal (default) and Chat (`chat`). Chat is a standalone structured session
 for Claude Code and Codex driven through the stream-json control protocol or
 `codex app-server` JSON-RPC; it shows approvals, questions, plans and a trust
 folder card in chat instead of requiring the terminal.
+Chat sessions also appear in the Agents sidebar (published as `chat.agents`)
+with terminal-aligned status and Needs you entries; clicking one selects its
+tab and switches to Chat, and its × ends the chat thread.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

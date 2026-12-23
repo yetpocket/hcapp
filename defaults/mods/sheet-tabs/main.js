@@ -65,6 +65,15 @@ function liveNeedsYou() {
       out.push({ kind: "helper", id: k.address, terminal: k.address, label: k.name || k.program?.name || k.address });
     }
   }
+  const chat = shared("chat.agents");
+  if (Array.isArray(chat)) {
+    for (const a of chat) {
+      if (a && a.chat && a.status === "blocked" && a.address && !seen.has(a.address)) {
+        seen.add(a.address);
+        out.push({ kind: "chat", id: a.address, agent: a, label: a.title || a.space_name || "Chat" });
+      }
+    }
+  }
   const external = shared("attention.externalNeedsYou");
   if (Array.isArray(external)) {
     for (const item of external) {
@@ -75,6 +84,23 @@ function liveNeedsYou() {
     }
   }
   return out;
+}
+
+function focusChatAgent(a) {
+  if (!a?.threadId) return;
+  if (shared("external.preview")) setShared("external.preview", null);
+  setShared("chat.focusAgent", {
+    threadId: a.threadId,
+    scopeKey: a.scopeKey,
+    tabId: a.tab,
+    spaceId: a.space,
+    at: Date.now(),
+  });
+  if (a.space && spaces().some(s => s.id === a.space)) run("space.select", { id: a.space });
+  if (a.tab) run("tab.select", { id: a.tab });
+  run("layout.select", { stack: "work-mode", child: "chat" });
+  setShared("work.mode", "chat");
+  run("chat.focusAgent");
 }
 
 export default class Tabs extends View {
@@ -102,6 +128,11 @@ export default class Tabs extends View {
     const curPanel = shownPanel(panel, body);
     const ext = shared("external.preview");
     const hasExt = Boolean(ext && typeof ext === "object" && ext.key && ext.sessionId);
+    const chatAgents = shared("chat.agents");
+    const chatByTab = new Map();
+    if (Array.isArray(chatAgents)) {
+      for (const a of chatAgents) if (a && a.chat && a.tab) chatByTab.set(a.tab, a);
+    }
     if (cmd === "next_needs_you") {
       this.jumpNextNeedsYou();
     } else if (cmd === "mode_chat") {
@@ -128,11 +159,19 @@ export default class Tabs extends View {
     if (!items.length) return;
     const f = focused();
     const extKey = shared("external.preview")?.key ?? null;
+    const chatList = shared("chat.agents");
+    const activeChat = Array.isArray(chatList) ? chatList.find(a => a && a.chat && a.focused) : null;
     const curIdx = extKey
       ? items.findIndex(item => item.kind === "external" && item.id === `ext:${extKey}`)
-      : items.findIndex(item => (item.pane && item.pane === f?.pane) || (item.terminal && item.terminal === f?.terminal));
+      : activeChat
+        ? items.findIndex(item => item.kind === "chat" && item.id === activeChat.address)
+        : items.findIndex(item => (item.pane && item.pane === f?.pane) || (item.terminal && item.terminal === f?.terminal));
     const next = items[(curIdx + 1) % items.length];
     if (!next) return;
+    if (next.kind === "chat" && next.agent) {
+      focusChatAgent(next.agent);
+      return;
+    }
     if (next.kind === "external" && next.agent) {
       setShared("external.preview", next.agent);
       run("layout.select", { stack: "work-mode", child: "external-preview" });
@@ -140,11 +179,20 @@ export default class Tabs extends View {
     }
     if (shared("external.preview")) {
       setShared("external.preview", null);
-      run("layout.select", { stack: "work-mode", child: "main" });
     }
-    if (next.kind === "helper") run("terminal.peek", { terminal: next.terminal });
-    else if (next.pane) run("pane.focus", { pane: next.pane });
-    else if (next.terminal) run("agent.focus", { terminal: next.terminal });
+    if (next.kind === "helper") {
+      run("layout.select", { stack: "work-mode", child: "main" });
+      setShared("work.mode", "main");
+      run("terminal.peek", { terminal: next.terminal });
+    } else if (next.pane) {
+      run("layout.select", { stack: "work-mode", child: "main" });
+      setShared("work.mode", "main");
+      run("pane.focus", { pane: next.pane });
+    } else if (next.terminal) {
+      run("layout.select", { stack: "work-mode", child: "main" });
+      setShared("work.mode", "main");
+      run("agent.focus", { terminal: next.terminal });
+    }
   }
 
   savePanel(space, value) {
@@ -280,6 +328,11 @@ export default class Tabs extends View {
     }
     const ext = shared("external.preview");
     const hasExt = Boolean(ext && typeof ext === "object" && ext.key && ext.sessionId);
+    const chatAgents = shared("chat.agents");
+    const chatByTab = new Map();
+    if (Array.isArray(chatAgents)) {
+      for (const a of chatAgents) if (a && a.chat && a.tab) chatByTab.set(a.tab, a);
+    }
     const clearExt = () => {
       if (hasExt) {
         setShared("external.preview", null);
@@ -341,6 +394,8 @@ export default class Tabs extends View {
       const ink = isActive ? sheetInk ?? t.foreground : t.muted;
       const squeeze = isActive && narrowTab;
       const tip = c.settled ? `${name} · Settled (skipped by Next/Prev Tab)` : name;
+      const chatAgent = chatByTab.get(c.id);
+      const tabStatus = chatAgent ? chatAgent.status : c.status;
       const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .when(c.settled && !isActive, el => el.opacity(0.62))
         .when(isActive, el => el.bg(sheetColor ?? t.background).font_medium()
@@ -360,8 +415,8 @@ export default class Tabs extends View {
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
-        .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(!squeeze && tabStatus === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(!squeeze && (tabStatus === "blocked" || tabStatus === "done"), el => el.child(div().size(6).rounded(3).bg(t[tabStatus])))
         .when(isActive && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
