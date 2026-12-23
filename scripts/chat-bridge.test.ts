@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { globSync } from "node:fs";
+import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BRIDGE_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT } from "../defaults/mods/chat/bridge.js";
@@ -175,4 +177,29 @@ test("FIFO writer reports a fifo with no reader as an ended session", async () =
   const r = Bun.spawnSync(["python3", "-c", FIFO_WRITER, fifo, encodeFifoCommand({ cmd: "interrupt" })]);
   expect(r.exitCode).toBe(2);
   expect(r.stderr.toString()).toBe("Chat session ended");
+});
+
+
+test("the bridge adds nvm and login-shell folders when started with a minimal PATH", async () => {
+  const file = await readFile(new URL("../defaults/mods/chat/bridge.js", import.meta.url), "utf8");
+  const script = file.split("export const BRIDGE_SCRIPT = String.raw`")[1].split("\n`;")[0];
+  const start = script.indexOf("def login_shell_path");
+  const end = script.indexOf("def read_fifo_loop");
+  const helpers = "import os, shutil, subprocess, glob\n" + script.slice(start, end);
+  const code = `${helpers}
+os.environ["PATH"] = "/usr/bin:/bin"
+extra = glob.glob(os.path.expanduser("~/.local/share/nvm/*/bin")) + glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin"))
+ensure_cli_on_path("claude")
+print("has_nvm:", str(any(p in os.environ["PATH"] for p in extra)).lower())
+`;
+  const shell = process.platform === "darwin" ? "/bin/zsh" : "/bin/bash";
+  const hasNvm = globSync(`${homedir()}/.local/share/nvm/*/bin`).length > 0;
+  const r = Bun.spawnSync(["/usr/bin/python3", "-c", code], {
+    env: { PATH: "/usr/bin:/bin", HOME: homedir(), SHELL: shell },
+  });
+  expect(r.exitCode).toBe(0);
+  const stdout = r.stdout.toString();
+  // The login shell's PATH is merged in, and node's bin folders are searched as a fallback.
+  expect(stdout).toContain(`has_nvm: ${hasNvm}`);
+  expect(stdout).not.toContain("Traceback");
 });

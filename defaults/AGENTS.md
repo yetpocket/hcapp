@@ -267,7 +267,10 @@ model/effort/permission pickers, `@` files, `$` skills, `/` commands (including
 `/fork`), attachments, find, minimap, fork/retry, plan saving, voice and
 artifact export. A chat session whose bridge exited and cleaned up its FIFO
 reports the provider's own error cleanly instead of a Python traceback, and
-the next send starts a fresh session.
+the next send starts a fresh session. The bridge resolves the provider CLI
+through the app's PATH, the login shell's PATH (including interactive nvm
+credentials), and node's usual bin folders, so remote and launcher-started
+chats find `claude`/`codex` too.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows
@@ -886,7 +889,7 @@ The main ones:
   toast with its exit code and last output lines. Or `tab.new {name?, space?, mod,
   props?, focus?}` for a tab whose only pane is a mod (a file, a board; split a shell
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
-  closes its space and asks first unless confirmed),
+  closes its space too without asking the person; scripts pass confirmed: true),
   `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping),
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev

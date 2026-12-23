@@ -10,6 +10,7 @@
 export const BRIDGE_SCRIPT = String.raw`
 import atexit
 import base64
+import glob
 import json
 import mimetypes
 import os
@@ -33,6 +34,68 @@ def emit(obj):
         sys.stdout.flush()
     except Exception:
         pass
+
+def login_shell_path():
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    name = os.path.basename(shell)
+    if name == "fish":
+        cmd = "printf 'herdr-path[%s]herdr-path' (string join : $PATH)"
+    else:
+        cmd = "printf 'herdr-path[%s]herdr-path' \"$PATH\""
+    for flag in ("-lic", "-lc"):
+        try:
+            proc = subprocess.Popen(
+                [shell, flag, cmd],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            try:
+                out, _ = proc.communicate(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                continue
+        except Exception:
+            continue
+        marker = "herdr-path["
+        end = "]herdr-path"
+        if marker in out and end in out:
+            path = out.split(marker, 1)[1].rsplit(end, 1)[0]
+            if path and path != "$PATH":
+                return path
+    return None
+
+# Remote cores and GUI launches can start with a minimal PATH. Provider CLIs
+# installed under nvm or the login shell's profile are still reachable there.
+def ensure_cli_on_path(command):
+    if shutil.which(command):
+        return
+    extra = []
+    login = login_shell_path()
+    if login:
+        extra.extend(login.split(os.pathsep))
+    for pattern in ("~/.local/share/nvm/*/bin", "~/.nvm/versions/node/*/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"):
+        try:
+            matches = sorted(glob.glob(os.path.expanduser(pattern)), reverse=True)
+        except Exception:
+            matches = []
+        extra.extend(p for p in matches if os.path.isdir(p))
+    current = os.environ.get("PATH", "")
+    seen = set()
+    merged = []
+    for p in extra + current.split(os.pathsep):
+        if p and p not in seen:
+            seen.add(p)
+            merged.append(p)
+    if merged:
+        os.environ["PATH"] = os.pathsep.join(merged)
+
+def start_failure(command, exc):
+    text = "Failed to start %s: %s" % (command, exc)
+    if isinstance(exc, FileNotFoundError) and command in str(exc):
+        text += " (%s is not on this machine's PATH; check the login shell's PATH or install it)" % command
+    return text
 
 def read_fifo_loop(fd, out_queue, stop_event):
     buf = b""
@@ -446,7 +509,7 @@ class ClaudeBridge:
                 bufsize=1,
             )
         except Exception as exc:
-            emit({"t": "fatal", "message": "Failed to start claude: %s" % exc})
+            emit({"t": "fatal", "message": start_failure("claude", exc)})
             return 1
         threading.Thread(target=self.stdout_loop, daemon=True).start()
         threading.Thread(target=self.stderr_loop, daemon=True).start()
@@ -900,7 +963,7 @@ class CodexBridge:
                 bufsize=1,
             )
         except Exception as exc:
-            emit({"t": "fatal", "message": "Failed to start codex: %s" % exc})
+            emit({"t": "fatal", "message": start_failure("codex", exc)})
             return 1
         threading.Thread(target=self.stdout_loop, daemon=True).start()
         threading.Thread(target=self.stderr_loop, daemon=True).start()
@@ -945,6 +1008,7 @@ def main():
     effort = sys.argv[4] if len(sys.argv) > 4 else ""
     permission_mode = sys.argv[5] if len(sys.argv) > 5 else "default"
     resume_id = sys.argv[6] if len(sys.argv) > 6 else ""
+    ensure_cli_on_path("codex" if provider == "codex" else "claude")
     workdir = tempfile.mkdtemp(prefix="herdr-chat-")
     fifo_path = os.path.join(workdir, "in.fifo")
     os.mkfifo(fifo_path, 0o600)
