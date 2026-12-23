@@ -1104,11 +1104,9 @@ export const FIFO_WRITE_SCRIPT = [
   "    os.close(fd)",
 ].join("\n");
 
-export function bridgeArgv({ provider, cwd, model, effort, permissionMode, resumeId }) {
-  const providerId = provider === "codex" ? "codex" : "claude";
+export function bridgeArgs({ provider, cwd, model, effort, permissionMode, resumeId }) {
   return [
-    "python3", "-u", "-c", BRIDGE_SCRIPT,
-    providerId,
+    provider === "codex" ? "codex" : "claude",
     String(cwd || ""),
     String(model || ""),
     String(effort || ""),
@@ -1117,9 +1115,54 @@ export function bridgeArgv({ provider, cwd, model, effort, permissionMode, resum
   ];
 }
 
+export function bridgeArgv(options) {
+  return ["python3", "-u", "-c", BRIDGE_SCRIPT, ...bridgeArgs(options)];
+}
+
+// A remote chat session runs in a detached tmux session: herdr-core ends
+// `hc exec` and everything it started after 600 s, which cut long turns. The
+// mod follows the session's log file with `tail`, restarting it from the last
+// line read whenever the core's cap ends that read.
+export const REMOTE_APPEND_SCRIPT = ["import sys", "with open(sys.argv[1], 'ab') as f:", "    f.write(bytes.fromhex(sys.argv[2]))"].join("\n");
+export const REMOTE_RUNNER_SCRIPT = [
+  "#!/bin/sh",
+  'LOG="$1"; shift',
+  '"$@" >> "$LOG" 2>&1',
+  "code=$?",
+  "printf '{\"t\":\"runner_exit\",\"code\":%s}\\n' \"$code\" >> \"$LOG\"",
+  "",
+].join("\n");
+// hex is two bytes per character: keep each remote write well under argv limits.
+export const REMOTE_WRITE_CHARS = 24000;
+
+export function shellQuote(text) {
+  return "'" + String(text ?? "").replace(/'/g, "'\\''") + "'";
+}
+
+export function remotePaths(id) {
+  const dir = `/tmp/herdr-chat-${id}`;
+  return {
+    id: String(id),
+    dir,
+    log: `${dir}/out.log`,
+    script: `${dir}/bridge.py`,
+    runner: `${dir}/run.sh`,
+    tmux: `herdr-chat-${id}`,
+  };
+}
+
+export function remoteLaunchCommand(paths, args) {
+  // tmux runs the remaining command as a shell command line.
+  return [paths.runner, paths.log, ...args].map(shellQuote).join(" ");
+}
+
+export function remoteTailArgs(paths, fromLine) {
+  return ["-n", `+${Math.max(1, Number(fromLine) || 1)}`, "-f", paths.log];
+}
+
 // QuickJS has no browser text/base64 globals, so encode UTF-8 to hex by hand.
-export function encodeFifoCommand(command) {
-  const line = `${JSON.stringify(command)}\n`;
+export function encodeUtf8Hex(text) {
+  const line = String(text ?? "");
   const bytes = [];
   for (let i = 0; i < line.length; i++) {
     let code = line.charCodeAt(i);
@@ -1151,4 +1194,8 @@ export function encodeFifoCommand(command) {
     hex += (b < 16 ? "0" : "") + b.toString(16);
   }
   return hex;
+}
+
+export function encodeFifoCommand(command) {
+  return encodeUtf8Hex(`${JSON.stringify(command)}\n`);
 }

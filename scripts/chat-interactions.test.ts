@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
+import { REMOTE_APPEND_SCRIPT } from "../defaults/mods/chat/bridge.js";
 
 const modules = ["providers", "commands", "scroll", "minimap", "voice", "artifacts", "storage", "bridge", "session", "main"];
 const stripped = async (name: string) => {
@@ -86,6 +87,7 @@ function harness(options: {
   initialShared?: Record<string, unknown>;
   initialStorage?: Record<string, string>;
   layoutActive?: string;
+  execOverride?: (cmd: string, args: string[], opts: any) => any;
 } = {}) {
   const state = {
     spaces: options.spaces ?? [{
@@ -146,6 +148,8 @@ function harness(options: {
     run: (...args: unknown[]) => calls.push(args),
     exec: async (cmd: string, args: string[], opts: any = {}) => {
       execCalls.push([cmd, args, opts]);
+      const forced = options.execOverride?.(cmd, args, opts);
+      if (forced) return forced;
       if (cmd === "python3" && args[0] === "-c" && args[1] === bridge.FIFO_WRITE_SCRIPT) {
         const command = JSON.parse(Buffer.from(args[3], "hex").toString("utf8"));
         const fail = fifoFailure?.(args[2], command);
@@ -213,13 +217,13 @@ function harness(options: {
     setItem: (k: string, v: string) => { storageData.set(k, v); },
     removeItem: (k: string) => { storageData.delete(k); },
   });
-  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, encodeFifoCommand };`)();
+  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, encodeFifoCommand, encodeUtf8Hex, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, remoteTailArgs, shellQuote };`)();
   const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
 
   const mainValues = {
     ...values,
     ...providers, ...commands, ...scroll, ...minimap, ...voice, ...artifacts, ...storageApi, ...session,
-    bridgeArgv: bridge.bridgeArgv,
+    ...bridge,
   };
   const Chat = new Function(...Object.keys(mainValues), `${sources.main}\nreturn Chat;`)(...Object.values(mainValues));
   const chat = new Chat();
@@ -242,6 +246,7 @@ function harness(options: {
   };
   chat.init({}, cx);
   const tick = async () => { for (let i = 0; i < 4; i++) await new Promise<void>(res => setTimeout(res, 0)); };
+  const settle = async (n = 24) => { for (let i = 0; i < n; i++) await new Promise<void>(res => setTimeout(res, 0)); };
   const stream = (argvPrefix = "python3") => {
     const found = [...streams.values()].find(s => s.cmd === argvPrefix);
     return found;
@@ -261,7 +266,7 @@ function harness(options: {
   return {
     chat, cx, state, files, storageData, sharedStore, calls, fifoWrites, execCalls, notifications,
     streamStops, tasks, errors, streams, stream, pushStreamEvent, pushBridge, pushCommand,
-    runAfterTimers, runEveryTimers, tick, cxNotify: () => notifyCount,
+    runAfterTimers, runEveryTimers, tick, settle, cxNotify: () => notifyCount,
     failFifo(fn: typeof fifoFailure) { fifoFailure = fn; },
     render: () => chat.render(cx),
     get lastStream() { return [...streams.values()].at(-1); },
@@ -769,4 +774,95 @@ test("a completed turn with no reply shows an explicit error instead of a blank 
   expect(last).toMatchObject({ role: "assistant", text: "", streaming: false });
   expect(last.error).toBe("The agent finished its turn without a reply.");
   expect(h.chat.threads[0].bannerError).toBe(last.error);
+});
+
+function remoteLaunchHarness(execOverride?: (cmd: string, args: string[], opts: any) => any) {
+  const spaces = [{
+    id: "s1", name: "gateway", folder: "/repo", machine: "devbox", active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }];
+  return harness({
+    spaces,
+    execOverride,
+    initialShared: {
+      "chat.launch": {
+        ...launch,
+        cwd: "/data00/codes/gateway",
+        machine: "devbox",
+        prompt: "Review the MR",
+      },
+    },
+  });
+}
+
+test("remote chat sessions run in tmux so they survive the 10-minute exec limit and resume reading after a tail timeout", async () => {
+  const h = remoteLaunchHarness();
+  h.pushCommand("launch");
+  await h.settle();
+
+  // The bridge was copied to the remote machine and started under tmux.
+  expect(h.execCalls.some(([cmd, args, opts]) => cmd === "python3" && (args as string[])[0] === "-c" && (args as string[])[1] === REMOTE_APPEND_SCRIPT && (opts as any).on === "devbox")).toBe(true);
+  const launched = h.execCalls.find(([cmd, args]) => cmd === "tmux" && (args as string[])[0] === "new-session");
+  expect(launched).toBeDefined();
+  const tmuxArgs = launched![1] as string[];
+  expect(tmuxArgs.slice(0, 3)).toEqual(["new-session", "-d", "-s"]);
+  expect(tmuxArgs[3]).toMatch(/^herdr-chat-/);
+  const launchCmd = tmuxArgs[4];
+  expect(launchCmd).toContain("run.sh");
+  expect(launchCmd).toContain("bridge.py");
+
+  const tail1 = h.lastStream!;
+  expect(tail1.cmd).toBe("tail");
+  expect(tail1.args.slice(0, 3)).toEqual(["-n", "+1", "-f"]);
+  expect(tail1.args[3]).toMatch(/^\/tmp\/herdr-chat-.*\/out\.log$/);
+  expect(tail1.opts.on).toBe("devbox");
+  const logPath = tail1.args[3];
+
+  h.pushBridge(tail1, { t: "ready", fifo: "/tmp/herdr-chat-remote/in.fifo" });
+  h.pushBridge(tail1, { t: "turn", status: "started" });
+  await h.settle();
+
+  // The core's exec cap kills `tail`; the tmux session lives on and we resume at the next line.
+  h.pushStreamEvent(tail1, { kind: "stderr", line: "[hc] timed out after 600000 ms: ended" });
+  h.pushStreamEvent(tail1, { kind: "exit", code: 124 });
+  await h.settle();
+  const tail2 = h.lastStream!;
+  expect(tail2).not.toBe(tail1);
+  expect(tail2.cmd).toBe("tail");
+  expect(tail2.args.slice(0, 2)).toEqual(["-n", "+3"]);
+  expect(tail2.args[3]).toBe(logPath);
+
+  h.pushBridge(tail2, claudeAssistant("Remote reply"));
+  h.pushBridge(tail2, { t: "turn", status: "completed" });
+  await h.settle();
+  const thread = h.chat.threads[0];
+  expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "Remote reply", streaming: false });
+
+  // Bridge exit ends the session and tears down the tmux session.
+  h.pushBridge(tail2, { t: "exit", code: 0, stderr: "" });
+  await h.settle();
+  expect(h.chat.sessions.size).toBe(0);
+  expect(h.execCalls.some(([cmd, args, opts]) => cmd === "tmux" && (args as string[])[0] === "kill-session" && (opts as any).on === "devbox")).toBe(true);
+});
+
+test("a remote machine without tmux falls back to the direct stream and reports the exec timeout clearly", async () => {
+  const h = remoteLaunchHarness((cmd, args) => {
+    if (cmd === "sh" && (args as string[]).includes("command -v tmux >/dev/null 2>&1")) return { code: 1, stdout: "", stderr: "" };
+    return null;
+  });
+  h.pushCommand("launch");
+  await h.settle();
+  const s = h.lastStream!;
+  expect(s.cmd).toBe("python3");
+  expect(s.opts.on).toBe("devbox");
+
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  h.pushBridge(s, { t: "turn", status: "started" });
+  await h.settle();
+  h.pushStreamEvent(s, { kind: "stderr", line: "[hc] timed out after 600000 ms: ended" });
+  h.pushStreamEvent(s, { kind: "exit", code: 124 });
+  await h.settle();
+  const thread = h.chat.threads[0];
+  expect(thread.messages.at(-1).error).toContain("Remote chat session timed out on devbox");
+  expect(thread.messages.at(-1).error).toContain("Install tmux");
 });

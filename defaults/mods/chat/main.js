@@ -16,7 +16,11 @@ import {
   parseCodexToml, buildCatalog, findModelInfo,
   createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError,
 } from "./providers.js";
-import { bridgeArgv } from "./bridge.js";
+import {
+  BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, encodeUtf8Hex,
+  REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WRITE_CHARS,
+  remotePaths, remoteLaunchCommand, remoteTailArgs, shellQuote,
+} from "./bridge.js";
 import {
   buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted,
   recordFolderTrusted, promptDecision, answersForPrompt,
@@ -164,6 +168,7 @@ export default class Chat extends View {
     this.catalogSeq = 0;
     this.remoteHomes = new Map(); // machine -> remote $HOME
     this.sessions = new Map(); // threadId -> structured provider bridge session
+    this.remoteTmux = new Map(); // machine -> tmux available (cached)
     this.trustChecks = new Map(); // `${provider}:${machine}:${cwd}` -> { loading, trusted, path }
     this.lastLaunchId = null;
     this.lastFinishedThreadId = null;
@@ -411,6 +416,7 @@ export default class Chat extends View {
 
   async close() {
     for (const session of this.sessions.values()) {
+      this.cleanupRemote(session.remote);
       if (session.streamId) {
         try { streamStop(session.streamId); } catch {}
       }
@@ -589,6 +595,27 @@ export default class Chat extends View {
       cwd: thread.cwd || this.currentContext().cwd || "",
     };
     this.sessions.set(thread.id, session);
+    if (session.machine) {
+      cx.spawn(async cx => {
+        try {
+          const started = await this.startRemoteSession(session, thread, cx);
+          if (started) return;
+          if (this.sessions.get(thread.id) !== session) return;
+          this.attachStream(session, thread, cx);
+        } catch (err) {
+          if (this.sessions.get(thread.id) !== session) return;
+          session.lastError = String(err?.message ?? err ?? "Failed to start chat session");
+          thread.bannerError = session.lastError;
+          this.handleSessionExit(session, thread, cx);
+        }
+      });
+      return session;
+    }
+    this.attachStream(session, thread, cx);
+    return session;
+  }
+
+  attachStream(session, thread, cx) {
     const argv = bridgeArgv({
       provider: session.provider,
       cwd: session.cwd,
@@ -607,7 +634,7 @@ export default class Chat extends View {
       session.lastError = String(err?.message ?? err ?? "Failed to start chat session");
       thread.bannerError = session.lastError;
       this.sessions.delete(thread.id);
-      return null;
+      return;
     }
     session.streamId = streamId;
     cx.spawn(async cx => {
@@ -622,7 +649,130 @@ export default class Chat extends View {
         this.handleSessionExit(session, thread, cx);
       }
     });
-    return session;
+  }
+
+  async remoteTmuxAvailable(machine) {
+    if (this.remoteTmux.has(machine)) return this.remoteTmux.get(machine);
+    let ok = false;
+    try {
+      const r = await exec("sh", ["-c", "command -v tmux >/dev/null 2>&1"], { on: machine, timeout: 5000 });
+      ok = Boolean(r && r.code === 0);
+    } catch {}
+    this.remoteTmux.set(machine, ok);
+    return ok;
+  }
+
+  async writeRemoteFile(machine, path, text) {
+    const hex = encodeUtf8Hex(text);
+    for (let i = 0; i < hex.length; i += REMOTE_WRITE_CHARS) {
+      const r = await exec("python3", ["-c", REMOTE_APPEND_SCRIPT, path, hex.slice(i, i + REMOTE_WRITE_CHARS)], { on: machine, timeout: 30000 });
+      if (!r || r.code !== 0) throw new Error((r?.stderr || r?.stdout || `cannot write ${path} on ${machine}`).trim());
+    }
+  }
+
+  async startRemoteSession(session, thread, cx) {
+    const machine = session.machine;
+    if (!(await this.remoteTmuxAvailable(machine))) return false;
+    const paths = remotePaths(makeId("r").replace(/[^a-zA-Z0-9_-]/g, ""));
+    const setup = `mkdir -p ${shellQuote(paths.dir)} && rm -f ${shellQuote(paths.script)} ${shellQuote(paths.runner)} && : > ${shellQuote(paths.log)}`;
+    const prepared = await exec("sh", ["-c", setup], { on: machine, timeout: 10000 });
+    if (!prepared || prepared.code !== 0) throw new Error((prepared?.stderr || prepared?.stdout || `cannot prepare ${paths.dir}`).trim());
+    await this.writeRemoteFile(machine, paths.script, BRIDGE_SCRIPT);
+    await this.writeRemoteFile(machine, paths.runner, REMOTE_RUNNER_SCRIPT);
+    const chmod = await exec("sh", ["-c", `chmod 700 ${shellQuote(paths.runner)}`], { on: machine, timeout: 5000 });
+    if (!chmod || chmod.code !== 0) throw new Error((chmod?.stderr || chmod?.stdout || "cannot chmod remote chat runner").trim());
+    await exec("tmux", ["kill-session", "-t", paths.tmux], { on: machine, timeout: 5000 }).catch(() => null);
+    const args = [
+      "python3", "-u", paths.script,
+      ...bridgeArgs({
+        provider: session.provider,
+        cwd: session.cwd,
+        model: session.model,
+        effort: session.effort,
+        permissionMode: session.permissionMode,
+        resumeId: session.sessionId || "",
+      }),
+    ];
+    const launch = remoteLaunchCommand(paths, args);
+    const r = await exec("tmux", ["new-session", "-d", "-s", paths.tmux, launch], { on: machine, cwd: paths.dir, timeout: 15000 });
+    if (!r || r.code !== 0) throw new Error((r?.stderr || r?.stdout || "cannot start tmux chat session").trim());
+    const remote = { paths, machine, lineOffset: 0, tailId: null, done: false };
+    session.remote = remote;
+    if (this.sessions.get(thread.id) !== session) {
+      this.cleanupRemote(remote);
+      return true;
+    }
+    this.followRemoteSession(session, thread, remote, cx);
+    return true;
+  }
+
+  followRemoteSession(session, thread, remote, cx) {
+    cx.spawn(async cx => {
+      while (this.sessions.get(thread.id) === session) {
+        let timedOut = false;
+        let tailCode = null;
+        const sid = streamStart("tail", remoteTailArgs(remote.paths, remote.lineOffset + 1), {
+          on: remote.machine,
+          cwd: remote.paths.dir,
+        });
+        remote.tailId = sid;
+        try {
+          for (;;) {
+            const ev = await streamNext(sid);
+            if (!ev) break;
+            if (this.sessions.get(thread.id) !== session) break;
+            if (ev.kind === "stdout") {
+              remote.lineOffset += 1;
+              const line = String(ev.line ?? "").trim();
+              if (!line) continue;
+              if (!line.startsWith("{")) {
+                session.lastStderr = line;
+                continue;
+              }
+              let msg;
+              try { msg = JSON.parse(line); } catch { session.lastStderr = line; continue; }
+              if (msg.t === "runner_exit") {
+                if (!session.exitInfo) {
+                  session.exitInfo = { code: typeof msg.code === "number" ? msg.code : 1, stderr: session.lastStderr || "" };
+                }
+                break;
+              }
+              this.handleBridgeMessage(session, thread, msg, cx);
+              if (msg.t === "exit") break;
+            } else if (ev.kind === "stderr") {
+              if (ev.line) {
+                if (/timed out after/.test(ev.line)) timedOut = true;
+              }
+            } else if (ev.kind === "error") {
+              session.lastError = ev.message || "Chat stream error";
+            } else if (ev.kind === "exit") {
+              tailCode = ev.code;
+            }
+          }
+        } finally {
+          if (remote.tailId === sid) remote.tailId = null;
+          try { streamStop(sid); } catch {}
+        }
+        if (this.sessions.get(thread.id) !== session) break;
+        if (session.exitInfo) break;
+        if (timedOut || tailCode === 124) continue;
+        break;
+      }
+      this.cleanupRemote(remote);
+      if (this.sessions.get(thread.id) === session) this.handleSessionExit(session, thread, cx);
+    });
+  }
+
+  cleanupRemote(remote) {
+    if (!remote || remote.done) return;
+    remote.done = true;
+    if (remote.tailId) {
+      try { streamStop(remote.tailId); } catch {}
+      remote.tailId = null;
+    }
+    if (!remote.machine) return;
+    exec("tmux", ["kill-session", "-t", remote.paths.tmux], { on: remote.machine, timeout: 5000 }).catch(() => {});
+    exec("sh", ["-c", `rm -rf ${shellQuote(remote.paths.dir)}`], { on: remote.machine, timeout: 5000 }).catch(() => {});
   }
 
   handleStreamEvent(session, thread, ev, cx) {
@@ -925,9 +1075,13 @@ export default class Chat extends View {
     if (wasRunning) {
       const exitInfo = session.exitInfo || {};
       const stderr = typeof exitInfo.stderr === "string" ? exitInfo.stderr.trim() : "";
-      const err = session.lastError
+      let err = session.lastError
         || (stderr ? cleanProviderError(stderr.split(/\r?\n/).slice(-3).join("\n")) : "")
+        || (session.lastStderr ? cleanProviderError(String(session.lastStderr).split(/\r?\n/).slice(-3).join("\n")) : "")
         || SESSION_ENDED_MESSAGE;
+      if (/timed out after/i.test(err) && session.machine && !session.remote) {
+        err = `Remote chat session timed out on ${session.machine}: the core ends remote commands after 10 minutes. Install tmux there (or run the agent in a terminal) to keep long sessions alive.`;
+      }
       this.finalizeTurn(session, thread, "failed", err, cx);
     } else {
       session.running = false;
@@ -990,6 +1144,7 @@ export default class Chat extends View {
     const session = this.sessions.get(threadId);
     if (session) {
       this.sessions.delete(threadId);
+      this.cleanupRemote(session.remote);
       if (session.streamId) {
         try { streamStop(session.streamId); } catch {}
       }
