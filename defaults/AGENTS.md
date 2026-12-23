@@ -212,7 +212,7 @@ at submission, even if the controls change during remote lookups. A failed
 worktree lookup leaves the dialog and its draft open without saving a launch.
 `sheet-tabs` shows tabs,
 opens the new-tab menu, surfaces a clickable Needs you pill that jumps to the next blocked agent/helper/external session, and
-toggles the workspace between Terminal (default, the `work-mode` stack's `main` tab block) and Chat (the `chat` block; palette commands `sheet-tabs.mode_chat` / `sheet-tabs.mode_terminal`). It
+switches the workspace to the `work-mode` stack child matching the selected tab (Terminal's `main` block, or the `chat` block for chat threads; there is no Chat/Terminal toggle in the tab bar, though `sheet-tabs.mode_chat` / `sheet-tabs.mode_terminal` remain palette commands). It
 remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session in the `work-mode` stack's `external-preview` block). A changed file's diff opens in
 its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), which
 closes like any other tab. The Changes panel keeps VS Code's Merge, Staged and

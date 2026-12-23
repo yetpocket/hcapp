@@ -2107,7 +2107,7 @@ fn sheet_side_renders_external_terminal_agents_and_takeover_dialog(cx: &mut Test
     assert!(preview_tree.contains("\"接管\""), "{preview_tree}");
     assert!(!preview_tree.contains("接管到新终端"), "{preview_tree}");
 
-    // Tab bar shows the external preview tab as active with a close button and no Chat/Terminal toggle.
+    // Tab bar shows the external preview tab as active with a close button.
     let mut tabs_values = fixture(true, props(), updates("current", "current"));
     tabs_values.insert("sharedState".into(), json!({
         "external.preview": {

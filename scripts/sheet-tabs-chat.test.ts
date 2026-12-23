@@ -173,6 +173,14 @@ test("clicking a chat tab switches to Chat and clicking a terminal tab switches 
   expect(h.sharedStore.get("work.mode")).toBe("main");
 });
 
+test("the tab bar has no Chat/Terminal toggle; chat and terminal are separate entries", () => {
+  const h = harness({ chatAgents: [chatAgent()] });
+  const tree = h.view.render(h.cx);
+  expect(findById(tree, "work-mode-toggle")).toBeNull();
+  expect(findById(tree, "mode-chat")).toBeNull();
+  expect(findById(tree, "mode-main")).toBeNull();
+});
+
 test("chat tab shows the provider icon, tab title and live thread status", () => {
   for (const status of ["working", "blocked", "done", "idle"]) {
     const h = harness({ chatAgents: [chatAgent({ status })] });
