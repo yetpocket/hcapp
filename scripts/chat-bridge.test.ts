@@ -2,12 +2,12 @@ import { expect, test } from "bun:test";
 import { chmod, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BRIDGE_SCRIPT } from "../defaults/mods/chat/bridge.js";
+import { BRIDGE_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT } from "../defaults/mods/chat/bridge.js";
 
-const FIFO_WRITER = "import base64,os,sys;fd=os.open(sys.argv[1],os.O_WRONLY);os.write(fd,base64.b64decode(sys.argv[2]));os.close(fd)";
+const FIFO_WRITER = FIFO_WRITE_SCRIPT;
 
 function send(fifo: string, cmd: unknown) {
-  const data = Buffer.from(`${JSON.stringify(cmd)}\n`).toString("base64");
+  const data = encodeFifoCommand(cmd);
   const r = Bun.spawnSync(["python3", "-c", FIFO_WRITER, fifo, data]);
   if (r.exitCode !== 0) throw new Error(r.stderr.toString());
 }
@@ -148,4 +148,12 @@ for line in sys.stdin:
   expect(events.some(e => e.t === "notify" && e.method === "item/agentMessage/delta")).toBe(true);
   expect(events.some(e => e.t === "prompt" && e.prompt.kind === "approval" && e.prompt.requestKind === "command")).toBe(true);
   expect(events.filter(e => e.t === "turn" && e.status === "completed").length).toBe(2);
+});
+
+test("encodeFifoCommand writes UTF-8 JSON lines without browser globals", () => {
+  const cmd = { cmd: "user", text: "你好 😀 \"quote\"\nline", attachments: [] };
+  const hex = encodeFifoCommand(cmd);
+  const decoded = JSON.parse(Buffer.from(hex, "hex").toString("utf8"));
+  expect(decoded).toEqual(cmd);
+  expect(hex).toMatch(/^[0-9a-f]+$/);
 });

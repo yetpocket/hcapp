@@ -114,3 +114,10 @@ test("Codex app-server notifications build the same turn state as exec --json", 
   });
   expect(state.proposedPlan.markdown).toContain("# Plan");
 });
+
+test("chat mod files avoid browser-only globals missing from QuickJS", async () => {
+  for (const file of ["bridge.js", "session.js", "main.js", "providers.js", "storage.js", "commands.js", "minimap.js", "scroll.js", "voice.js", "artifacts.js"]) {
+    const src = await readFile(new URL(`../defaults/mods/chat/${file}`, import.meta.url), "utf8");
+    expect(src, file).not.toMatch(/\bTextEncoder\b|\bTextDecoder\b|\bbtoa\b|\batob\b|\bstructuredClone\b/);
+  }
+});

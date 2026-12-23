@@ -978,7 +978,7 @@ if __name__ == "__main__":
 // Writes one JSON line to a bridge's command FIFO. Kept as a tiny Python
 // snippet because `writeTextFile` replaces files atomically (it would replace
 // the FIFO itself) and base64 avoids every shell-quoting difference.
-export const FIFO_WRITE_SCRIPT = "import base64,os,sys;fd=os.open(sys.argv[1],os.O_WRONLY);os.write(fd,base64.b64decode(sys.argv[2]));os.close(fd)";
+export const FIFO_WRITE_SCRIPT = "import os,sys;fd=os.open(sys.argv[1],os.O_WRONLY);os.write(fd,bytes.fromhex(sys.argv[2]));os.close(fd)";
 
 export function bridgeArgv({ provider, cwd, model, effort, permissionMode, resumeId }) {
   const providerId = provider === "codex" ? "codex" : "claude";
@@ -993,10 +993,38 @@ export function bridgeArgv({ provider, cwd, model, effort, permissionMode, resum
   ];
 }
 
+// QuickJS has no browser text/base64 globals, so encode UTF-8 to hex by hand.
 export function encodeFifoCommand(command) {
   const line = `${JSON.stringify(command)}\n`;
-  const bytes = new TextEncoder().encode(line);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
+  const bytes = [];
+  for (let i = 0; i < line.length; i++) {
+    let code = line.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < line.length) {
+      const next = line.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
+  }
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    hex += (b < 16 ? "0" : "") + b.toString(16);
+  }
+  return hex;
 }

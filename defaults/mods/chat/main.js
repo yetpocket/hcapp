@@ -643,9 +643,15 @@ export default class Chat extends View {
               await writeFifoCommand(session.fifoPath, cmd, { machine: session.machine });
             }
           } catch (err) {
-            thread.bannerError = String(err?.message ?? err);
-            this.persist();
-            cx.notify();
+            const text = String(err?.message ?? err);
+            thread.bannerError = text;
+            const last = queued[queued.length - 1];
+            if (last?.cmd === "user" && session.assistantMsg) {
+              this.finalizeTurn(session, thread, "failed", text, cx);
+            } else {
+              this.persist();
+              cx.notify();
+            }
           }
         });
       }
@@ -881,9 +887,14 @@ export default class Chat extends View {
       try {
         await writeFifoCommand(session.fifoPath, command, { machine: session.machine });
       } catch (err) {
-        thread.bannerError = String(err?.message ?? err ?? "Failed to send to chat session");
-        this.persist();
-        cx.notify();
+        const text = String(err?.message ?? err ?? "Failed to send to chat session");
+        thread.bannerError = text;
+        if (command?.cmd === "user" && session.assistantMsg) {
+          this.finalizeTurn(session, thread, "failed", text, cx);
+        } else {
+          this.persist();
+          cx.notify();
+        }
       }
     });
   }
@@ -1155,20 +1166,39 @@ export default class Chat extends View {
     const effort = launch.effort || prefs.effort || "high";
     const cwd = launch.cwd || ctx.cwd || "";
     const machine = launch.machine ?? ctx.machine ?? null;
-    const thread = createThread({
-      scopeKey: ctx.scopeKey,
-      terminalId: null,
-      spaceId: ctx.spaceId,
-      cwd,
-      machine,
-      prefs: { provider, model, effort, permissionMode },
-    });
     const prompt = String(launch.prompt ?? "").trim();
     const files = Array.isArray(launch.attachments)
       ? launch.attachments.map(normalizeAttachment).filter(Boolean)
       : [];
-    thread.title = deriveThreadTitle(prompt || baseName(cwd) || "New chat");
-    this.threads.unshift(thread);
+    const title = deriveThreadTitle(prompt || baseName(cwd) || "New chat");
+    // Reuse the empty thread a scope auto-creates on first render.
+    const existing = this.findThread(ctx);
+    let thread;
+    if (existing && (existing.messages?.length ?? 0) === 0) {
+      thread = existing;
+      thread.title = title;
+      thread.cwd = cwd;
+      thread.machine = machine;
+      thread.provider = provider;
+      thread.model = model;
+      thread.effort = effort;
+      thread.permissionMode = permissionMode;
+      thread.sessionId = null;
+      thread.bannerError = null;
+      thread.trusted = false;
+      thread.updatedAt = Date.now();
+    } else {
+      thread = createThread({
+        scopeKey: ctx.scopeKey,
+        terminalId: null,
+        spaceId: ctx.spaceId,
+        cwd,
+        machine,
+        prefs: { provider, model, effort, permissionMode },
+      });
+      thread.title = title;
+      this.threads.unshift(thread);
+    }
     this.activeMap[ctx.scopeKey] = thread.id;
     this.persist();
     if (prompt || files.length) {
