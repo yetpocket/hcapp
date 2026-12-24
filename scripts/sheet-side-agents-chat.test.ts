@@ -214,3 +214,23 @@ test("jumping to the next Needs you item from a focused chat thread moves to the
   expect(calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
   expect(calls).toContainEqual(["pane.focus", { pane: "p1" }]);
 });
+
+test("a chat runner terminal is shown once as its chat row and can open its terminal", () => {
+  const terminal = {
+    address: "term1", pane: "p1", space: "s1", space_name: "hcapp", tab: "t2", tab_name: "chat title",
+    status: "working", since: Date.now(), app: "claude-code",
+    program: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, agent: true },
+    title: "chat title", pane_name: null, seq: 1, pinned: false, focused: false, labels: {},
+  };
+  const h = harness({ chatAgents: [chatAgent({ terminal: "term1" })], terminalAgents: [terminal] });
+  const { main } = h.list.splitRows(theme, false, null, 268);
+  expect(findById(main, "agent-term1")).toBeNull();
+  expect(findById(main, "agent-chat:thread1")).not.toBeNull();
+  const btn = findById(main, "agent-terminal-chat:thread1");
+  expect(btn).not.toBeNull();
+  STATES.get(btn)!.clicks[0]({}, { notify() {}, stop_propagation() {}, spawn() {} });
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
+  expect(h.calls).toContainEqual(["space.select", { id: "s1" }]);
+  expect(h.calls).toContainEqual(["tab.select", { id: "t2" }]);
+  expect(h.calls).toContainEqual(["agent.focus", { terminal: "term1" }]);
+});

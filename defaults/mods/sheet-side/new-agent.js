@@ -822,6 +822,8 @@ export class NewAgentDialog {
           if (overlay) closeOverlay(overlay);
           setShared("chat.launch", {
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            createTab: true,
+            existingSpaceId: existingSpace?.id ?? null,
             provider,
             machine: on ?? null,
             cwd: targetFolder || recordedFolder || "",
@@ -832,17 +834,6 @@ export class NewAgentDialog {
             attachments: [...this.attachments],
             at: Date.now(),
           });
-          if (existingSpace) {
-            run("tab.new", { space: existingSpace.id, folder: targetFolder, focus: true });
-          } else {
-            run("space.new", {
-              machine: on ?? "",
-              ...(targetFolder ? { folder: targetFolder } : {}),
-              focus: true,
-            });
-          }
-          run("layout.select", { stack: "work-mode", child: "chat" });
-          setShared("work.mode", "chat");
           run("chat.launch");
           return;
         }

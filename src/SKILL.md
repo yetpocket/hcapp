@@ -126,23 +126,29 @@ Selecting an external terminal agent in the sidebar opens a read-only
 transcript preview (`external-preview`) with a Takeover button that safely
 stops the external CLI process and resumes the session in a new Herdr terminal
 tab.
-The tab bar has no Chat/Terminal toggle: selecting a chat thread or chat tab
-switches the workspace to Chat (`chat`), and selecting a terminal tab switches
-it to Terminal (the `sheet-tabs.mode_chat` / `sheet-tabs.mode_terminal` palette
-commands are still available). Chat is a standalone structured session
-for Claude Code and Codex driven through the stream-json control protocol or
-`codex app-server` JSON-RPC; it shows approvals, questions, plans and a trust
-folder card in chat instead of requiring the terminal.
-Remote chat sessions run under tmux on the remote machine so the core's
-10-minute `hc exec` limit cannot cut long turns; the mod long-polls their log
-file (since `hc exec` buffers remote output until exit) and keeps reading
-across polls, falling back to the direct stream with a clear timeout error
-when tmux is missing. The chat tab's terminal stays a plain shell; the agent
-runs in the bridge, not in that tab.
+The tab bar has a Chat/Terminal toggle (`sheet-tabs.mode_chat` /
+`sheet-tabs.mode_terminal` palette commands too): selecting a chat thread or
+chat tab switches the workspace to Chat (`chat`), selecting a terminal tab
+switches it to Terminal (`main`), and the toggle switches an active chat tab
+to its runner terminal view. Chat is a structured session for Claude Code and
+Codex driven through the stream-json control protocol or `codex app-server`
+JSON-RPC; it shows approvals, questions, plans and a trust folder card in chat
+instead of requiring the terminal.
+A chat-created tab's terminal runs the long-lived chat runner: it owns the
+provider bridges for the tab's threads, prints a readable live trace (prompts,
+tool calls, stderr, retries, exits), reports working/blocked/idle over OSC 7501
+and carries `herdr.chat=1` labels, so herdr-core and Persona see the chat
+agent as a terminal agent and the Terminal toggle shows what the provider is
+doing. The chat mod tails the runner's JSONL log; providers restart inside the
+runner after exit. Remote chat tabs run the same runner as their terminal on
+the remote machine (no tmux needed; the mod long-polls the log since `hc exec`
+buffers output). Chat opened on an ordinary terminal tab still uses a direct
+bridge child process instead of that tab's terminal.
 Chat sessions also appear in the Agents sidebar (published as `chat.agents`)
 with terminal-aligned status, Needs you entries and right-click Pin/Unpin;
-clicking one selects its tab and switches to Chat, and its × ends the chat
-thread. Working chat tabs nest under their space in the Spaces sidebar just
+clicking one selects its tab and switches to Chat, its terminal button opens
+the runner terminal view, and its × ends the chat thread. A chat runner
+terminal's herdr-core agent row is hidden in the sidebar so it appears once. Working chat tabs nest under their space in the Spaces sidebar just
 like terminal agent tabs, and clicking either a nested tab or a top tab
 switches the workspace to Chat or Terminal to match that tab. The Picker lists
 chat tabs with their status and filters, opens them in Chat, and closes the

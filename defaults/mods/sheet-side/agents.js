@@ -378,6 +378,17 @@ export class AgentList {
     else if (agent?.address) run("agent.focus", { terminal: agent.address });
   }
 
+  openChatTerminal(agent) {
+    if (!agent?.terminal) return;
+    clearExternalSelection();
+    ensureTerminalView();
+    if (agent.space && spaces().some(s => s.id === agent.space)) run("space.select", { id: agent.space });
+    if (agent.tab) run("tab.select", { id: agent.tab });
+    const managed = (agents() ?? []).some(a => a && a.address === agent.terminal);
+    if (managed) run("agent.focus", { terminal: agent.terminal });
+    else run("terminal.peek", { terminal: agent.terminal });
+  }
+
   needsYouItems() {
     return this.needsYouCache ?? [];
   }
@@ -648,6 +659,11 @@ export class AgentList {
             .on_click(toggle).tooltip(folded ? "Show helpers" : "Hide helpers"))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))
           .when(folded, btn => btn.child(String(members.length)))))
+        .when(a.chat && Boolean(a.terminal), el => el.child(div().id(`agent-terminal-${a.address}`)
+          .flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
+          .tooltip("Show session terminal")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.openChatTerminal(a); })
+          .child(svg("mods/chat/terminal.svg").size(12))))
         .child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration))
         .child(mark(t, status, byPriority && !a.pinned))
         .when(Boolean(removableSection), el => el.child(div().id(`agent-${removableSection}-x-${a.address}`)
@@ -695,8 +711,10 @@ export class AgentList {
     }
     const all = terminals();
     if (this.persist) this.restorePins(all);
+    const chatList = this.chatAgents();
+    const chatTerminals = new Set(chatList.map(a => a.terminal).filter(Boolean));
     const rawList = [
-      ...agents().map(agent => {
+      ...agents().filter(agent => !chatTerminals.has(agent.address)).map(agent => {
         const request = this.pendingPins.get(agent.address);
         if (!request?.visible) return agent;
         if (request.accepted && agent.pinned === request.pinned) {
@@ -705,7 +723,7 @@ export class AgentList {
         }
         return { ...agent, pinned: request.pinned };
       }),
-      ...this.chatAgents(),
+      ...chatList,
     ];
     const liveAddresses = new Set(rawList.map(a => a.address));
     for (const addr of this.heldDone) {

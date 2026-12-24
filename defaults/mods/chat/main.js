@@ -5,10 +5,10 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
 import {
-  spaces, panes, agents, focused, home, appHome, checking, theme, settings, window, layout, run, exec,
+  spaces, panes, agents, terminals, focused, home, appHome, checking, theme, settings, window, layout, run, exec,
   shared, setShared, openOverlay,
   readTextFile, writeTextFile, knownAgents, pickFiles, pasteClipboard, stageImage,
-  streamStart, streamNext, streamStop,
+  streamStart, streamNext, streamStop, hc,
   nextCommand, notify,
 } from "herdr";
 import {
@@ -18,7 +18,7 @@ import {
   formatRetryStatus,
 } from "./providers.js";
 import {
-  BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, encodeUtf8Hex,
+  BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, encodeUtf8Hex, TAIL_SCRIPT,
   REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS,
   remotePaths, remoteLaunchCommand, shellQuote, utf8ByteLength,
 } from "./bridge.js";
@@ -169,6 +169,15 @@ export default class Chat extends View {
     this.catalogSeq = 0;
     this.remoteHomes = new Map(); // machine -> remote $HOME
     this.sessions = new Map(); // threadId -> structured provider bridge session
+    this.transports = new Map(); // runner terminal address -> shared log transport
+    this.freshRunnerThreads = new Set(); // threads whose runner was launched this app run
+    this.tabRunnerMeta = new Map(); // tabId -> runner terminal metadata (reused by new threads in the tab)
+    for (const t of this.threads) {
+      if (t && t.chatTerminal && (t.tabId || String(t.scopeKey || "").startsWith("tab:"))) {
+        const tabId = t.tabId || String(t.scopeKey).slice(4);
+        if (tabId && !this.tabRunnerMeta.has(tabId)) this.tabRunnerMeta.set(tabId, this.runnerMetaOf(t));
+      }
+    }
     this.remoteTmux = new Map(); // machine -> tmux available (cached)
     this.trustChecks = new Map(); // `${provider}:${machine}:${cwd}` -> { loading, trusted, path }
     this.lastLaunchId = null;
@@ -405,6 +414,7 @@ export default class Chat extends View {
       if (shared("chat.focusAgent")) this.focusChatAgent(cx);
       if (shared("chat.closeAgent")) this.closeChatAgent(cx);
       if (shared("chat.pinAgent")) this.pinChatAgent(cx);
+      this.checkTransports(cx);
       this.publishChatAgents(cx);
       const ctx = this.currentContext();
       const thread = this.activeThread(ctx);
@@ -417,12 +427,15 @@ export default class Chat extends View {
 
   async close() {
     for (const session of this.sessions.values()) {
+      if (session.transport) continue;
       this.cleanupRemote(session.remote);
       if (session.streamId) {
         try { streamStop(session.streamId); } catch {}
       }
     }
     this.sessions.clear();
+    for (const transport of [...this.transports.values()]) this.stopTransport(transport);
+    this.transports.clear();
     if (this.voiceStreamId) {
       streamStop(this.voiceStreamId);
       this.voiceStreamId = null;
@@ -533,6 +546,7 @@ export default class Chat extends View {
         machine: ctx.machine,
         prefs: this.rawPrefs(),
       });
+      this.applyTabRunnerMeta(thread);
       this.threads.unshift(thread);
       this.activeMap[ctx.scopeKey] = thread.id;
       if (!checking()) {
@@ -593,9 +607,24 @@ export default class Chat extends View {
       exitInfo: null,
       staleTurnIds: new Set(),
       restartOnIdle: false,
+      transport: null,
       machine: thread.machine ?? null,
       cwd: thread.cwd || this.currentContext().cwd || "",
     };
+    if (thread.chatTerminal) {
+      const transport = this.ensureTransport(thread, cx);
+      if (transport) {
+        this.sessions.set(thread.id, session);
+        this.attachRunnerSession(session, thread, transport, cx);
+        return session;
+      }
+      // The runner terminal is gone (core restarted, tab recovered): use a direct bridge.
+      thread.chatTerminal = null;
+      thread.chatFifo = null;
+      thread.chatLog = null;
+      thread.chatRunDir = null;
+      thread.chatScript = null;
+    }
     this.sessions.set(thread.id, session);
     if (session.machine) {
       cx.spawn(async cx => {
@@ -615,6 +644,299 @@ export default class Chat extends View {
     }
     this.attachStream(session, thread, cx);
     return session;
+  }
+
+  // ---- Terminal-resident runner transport (chat-created tabs) ----
+
+  runnerMetaOf(thread) {
+    if (!thread || !thread.chatTerminal) return null;
+    return {
+      chatTerminal: thread.chatTerminal,
+      chatFifo: thread.chatFifo || "",
+      chatLog: thread.chatLog || "",
+      chatRunDir: thread.chatRunDir || "",
+      chatScript: thread.chatScript || "",
+      machine: thread.machine ?? null,
+      cwd: thread.cwd || "",
+    };
+  }
+
+  applyTabRunnerMeta(thread) {
+    const tabId = thread?.tabId || (typeof thread?.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
+    const meta = tabId ? this.tabRunnerMeta.get(tabId) : null;
+    if (!meta || thread.chatTerminal) return;
+    thread.chatTerminal = meta.chatTerminal;
+    thread.chatFifo = meta.chatFifo;
+    thread.chatLog = meta.chatLog;
+    thread.chatRunDir = meta.chatRunDir;
+    thread.chatScript = meta.chatScript;
+  }
+
+  stripMachineId(id, machine) {
+    const text = String(id || "");
+    if (machine && text.startsWith(machine + "/")) return text.slice(machine.length + 1);
+    return text;
+  }
+
+  runnerTerminalLive(address) {
+    if (!address) return false;
+    return (terminals() ?? []).some(t => t && t.address === address && t.state === "live");
+  }
+
+  ensureTransport(thread, cx) {
+    const addr = thread?.chatTerminal;
+    if (!addr || !thread.chatLog || !thread.chatFifo) return null;
+    const existing = this.transports.get(addr);
+    if (existing && !existing.done) return existing;
+    if (!this.runnerTerminalLive(addr)) return null;
+    const fresh = this.freshRunnerThreads.has(thread.id);
+    const transport = {
+      addr,
+      terminal: addr,
+      machine: thread.machine ?? null,
+      fifoPath: thread.chatFifo,
+      logPath: thread.chatLog,
+      ready: !fresh,
+      fresh,
+      started: false,
+      done: false,
+      startedAt: Date.now(),
+      byteOffset: 0,
+      streamId: null,
+      pendingCommands: [],
+      sessions: new Map(),
+    };
+    this.transports.set(addr, transport);
+    this.startTransportTail(transport, cx);
+    return transport;
+  }
+
+  attachRunnerSession(session, thread, transport, cx) {
+    session.transport = transport;
+    session.threadId = thread.id;
+    transport.sessions.set(thread.id, session);
+    if (transport.ready) {
+      session.fifoPath = transport.fifoPath;
+      session.ready = true;
+      session.starting = false;
+      this.flushSessionCommands(session, thread, cx);
+    }
+  }
+
+  flushSessionCommands(session, thread, cx) {
+    const queued = session.pendingCommands.splice(0);
+    const transport = session.transport;
+    const localQueued = transport?.pendingCommands?.splice(0) ?? [];
+    const all = [...localQueued, ...queued];
+    if (!all.length) return;
+    cx.spawn(async cx => {
+      for (const cmd of all) {
+        if (this.sessions.get(thread.id) !== session || !session.ready || !session.fifoPath) break;
+        try {
+          await writeFifoCommand(session.fifoPath, cmd, { machine: session.machine });
+        } catch (err) {
+          this.handleCommandWriteError(session, thread, cmd, err, cx);
+          break;
+        }
+      }
+    });
+  }
+
+  startTransportTail(transport, cx) {
+    if (transport.started || transport.done) return;
+    transport.started = true;
+    cx.spawn(async cx => {
+      if (!transport.fresh) {
+        // Reattached after an app restart: skip old log lines and trust the stored FIFO.
+        try {
+          const r = await exec("python3", ["-c", "import os,sys\nprint(os.path.getsize(sys.argv[1]))", transport.logPath], { on: transport.machine || undefined, timeout: 5000 });
+          if (r && r.code === 0) transport.byteOffset = Number(String(r.stdout || "").trim()) || 0;
+        } catch {}
+        if (transport.pendingCommands?.length) {
+          const pending = transport.pendingCommands.splice(0);
+          for (const cmd of pending) {
+            try { await writeFifoCommand(transport.fifoPath, cmd, { machine: transport.machine }); } catch {}
+          }
+        }
+      }
+      if (this.transports.get(transport.addr) !== transport || transport.done) return;
+      if (transport.machine) await this.followRemoteTransport(transport, cx);
+      else await this.followLocalTransport(transport, cx);
+      if (this.transports.get(transport.addr) === transport) this.finishTransport(transport, cx);
+    });
+  }
+
+  async followLocalTransport(transport, cx) {
+    let restarts = 0;
+    while (!transport.done && this.transports.get(transport.addr) === transport) {
+      let sid;
+      try {
+        sid = streamStart("python3", ["-u", "-c", TAIL_SCRIPT, transport.logPath, String(transport.byteOffset)]);
+      } catch (err) {
+        transport.lastError = String(err?.message ?? err ?? "Chat log tail failed");
+        await cx.sleep(400);
+        continue;
+      }
+      transport.streamId = sid;
+      try {
+        for (;;) {
+          const ev = await streamNext(sid);
+          if (!ev) break;
+          if (transport.done || this.transports.get(transport.addr) !== transport) break;
+          if (ev.kind === "stdout") {
+            const line = String(ev.line ?? "");
+            if (!line) continue;
+            transport.byteOffset += utf8ByteLength(line) + 1;
+            this.handleRunnerLogLine(transport, line, cx);
+          } else if (ev.kind === "error") {
+            transport.lastError = ev.message || "Chat log tail error";
+            break;
+          } else if (ev.kind === "exit") {
+            break;
+          }
+        }
+      } finally {
+        try { streamStop(sid); } catch {}
+        if (transport.streamId === sid) transport.streamId = null;
+      }
+      if (transport.done || this.transports.get(transport.addr) !== transport) break;
+      if (!this.runnerTerminalLive(transport.terminal)) break;
+      restarts += 1;
+      if (restarts > 10) break;
+      await cx.sleep(150);
+    }
+  }
+
+  async followRemoteTransport(transport, cx) {
+    let failures = 0;
+    let lastDataAt = Date.now();
+    while (!transport.done && this.transports.get(transport.addr) === transport) {
+      let r = null;
+      try {
+        r = await exec(
+          "python3",
+          ["-c", REMOTE_WAIT_SCRIPT, transport.logPath, String(transport.byteOffset), "10"],
+          { on: transport.machine, timeout: 15000 },
+        );
+      } catch (err) {
+        transport.lastError = String(err?.message ?? err ?? "Chat stream error");
+        failures += 1;
+        if (failures >= 6) break;
+        await cx.sleep(500);
+        continue;
+      }
+      if (transport.done || this.transports.get(transport.addr) !== transport) break;
+      if (!r || r.code !== 0) {
+        failures += 1;
+        if (failures >= 20) break;
+        await cx.sleep(500);
+        continue;
+      }
+      failures = 0;
+      const chunk = String(r.stdout ?? "");
+      if (chunk) {
+        lastDataAt = Date.now();
+        transport.byteOffset += utf8ByteLength(chunk);
+        for (const piece of chunk.split(/\r?\n/)) {
+          const line = piece.trim();
+          if (!line) continue;
+          this.handleRunnerLogLine(transport, line, cx);
+        }
+      } else {
+        await cx.sleep(100);
+        if (Date.now() - lastDataAt >= 5000) {
+          if (!this.runnerTerminalLive(transport.terminal)) break;
+          lastDataAt = Date.now();
+        }
+      }
+    }
+  }
+
+  handleRunnerLogLine(transport, line, cx) {
+    if (!line || !line.startsWith("{")) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (!msg || typeof msg !== "object") return;
+    const tid = msg.threadId ? String(msg.threadId) : "";
+    if (msg.t === "ready") {
+      transport.ready = true;
+      if (msg.fifo) transport.fifoPath = String(msg.fifo);
+      for (const [threadId, session] of [...transport.sessions]) {
+        const thread = this.threads.find(t => t.id === threadId);
+        if (!thread) continue;
+        if (!session.ready) {
+          session.fifoPath = transport.fifoPath;
+          session.ready = true;
+          session.starting = false;
+          this.flushSessionCommands(session, thread, cx);
+        }
+      }
+      cx?.notify?.();
+      return;
+    }
+    let session = tid ? transport.sessions.get(tid) : null;
+    if (!session && !tid && transport.sessions.size === 1) session = transport.sessions.values().next().value;
+    if (!session) return;
+    const thread = this.threads.find(t => t.id === (session.threadId || tid));
+    if (!thread) return;
+    if (msg.t === "exit") {
+      session.exitInfo = msg;
+      this.handleTransportSessionExit(session, thread, cx);
+      return;
+    }
+    this.handleBridgeMessage(session, thread, msg, cx);
+  }
+
+  handleTransportSessionExit(session, thread, cx) {
+    if (this.sessions.get(thread.id) !== session) return;
+    const transport = session.transport;
+    if (transport) transport.sessions.delete(thread.id);
+    this.finalizeSessionExit(session, thread, cx);
+  }
+
+  stopTransport(transport) {
+    if (!transport || transport.done) return;
+    transport.done = true;
+    if (transport.streamId) {
+      try { streamStop(transport.streamId); } catch {}
+      transport.streamId = null;
+    }
+    if (this.transports.get(transport.addr) === transport) this.transports.delete(transport.addr);
+  }
+
+  finishTransport(transport, cx) {
+    if (!transport) return;
+    if (this.transports.get(transport.addr) === transport) this.transports.delete(transport.addr);
+    if (transport.done) return;
+    transport.done = true;
+    if (transport.streamId) {
+      try { streamStop(transport.streamId); } catch {}
+      transport.streamId = null;
+    }
+    for (const [tid, session] of [...transport.sessions]) {
+      transport.sessions.delete(tid);
+      const thread = this.threads.find(t => t.id === tid);
+      if (thread) this.handleTransportSessionExit(session, thread, cx);
+    }
+  }
+
+  checkTransports(cx) {
+    if (checking() || !this.transports.size) return;
+    for (const transport of [...this.transports.values()]) {
+      if (transport.done) continue;
+      if (this.runnerTerminalLive(transport.terminal)) continue;
+      if (transport.fresh && Date.now() - transport.startedAt < 5000) continue;
+      this.finishTransport(transport, cx);
+    }
+  }
+
+  cleanupOrphanTransports() {
+    for (const transport of [...this.transports.values()]) {
+      if (!transport.done) {
+        const used = this.threads.some(t => t.chatTerminal === transport.terminal);
+        if (!used) this.stopTransport(transport);
+      }
+    }
   }
 
   attachStream(session, thread, cx) {
@@ -832,23 +1154,10 @@ export default class Chat extends View {
     const turnId = msg.turnId == null ? "" : String(msg.turnId);
     const staleTurn = Boolean(turnId && ((session.staleTurnIds && session.staleTurnIds.has(turnId)) || (session.turnId && turnId !== session.turnId)));
     if (kind === "ready") {
-      session.fifoPath = String(msg.fifo || "");
+      session.fifoPath = String(msg.fifo || "") || session.fifoPath;
       session.ready = true;
       session.starting = false;
-      const queued = session.pendingCommands.splice(0);
-      if (queued.length) {
-        cx.spawn(async cx => {
-          for (const cmd of queued) {
-            if (this.sessions.get(thread.id) !== session || !session.ready || !session.fifoPath) break;
-            try {
-              await writeFifoCommand(session.fifoPath, cmd, { machine: session.machine });
-            } catch (err) {
-              this.handleCommandWriteError(session, thread, cmd, err, cx);
-              break;
-            }
-          }
-        });
-      }
+      this.flushSessionCommands(session, thread, cx);
       cx.notify();
       return;
     }
@@ -935,6 +1244,18 @@ export default class Chat extends View {
       thread.bannerError = text;
       if (session.assistantMsg) this.finalizeTurn(session, thread, "failed", text, cx);
       else this.replaceSessionEndedError(thread, text);
+      if (session.transport) {
+        // The runner terminal stays: the next message starts a fresh provider turn.
+        const transport = session.transport;
+        transport.sessions.delete(thread.id);
+        this.sessions.delete(thread.id);
+        session.ready = false;
+        session.starting = false;
+        this.persist();
+        this.publishChatAgents();
+        cx.notify();
+        return;
+      }
       this.stopSessionProcess(thread.id, cx, { stopped: false });
       cx.notify();
       return;
@@ -1150,16 +1471,24 @@ export default class Chat extends View {
 
   sendSessionCommand(session, thread, command, cx) {
     if (!session) return;
+    let outbound = command;
+    if (session.transport) {
+      outbound = { ...command, threadId: thread.id };
+      if (outbound.cmd === "user" || outbound.cmd === "steer") {
+        if (!("resumeId" in outbound)) outbound.resumeId = thread.sessionId || "";
+        if (!("provider" in outbound)) outbound.provider = thread.provider || session.provider;
+      }
+    }
     if (!session.ready) {
-      session.pendingCommands.push(command);
+      session.pendingCommands.push(outbound);
       return;
     }
     cx.spawn(async cx => {
       if (this.sessions.get(thread.id) !== session || !session.ready) return;
       try {
-        await writeFifoCommand(session.fifoPath, command, { machine: session.machine });
+        await writeFifoCommand(session.fifoPath, outbound, { machine: session.machine });
       } catch (err) {
-        this.handleCommandWriteError(session, thread, command, err, cx);
+        this.handleCommandWriteError(session, thread, outbound, err, cx);
       }
     });
   }
@@ -1169,9 +1498,20 @@ export default class Chat extends View {
     const session = this.sessions.get(threadId);
     if (session) {
       this.sessions.delete(threadId);
-      this.cleanupRemote(session.remote);
-      if (session.streamId) {
-        try { streamStop(session.streamId); } catch {}
+      if (session.transport) {
+        const transport = session.transport;
+        transport.sessions.delete(threadId);
+        const stopCmd = { cmd: "stop", threadId };
+        if (transport.ready) {
+          writeFifoCommand(transport.fifoPath, stopCmd, { machine: session.machine }).catch(() => {});
+        } else {
+          transport.pendingCommands.push(stopCmd);
+        }
+      } else {
+        this.cleanupRemote(session.remote);
+        if (session.streamId) {
+          try { streamStop(session.streamId); } catch {}
+        }
       }
       if (thread && session.assistantMsg) {
         const am = session.assistantMsg;
@@ -1440,6 +1780,10 @@ export default class Chat extends View {
       ? launch.attachments.map(normalizeAttachment).filter(Boolean)
       : [];
     const title = deriveThreadTitle(prompt || baseName(cwd) || "New chat");
+    if (launch.createTab) {
+      this.consumeRunnerLaunch(launch, { ctx, provider, permissionMode, model, effort, cwd, machine, prompt, files, title }, cx);
+      return;
+    }
     // Reuse the empty thread a scope auto-creates on first render.
     const existing = this.findThread(ctx);
     let thread;
@@ -1483,6 +1827,136 @@ export default class Chat extends View {
     }
     this.publishChatAgents();
     cx.notify();
+  }
+
+  async writeRunnerFile(machine, path, text) {
+    if (!machine) {
+      const existing = await readTextFile(path).catch(() => null);
+      await writeTextFile(path, text, existing);
+      return;
+    }
+    await this.writeRemoteFile(machine, path, text);
+  }
+
+  consumeRunnerLaunch(launch, args, cx) {
+    const { provider, permissionMode, model, effort, cwd, machine, prompt, files, title } = args;
+    const existingSpaceId = launch.existingSpaceId || "";
+    cx.spawn(async cx => {
+      try {
+        const rawId = String(launch.id || makeId("run")).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 36) || makeId("run");
+        const id = `${rawId}-${Math.random().toString(36).slice(2, 6)}`;
+        const runDir = machine ? `/tmp/herdr-chat-${id}` : `${appHome()}/data/chat/runs/${id}`;
+        const script = `${runDir}/runner.py`;
+        const fifo = `${runDir}/in.fifo`;
+        const log = `${runDir}/events.log`;
+        if (machine) {
+          const mk = await exec("sh", ["-c", `mkdir -p ${shellQuote(runDir)} && : > ${shellQuote(log)}`], { on: machine, timeout: 10000 });
+          if (!mk || mk.code !== 0) throw new Error((mk?.stderr || mk?.stdout || "cannot prepare chat runner folder").trim());
+          await this.writeRunnerFile(machine, script, BRIDGE_SCRIPT);
+        } else {
+          // writeTextFile makes parent folders; an empty log lets the tail read the runner's "ready".
+          await this.writeRunnerFile(null, script, BRIDGE_SCRIPT);
+          const existingLog = await readTextFile(log).catch(() => null);
+          await writeTextFile(log, "", existingLog);
+        }
+        const runnerArgv = ["python3", "-u", script, ...bridgeArgs({
+          provider, cwd, model, effort, permissionMode, resumeId: "", fifoPath: fifo, logPath: log,
+        })];
+        const beforeTabIds = new Set();
+        for (const sp of spaces() ?? []) for (const tb of sp.tabs ?? []) beforeTabIds.add(tb.id);
+        const beforeTerminals = new Set((terminals() ?? []).map(t => t?.address).filter(Boolean));
+        if (existingSpaceId) {
+          run("tab.new", { space: existingSpaceId, folder: cwd, argv: runnerArgv, focus: true });
+        } else {
+          run("space.new", { machine: machine ?? "", folder: cwd, argv: runnerArgv, focus: true });
+        }
+        let tab = null;
+        let space = null;
+        for (let i = 0; i < 60 && !tab; i++) {
+          const all = spaces() ?? [];
+          if (existingSpaceId) {
+            const sp = all.find(s => s.id === existingSpaceId);
+            const found = (sp?.tabs ?? []).find(tb => !beforeTabIds.has(tb.id));
+            if (found) { tab = found; space = sp; }
+          } else {
+            for (const sp of all) {
+              const found = (sp.tabs ?? []).find(tb => !beforeTabIds.has(tb.id));
+              if (found) { tab = found; space = sp; break; }
+            }
+          }
+          if (!tab) await cx.sleep(50);
+        }
+        if (!tab || !space) throw new Error("The chat tab did not appear");
+        const localTab = this.stripMachineId(tab.id, machine);
+        const localSpace = this.stripMachineId(space.id, machine);
+        let term = null;
+        for (let i = 0; i < 60 && !term; i++) {
+          const recs = (terminals() ?? []).filter(t => t && t.state === "live");
+          term = recs.find(t =>
+            t.labels?.["herdr.tab"] === localTab
+            && (!t.labels?.["herdr.space"] || t.labels?.["herdr.space"] === localSpace)
+          ) ?? null;
+          if (!term) {
+            const fresh = recs.filter(t => !beforeTerminals.has(t.address));
+            if (fresh.length === 1) term = fresh[0];
+          }
+          if (!term) await cx.sleep(50);
+        }
+        const thread = createThread({
+          scopeKey: `tab:${tab.id}`,
+          terminalId: null,
+          spaceId: space.id,
+          tabId: tab.id,
+          cwd,
+          machine,
+          prefs: { provider, model, effort, permissionMode },
+        });
+        thread.title = title;
+        thread.agentVisible = true;
+        thread.finishedAt = null;
+        thread.seenAt = null;
+        thread.provider = provider;
+        thread.model = model;
+        thread.effort = effort;
+        thread.permissionMode = permissionMode;
+        if (term?.address) {
+          thread.chatTerminal = term.address;
+          thread.chatFifo = fifo;
+          thread.chatLog = log;
+          thread.chatRunDir = runDir;
+          thread.chatScript = script;
+          this.freshRunnerThreads.add(thread.id);
+          const meta = this.runnerMetaOf(thread);
+          if (meta) this.tabRunnerMeta.set(tab.id, meta);
+        }
+        this.threads.unshift(thread);
+        this.activeMap[threadScopeKey(thread)] = thread.id;
+        if (!existingSpaceId) run("space.select", { id: space.id });
+        run("tab.select", { id: tab.id });
+        run("tab.rename", { id: tab.id, name: title });
+        run("layout.select", { stack: "work-mode", child: "chat" });
+        setShared("work.mode", "chat");
+        this.persist();
+        this.publishChatAgents();
+        cx.notify();
+        if (term?.address && typeof hc === "function") {
+          cx.spawn(async () => {
+            try {
+              await hc(["label", term.address, "herdr.chat=1", `herdr.chat.thread=${thread.id}`]);
+            } catch {}
+          });
+        }
+        if (prompt || files.length) {
+          this.sendCurrent(cx, prompt, { attachments: files });
+        } else {
+          try { this.input.focus(); } catch {}
+        }
+        this.publishChatAgents();
+        cx.notify();
+      } catch (err) {
+        notify({ title: "Could not start chat", body: String(err?.message ?? err), level: "error" });
+      }
+    });
   }
 
   chatLayoutRoot() {
@@ -1565,7 +2039,7 @@ export default class Chat extends View {
         focused: chatVisible && tabId === ctx.tabId && activeThread?.id === thread.id,
         labels: {},
         pane: null,
-        terminal: null,
+        terminal: thread.chatTerminal || null,
       });
     }
     return out;
@@ -1575,7 +2049,7 @@ export default class Chat extends View {
     if (checking()) return;
     this.pruneClosedChatTabs(cx);
     const list = this.chatAgentRecords();
-    const sig = JSON.stringify(list.map(a => [a.address, a.title, a.status, a.tab, a.space, a.focused, a.cwd, a.provider, a.pinned]));
+    const sig = JSON.stringify(list.map(a => [a.address, a.title, a.status, a.tab, a.space, a.focused, a.cwd, a.provider, a.pinned, a.terminal]));
     if (sig === this.chatAgentsSig) return;
     this.chatAgentsSig = sig;
     try { setShared("chat.agents", list); } catch {}
@@ -1623,9 +2097,19 @@ export default class Chat extends View {
         keep.tabId = null;
         keep.agentVisible = false;
         keep.carried = true;
+        keep.chatTerminal = null;
+        keep.chatFifo = null;
+        keep.chatLog = null;
+        keep.chatRunDir = null;
+        keep.chatScript = null;
         this.activeMap["space:__global__"] = keep.id;
         this.carriedThreadId = keep.id;
       }
+      for (const thread of gone) {
+        const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
+        if (tabId) this.tabRunnerMeta.delete(tabId);
+      }
+      this.cleanupOrphanTransports();
       this.chatAgentsSig = "";
       this.persist();
     } finally {
@@ -1711,10 +2195,16 @@ export default class Chat extends View {
     }
     if (tabId) {
       const otherThreads = this.threads.some(t => t.agentVisible && (t.tabId || (typeof t.scopeKey === "string" && t.scopeKey.startsWith("tab:") ? t.scopeKey.slice(4) : null)) === tabId);
-      const terminalAgentInTab = (agents() ?? []).some(a => a && a.tab === tabId);
+      const chatTerminals = new Set(this.threads.map(t => t.chatTerminal).filter(Boolean));
+      if (thread.chatTerminal) chatTerminals.add(thread.chatTerminal);
+      const terminalAgentInTab = (agents() ?? []).some(a => a && a.tab === tabId && !chatTerminals.has(a.address));
       const tabStillExists = spaces().some(s => (s.tabs ?? []).some(tab => tab.id === tabId));
-      if (tabStillExists && !otherThreads && !terminalAgentInTab) run("tab.close", { id: tabId });
+      if (tabStillExists && !otherThreads && !terminalAgentInTab) {
+        run("tab.close", { id: tabId });
+        this.tabRunnerMeta.delete(tabId);
+      }
     }
+    this.cleanupOrphanTransports();
     this.persist();
     this.publishChatAgents();
     cx?.notify();
@@ -2375,6 +2865,7 @@ export default class Chat extends View {
       },
     });
     forked.title = `${thread.title || "Chat"} (fork)`;
+    this.applyTabRunnerMeta(forked);
     forked.messages = [
       ...slice,
       {
@@ -2856,6 +3347,7 @@ export default class Chat extends View {
       machine: ctx.machine,
       prefs: this.rawPrefs(),
     });
+    this.applyTabRunnerMeta(thread);
     this.threads.unshift(thread);
     this.activeMap[ctx.scopeKey] = thread.id;
     this.persist();
@@ -2882,12 +3374,21 @@ export default class Chat extends View {
     this.stopSessionProcess(threadId, cx, { stopped: false });
     this.trustPrompts.delete(threadId);
     this.pendingTrustSends.delete(threadId);
+    const removed = this.threads.find(t => t.id === threadId);
     this.threads = this.threads.filter(t => t.id !== threadId);
     const ctx = this.currentContext();
     if (this.activeMap[ctx.scopeKey] === threadId) {
       const next = this.scopeThreads(ctx.scopeKey)[0];
       if (next) this.activeMap[ctx.scopeKey] = next.id;
       else delete this.activeMap[ctx.scopeKey];
+    }
+    if (removed?.chatTerminal) {
+      const tabId = removed.tabId || (typeof removed.scopeKey === "string" && removed.scopeKey.startsWith("tab:") ? removed.scopeKey.slice(4) : null);
+      const sameTab = this.threads.some(t => t.agentVisible && tabId && (t.tabId || (typeof t.scopeKey === "string" && t.scopeKey.startsWith("tab:") ? t.scopeKey.slice(4) : null)) === tabId);
+      if (!sameTab) {
+        if (tabId) this.tabRunnerMeta.set(tabId, this.runnerMetaOf(removed));
+        this.cleanupOrphanTransports();
+      }
     }
     this.persist();
     this.publishChatAgents();

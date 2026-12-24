@@ -83,7 +83,9 @@ function makeScrollHandle() {
 function harness(options: {
   spaces?: any[];
   panes?: any[];
+  terminals?: any[];
   terminalAgents?: any[];
+  simulateRun?: boolean;
   homeDir?: string;
   files?: Record<string, string>;
   initialShared?: Record<string, unknown>;
@@ -91,7 +93,7 @@ function harness(options: {
   layoutActive?: string;
   execOverride?: (cmd: string, args: string[], opts: any) => any;
 } = {}) {
-  const state = {
+  const state: any = {
     spaces: options.spaces ?? [{
       id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
       tabs: [
@@ -100,6 +102,7 @@ function harness(options: {
       ],
     }],
     panes: options.panes ?? [],
+    terminals: options.terminals ?? [],
     layout: { id: "root", children: [{ id: "work-mode", type: "stack", active: options.layoutActive ?? "chat" }] },
     focused: null as any,
     visible: true,
@@ -111,6 +114,7 @@ function harness(options: {
   const storageData = new Map<string, string>(Object.entries(options.initialStorage ?? {}));
   const sharedStore = new Map<string, unknown>(Object.entries(options.initialShared ?? {}));
   const calls: unknown[][] = [];
+  const hcCalls: string[][] = [];
   const fifoWrites: { path: string; command: any; opts: any }[] = [];
   const execCalls: unknown[][] = [];
   const notifications: any[] = [];
@@ -138,6 +142,8 @@ function harness(options: {
     Scrollbar: { horizontal: () => element(), vertical: () => element(), new: () => element() },
     spaces: () => state.spaces,
     panes: () => state.panes,
+    terminals: () => state.terminals,
+    hc: async (args: string[]) => { hcCalls.push(args); return { code: 0, stdout: "", stderr: "" }; },
     agents: () => options.terminalAgents ?? [],
     focused: () => state.focused,
     home: () => homeDir,
@@ -147,7 +153,31 @@ function harness(options: {
     settings: () => ({}),
     window: () => ({ visible: state.visible, platform: "macos" }),
     layout: () => state.layout,
-    run: (...args: unknown[]) => calls.push(args),
+    run: (...args: unknown[]) => {
+      calls.push(args);
+      if (!options.simulateRun) return;
+      const [name, raw] = args as [string, any];
+      const addTab = (space: any, id: string) => {
+        for (const sp of state.spaces) for (const tb of sp.tabs ?? []) tb.active = false;
+        const tab = { id, name: "3", named: false, active: true, settled: false };
+        space.tabs.push(tab);
+        state.terminals.push({ address: `term-${id}`, state: "live", labels: { "herdr.tab": id, "herdr.space": space.id } });
+        return tab;
+      };
+      if (name === "tab.new" && raw?.space) {
+        const sp = state.spaces.find((x: any) => x.id === raw.space);
+        if (sp) { addTab(sp, `t${state.spaces.reduce((n: number, x: any) => n + (x.tabs?.length ?? 0), 0) + 10}`); sp.active = true; }
+      } else if (name === "space.new") {
+        for (const sp of state.spaces) sp.active = false;
+        const sp = { id: `s${state.spaces.length + 1}`, name: raw?.folder ?? "space", folder: raw?.folder ?? "", machine: raw?.machine || null, active: true, tabs: [] as any[] };
+        state.spaces.push(sp);
+        addTab(sp, `t${state.spaces.length * 10 + 1}`);
+      } else if (name === "tab.select" && raw?.id) {
+        for (const sp of state.spaces) for (const tb of sp.tabs ?? []) tb.active = tb.id === raw.id;
+      } else if (name === "space.select" && raw?.id) {
+        for (const sp of state.spaces) sp.active = sp.id === raw.id;
+      }
+    },
     exec: async (cmd: string, args: string[], opts: any = {}) => {
       execCalls.push([cmd, args, opts]);
       const forced = options.execOverride?.(cmd, args, opts);
@@ -219,7 +249,7 @@ function harness(options: {
     setItem: (k: string, v: string) => { storageData.set(k, v); },
     removeItem: (k: string) => { storageData.delete(k); },
   });
-  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, encodeFifoCommand, encodeUtf8Hex, utf8ByteLength, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, shellQuote };`)();
+  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, encodeFifoCommand, encodeUtf8Hex, utf8ByteLength, TAIL_SCRIPT, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, shellQuote };`)();
   const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt, CLAUDE_TRUST_REMOTE_SCRIPT, CODEX_TRUST_REMOTE_SCRIPT };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
 
   const mainValues = {
@@ -267,7 +297,7 @@ function harness(options: {
   const runAfterTimers = () => { const list = afterTimers.splice(0); for (const t of list) t.fn(cx); };
   const runEveryTimers = () => { for (const t of everyTimers) t.fn(cx); };
   return {
-    chat, cx, state, files, storageData, sharedStore, calls, fifoWrites, execCalls, notifications, session,
+    chat, cx, state, files, storageData, sharedStore, calls, hcCalls, fifoWrites, execCalls, notifications, session,
     streamStops, tasks, errors, streams, stream, pushStreamEvent, pushBridge, pushCommand,
     runAfterTimers, runEveryTimers, tick, settle, cxNotify: () => notifyCount,
     failFifo(fn: typeof fifoFailure) { fifoFailure = fn; },
@@ -1045,4 +1075,67 @@ test("a failed Claude API turn shows the provider error and clears the thinking 
   expect(failed.streaming).toBe(false);
   expect(failed.retry).toBeNull();
   expect(h.chat.isThreadRunning(thread)).toBe(false);
+});
+
+
+test("a chat launch creates a runner-backed tab, follows its log, and keeps the runner across provider exits", async () => {
+  const launchRunner = { ...launch, id: "launch-runner", createTab: true, existingSpaceId: "s1", prompt: "Fix the bug" };
+  const h = harness({ simulateRun: true, initialShared: { "chat.launch": launchRunner } });
+  h.pushCommand("launch");
+  await h.settle(40);
+  const thread = h.chat.threads[0];
+  expect(thread).toBeDefined();
+  expect(thread.chatTerminal).toBe(`term-${thread.tabId}`);
+  const tabCall = h.calls.find(c => c[0] === "tab.new");
+  expect(tabCall).toBeDefined();
+  const tabArgs = tabCall![1] as any;
+  expect(tabArgs.folder).toBe("/repo");
+  expect(tabArgs.argv[0]).toBe("python3");
+  expect(String(tabArgs.argv[2])).toContain("runner.py");
+  expect(tabArgs.argv).toContain("claude");
+  expect(tabArgs.argv).toContain(thread.chatFifo);
+  expect(h.calls).toContainEqual(["tab.rename", { id: thread.tabId, name: "Fix the bug" }]);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+  // The runner terminal gets the Persona/hc contract label.
+  expect(h.hcCalls.some(a => a[0] === "label" && a.includes("herdr.chat=1"))).toBe(true);
+  expect((h.sharedStore.get("chat.agents") as any[])[0]).toMatchObject({
+    chat: true, terminal: thread.chatTerminal, title: "Fix the bug",
+  });
+
+  // The mod tails the runner log and queues the first message until the runner is ready.
+  const tail = h.lastStream!;
+  expect(tail.cmd).toBe("python3");
+  expect(h.fifoWrites).toHaveLength(0);
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "ready", fifo: thread.chatFifo }) });
+  await h.tick();
+  expect(h.fifoWrites.at(-1)).toMatchObject({
+    path: thread.chatFifo,
+    command: { cmd: "user", text: "Fix the bug", threadId: thread.id, resumeId: "" },
+  });
+
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "turn", status: "started", threadId: thread.id }) });
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ ...claudeAssistant("Here is the fix."), threadId: thread.id }) });
+  await h.tick();
+  expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "Here is the fix.", streaming: true });
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "turn", status: "completed", threadId: thread.id }) });
+  await h.tick();
+  expect(thread.messages.at(-1)).toMatchObject({ streaming: false, text: "Here is the fix." });
+  expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("idle");
+
+  // A provider exit detaches the session but leaves the terminal and its transport alive.
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "exit", code: 1, stderr: "boom", threadId: thread.id }) });
+  await h.tick();
+  expect(h.chat.sessions.has(thread.id)).toBe(false);
+  expect(h.chat.transports.has(thread.chatTerminal)).toBe(true);
+  expect(h.streamStops).not.toContain(tail.id);
+
+  // The next message reuses the same runner terminal and FIFO without starting a second tail.
+  h.chat.draft = "Again";
+  h.chat.input.set_value("Again");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  expect(h.chat.sessions.has(thread.id)).toBe(true);
+  expect(h.chat.sessions.get(thread.id).transport).toBe(h.chat.transports.get(thread.chatTerminal));
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "user", text: "Again", threadId: thread.id });
+  expect(h.streams.size).toBe(1);
 });

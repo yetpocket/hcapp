@@ -358,3 +358,72 @@ for line in sys.stdin:
   expect(turn.error).toContain("subtype=success");
   expect(turn.error).toContain("api key helper failed");
 });
+
+
+test("terminal runner writes structured events to its log and a readable trace with OSC 7501 status", async () => {
+  const argsFile = join(await mkdtemp(join(tmpdir(), "herdr-chat-args-")), "args.txt");
+  const bin = await fakeBin("claude", `#!/usr/bin/env python3
+import sys, json, os
+args = sys.argv[1:]
+open(os.environ["FAKE_ARGS"], "a").write(" ".join(args) + "\\n")
+out = lambda o: (sys.stdout.write(json.dumps(o) + "\\n"), sys.stdout.flush())
+out({"type":"system","subtype":"init","session_id":"sess-term","model":"claude-test"})
+n = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    if msg.get("type") != "user": continue
+    n += 1
+    out({"type":"assistant","session_id":"sess-term","message":{"id":"m%d" % n,"model":"claude-test","content":[{"type":"text","text":"Reply %d" % n}]}})
+    out({"type":"result","subtype":"success","session_id":"sess-term","result":"Reply %d" % n,"duration_ms":5})
+    sys.exit(0)
+`);
+  const dir = await mkdtemp(join(tmpdir(), "herdr-chat-run-"));
+  const fifo = join(dir, "in.fifo");
+  const log = join(dir, "events.log");
+  const proc = Bun.spawn(["python3", "-u", "-c", BRIDGE_SCRIPT, "claude", bin, "", "", "acceptEdits", "", fifo, log], {
+    stdout: "pipe", stderr: "pipe", env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_ARGS: argsFile },
+  });
+  let stdout = "";
+  (async () => {
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      stdout += dec.decode(value, { stream: true });
+    }
+  })();
+  const waitFor = async (fn: () => Promise<boolean>, ms = 8000) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (await fn()) return;
+      await new Promise(r => setTimeout(r, 40));
+    }
+    throw new Error("timed out; stdout=" + stdout);
+  };
+  const logText = async () => readFile(log, "utf8").catch(() => "");
+  await waitFor(async () => (await logText()).includes('"t": "ready"') || (await logText()).includes('"t":"ready"'));
+  expect(stdout).toContain("\x1b]7501;state=idle:app=claude-code");
+
+  send(fifo, { cmd: "user", threadId: "thread-a", text: "hello", attachments: [] });
+  await waitFor(async () => (await logText()).includes('"status": "completed"') || (await logText()).includes('"status":"completed"'));
+  const events = (await logText()).trim().split("\n").map(l => JSON.parse(l));
+  expect(events.find(e => e.t === "session" && e.threadId === "thread-a")?.sessionId).toBe("sess-term");
+  expect(events.some(e => e.t === "turn" && e.status === "completed" && e.threadId === "thread-a")).toBe(true);
+  expect(stdout).toContain("state=working");
+  expect(stdout).toContain("you: hello");
+  expect(stdout).toContain("claude: Reply 1");
+  expect(stdout).toContain("turn completed");
+
+  // After the provider exits, the runner stays alive for the next message and resumes the session.
+  await waitFor(async () => (await logText()).includes('"t": "exit"') || (await logText()).includes('"t":"exit"'));
+  send(fifo, { cmd: "user", threadId: "thread-a", text: "again", attachments: [] });
+  await waitFor(async () => (await logText()).split("completed").length >= 3);
+  const starts = (await readFile(argsFile, "utf8")).trim().split("\n");
+  expect(starts.length).toBeGreaterThanOrEqual(2);
+  expect(starts[1]).toContain("--resume sess-term");
+  proc.kill();
+}, 15000);

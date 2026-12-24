@@ -195,7 +195,7 @@ and optional worktree). When the model list overflows, scrolling over it
 moves only that list. Clicking the Spaces or Agents heading collapses that
 section independently to its header (so the other takes the remaining sidebar,
 or both stay collapsed).
-New Agent's Chat mode creates a tab for the chosen folder, switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab. Chat threads publish to `chat.agents` and appear in the Agents sidebar like terminal agents (working/done/blocked/idle status, Needs you queue, click to focus their tab and switch to Chat, right-click Pin/Unpin, x to end the thread and close its tab). Working chat tabs also nest under their space in the Spaces sidebar, and clicking a nested or top tab switches the workspace to that tab's mode (Chat for chat threads, Terminal for terminal tabs); the tab bar shows the provider icon and live thread status. The Picker includes chat tabs with their thread status and filters, selects the thread and switches to Chat, and Ctrl/Cmd+D ends the chat thread the same way as its sidebar ×. Closing a chat tab from the tab bar, menu or a space ends its bridge session and removes its thread; if that was the last tab and Chat is on screen, the newest conversation stays open in the workspace and attaches to the next tab that opens.
+New Agent's Chat mode creates a tab for the chosen folder whose terminal runs the chat runner for that tab (the runner owns the provider bridge, emits OSC 7501 status for herdr-core/Persona and prints a readable session trace), switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab. The runner terminal carries the `herdr.chat=1` label (and `herdr.chat.thread=<thread id>`) so Persona recognizes chat-managed terminals. Chat threads publish to `chat.agents` and appear in the Agents sidebar like terminal agents (working/done/blocked/idle status, Needs you queue, click to focus their tab and switch to Chat, right-click Pin/Unpin, x to end the thread and close its tab). Working chat tabs also nest under their space in the Spaces sidebar, and clicking a nested or top tab switches the workspace to that tab's mode (Chat for chat threads, Terminal for terminal tabs); the tab bar shows the provider icon and live thread status. The Picker includes chat tabs with their thread status and filters, selects the thread and switches to Chat, and Ctrl/Cmd+D ends the chat thread the same way as its sidebar ×. Closing a chat tab from the tab bar, menu or a space ends its bridge session and removes its thread; if that was the last tab and Chat is on screen, the newest conversation stays open in the workspace and attaches to the next tab that opens.
 External terminal agents found outside Herdr appear under `终端 Agent`; clicking
 an external row previews its read-only conversation in `external-preview`, and
 its × stops the CLI process directly.
@@ -212,7 +212,7 @@ at submission, even if the controls change during remote lookups. A failed
 worktree lookup leaves the dialog and its draft open without saving a launch.
 `sheet-tabs` shows tabs,
 opens the new-tab menu, surfaces a clickable Needs you pill that jumps to the next blocked agent/helper/external session, and
-switches the workspace to the `work-mode` stack child matching the selected tab (Terminal's `main` block, or the `chat` block for chat threads; there is no Chat/Terminal toggle in the tab bar, though `sheet-tabs.mode_chat` / `sheet-tabs.mode_terminal` remain palette commands). It
+switches the workspace to the `work-mode` stack child matching the selected tab (Terminal's `main` block, or the `chat` block for chat threads), and its Chat/Terminal toggle (`sheet-tabs.mode_chat` / `sheet-tabs.mode_terminal` palette commands too) switches the active chat tab to its runner terminal view (the live trace of what the provider is doing) and back. It
 remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session in the `work-mode` stack's `external-preview` block). A changed file's diff opens in
 its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), which
 closes like any other tab. The Changes panel keeps VS Code's Merge, Staged and
@@ -248,11 +248,17 @@ The Picker supports status filter chips (All, Needs you, Working, Done, This spa
 external CLI agent (Claude Code or Codex running outside herdr-core) with a
 bottom Takeover bar that safely stops the original CLI process and resumes the
 session inside a new Herdr terminal tab.
-`chat` is a standalone structured chat view for Claude Code and Codex; it does
-not sync with or drive a terminal. Each thread owns a provider session driven
-through `bridge.js` (Claude Code's stream-json control protocol via
-`claude -p --input-format stream-json --output-format stream-json`, or Codex's
-`codex app-server` JSON-RPC over a FIFO bridge). Replies, thinking, tool calls,
+`chat` is a structured chat view for Claude Code and Codex; its threads in a
+chat-created tab share one terminal-resident `bridge.js` runner (the tab's
+terminal, visible with the tab bar's Terminal toggle as a readable session
+trace: prompts, tool calls, stderr, retries, exits; status is reported over
+OSC 7501 and `herdr.chat` labels mark the terminal for Persona). Provider
+sessions still run through the structured protocols (Claude Code's
+stream-json control protocol via `claude -p --input-format stream-json
+--output-format stream-json`, or Codex's `codex app-server` JSON-RPC) over a
+FIFO bridge and a per-run log file; chat does not require typing into the
+terminal. Chat opened on an ordinary terminal tab falls back to a direct
+bridge child process (not in that tab's terminal). Replies, thinking, tool calls,
 plans, todos, context usage and errors render as structured, selectable text.
 Approvals, questions, plan approval and permission requests appear as prompt
 cards in chat (options, question forms, feedback); Enter sends immediately,
@@ -266,16 +272,21 @@ the answer in the thread machine's `~/.claude.json`
 trust dialog. Threads persist per tab with history,
 model/effort/permission pickers, `@` files, `$` skills, `/` commands (including
 `/fork`), attachments, find, minimap, fork/retry, plan saving, voice and
-artifact export. A chat session whose bridge exited and cleaned up its FIFO
-reports the provider's own error cleanly instead of a Python traceback, and
-the next send starts a fresh session. The bridge resolves the provider CLI
+artifact export. The runner stays alive when a provider exits, reports the
+exited session's error cleanly (no Python traceback), and starts a fresh
+provider turn on the next send, resuming the thread's session id when one
+exists. A runner killed with its tab leaves the thread; the next send falls
+back to a direct bridge. The bridge resolves the provider CLI
 through the app's PATH, the login shell's PATH (including interactive nvm
 credentials), and node's usual bin folders, so remote and launcher-started
-chats find `claude`/`codex` too. Remote chat sessions run in a detached tmux
-session on the machine and the mod long-polls its log file (since `hc exec`
-buffers remote output until the command exits), so long turns survive; without
-tmux the 10-minute limit is reported clearly. The chat tab's terminal stays a
-plain shell; the agent runs in the bridge, not in that tab. A turn that ends
+chats find `claude`/`codex` too. Remote chat tabs start the same runner as their terminal on the remote
+machine, and the mod long-polls its log file (since `hc exec` buffers remote
+output until the command exits); long turns no longer depend on tmux or the
+10-minute exec cap. Ordinary terminal tabs on a remote machine still use the
+direct bridge with tmux fallback and a clear timeout error. The chat agent's
+core terminal appears once in the Agents sidebar as its chat row (a small
+terminal button opens the session terminal); the sidebar hides the duplicate
+herdr-core agent row for chat-runner terminals. A turn that ends
 without any reply shows an explicit error naming the provider's result subtype
 and its stderr tail instead of a blank message. A turn that ends while you are not looking
 at that conversation posts a notification with the start of its reply; click

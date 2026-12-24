@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, setShared, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { TakeoverDialog } from "./external-agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
@@ -84,7 +84,9 @@ export default class SheetSide extends View {
   // "Agents 12": the window has no status row to count them. Grouped by space
   // (or when collapsed), no "Needs you" group says how many need you, so the heading does.
   agentsTitle(t, collapsed = false) {
-    const list = agents();
+    const chatList = this.agents?.chatAgents ? this.agents.chatAgents() : (Array.isArray(shared("chat.agents")) ? shared("chat.agents").filter(a => a && a.chat && a.terminal) : []);
+    const chatTerminals = new Set(chatList.map(a => a.terminal).filter(Boolean));
+    const list = agents().filter(a => !chatTerminals.has(a.address));
     const total = list.length + (this.agents ? this.agents.externalCount() + this.agents.chatCount() : 0);
     const needsList = this.agents ? this.agents.needsYouItems() : list.filter(a => a.status === "blocked");
     const needs = (collapsed || groupedBySpace()) ? needsList.length : 0;

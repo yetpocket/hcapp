@@ -16,6 +16,7 @@ import mimetypes
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,12 +29,263 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", 
 def is_image_path(path):
     return str(path or "").lower().endswith(IMAGE_EXT)
 
+_TLS = threading.local()
+_OUT_LOCK = threading.Lock()
+_TERMINAL_OUT = None
+
 def emit(obj):
     try:
+        tid = getattr(_TLS, "thread_id", None) or (obj.get("threadId") if isinstance(obj, dict) else None)
+        if _TERMINAL_OUT is not None:
+            _TERMINAL_OUT.emit(tid, obj)
+            return
+        if tid and isinstance(obj, dict) and "threadId" not in obj:
+            obj = dict(obj)
+            obj["threadId"] = tid
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
     except Exception:
         pass
+
+def spawn_tagged(tid, target, args=(), name=None):
+    def run():
+        if tid:
+            _TLS.thread_id = tid
+        target(*args)
+    threading.Thread(target=run, name=name, daemon=True).start()
+
+class TerminalOutput:
+    """Log writer, human-readable terminal trace and OSC 7501 status for a tab runner."""
+
+    def __init__(self, log_path, app, cwd, provider):
+        self.log_path = log_path
+        self.app = app
+        self.cwd = cwd or ""
+        self.provider = provider
+        self.lock = threading.Lock()
+        self.states = {}
+        self.thread_apps = {}
+        self.last_status = ""
+        self.on_event = None
+        self.log = None
+        try:
+            parent = os.path.dirname(log_path) or "."
+            os.makedirs(parent, exist_ok=True)
+            self.log = open(log_path, "a", encoding="utf-8")
+        except Exception:
+            self.log = None
+
+    def write_term(self, text):
+        try:
+            with _OUT_LOCK:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+        except Exception:
+            pass
+
+    def clean(self, text, limit=300):
+        s = str(text or "").replace("\r", "").replace("\x1b", "")
+        s = " ".join(s.split())
+        if len(s) > limit:
+            s = s[:limit - 1] + "…"
+        return s
+
+    def line(self, sym, text, limit=300):
+        self.write_term(time.strftime("%H:%M:%S") + " " + sym + " " + self.clean(text, limit) + "\n")
+
+    def emit(self, tid, obj):
+        if not isinstance(obj, dict):
+            return
+        tid = tid or "default"
+        if "threadId" not in obj:
+            obj = dict(obj)
+            obj["threadId"] = tid
+        try:
+            line = json.dumps(obj, ensure_ascii=False)
+            with self.lock:
+                if self.log is not None:
+                    self.log.write(line + "\n")
+                    self.log.flush()
+        except Exception:
+            pass
+        try:
+            self.react(tid, obj)
+        except Exception:
+            pass
+        if self.on_event is not None:
+            try:
+                self.on_event(tid, obj)
+            except Exception:
+                pass
+        try:
+            self.publish_status()
+        except Exception:
+            pass
+
+    def set_state(self, tid, state, kind="", msg=""):
+        with self.lock:
+            if state in ("", "idle"):
+                self.states[tid] = {"state": "idle"}
+            else:
+                self.states[tid] = {"state": state, "kind": kind, "msg": msg}
+
+    def set_thread_app(self, tid, provider):
+        app = "codex" if provider == "codex" else "claude-code"
+        with self.lock:
+            if self.thread_apps.get(tid) == app:
+                return
+            self.thread_apps[tid] = app
+        if tid in self.states:
+            try:
+                self.publish_status()
+            except Exception:
+                pass
+
+    def app_of(self, tid):
+        return self.thread_apps.get(tid) or self.app
+
+    def overall(self):
+        with self.lock:
+            items = list(self.states.items())
+            apps = dict(self.thread_apps)
+        for tid, st in items:
+            if st.get("state") == "blocked":
+                return (st.get("state"), st.get("kind") or "", st.get("msg") or "", apps.get(tid) or self.app)
+        for tid, st in items:
+            if st.get("state") == "working":
+                return ("working", "", "", apps.get(tid) or self.app)
+        for tid, st in items:
+            if apps.get(tid):
+                return ("idle", "", "", apps.get(tid))
+        # Keep the app this runner last served so an idle tab still shows the provider it was launched for.
+        for app in apps.values():
+            return ("idle", "", "", app)
+        return ("idle", "", "", self.app)
+
+    def publish_status(self):
+        state, kind, msg, app = self.overall()
+        key = state + "|" + kind + "|" + msg + "|" + app
+        if key == self.last_status:
+            return
+        self.last_status = key
+        fields = ["state=" + state, "app=" + app]
+        if state == "blocked" and kind:
+            fields.append("kind=" + kind)
+        if msg:
+            try:
+                enc = base64.b64encode(msg.encode("utf-8")).decode("ascii")
+            except Exception:
+                enc = ""
+            if enc:
+                fields.append("msg=" + enc)
+        self.write_term("\x1b]7501;" + ":".join(fields) + "\x07")
+
+    def command(self, tid, cmd):
+        name = cmd.get("cmd")
+        if name in ("user", "steer"):
+            self.set_state(tid, "working")
+            label = "you" if name == "user" else "you (steer)"
+            self.line("▶", label + ": " + self.clean(cmd.get("text") or "", 240))
+        elif name == "interrupt":
+            self.line("■", "interrupt requested")
+        elif name == "compact":
+            self.set_state(tid, "working")
+            self.line("↺", "compact requested")
+
+    def react(self, tid, obj):
+        t = obj.get("t")
+        if t == "ready":
+            self.set_state(tid, "idle")
+        elif t == "turn":
+            status = str(obj.get("status") or "")
+            if status == "started":
+                self.set_state(tid, "working")
+                self.line("●", "turn started")
+            elif status in ("completed", "interrupted", "failed"):
+                self.set_state(tid, "idle")
+                if status == "completed":
+                    self.line("✔", "turn completed")
+                elif status == "interrupted":
+                    self.line("■", "turn interrupted")
+                else:
+                    self.line("✗", "turn failed: " + str(obj.get("error") or "turn failed"), 400)
+        elif t == "prompt":
+            p = obj.get("prompt") or {}
+            kind = str(p.get("kind") or "")
+            state_kind = "question" if kind == "question" else "permission"
+            what = p.get("toolName") or p.get("title") or kind or "approval"
+            detail = self.clean(p.get("detail") or "", 200)
+            self.set_state(tid, "blocked", state_kind, str(what))
+            self.line("⏸", ("question: " if kind == "question" else "permission: ") + str(what) + ((" — " + detail) if detail else ""), 400)
+        elif t == "resolved":
+            st = self.states.get(tid) or {}
+            if st.get("state") == "blocked":
+                self.set_state(tid, "working")
+            self.line("↳", "prompt answered")
+        elif t == "session":
+            sid = str(obj.get("sessionId") or "")
+            if sid:
+                self.line("◆", "session " + sid)
+        elif t == "error":
+            msg = obj.get("message")
+            if msg:
+                self.line("✗", str(msg), 400)
+        elif t == "fatal":
+            self.set_state(tid, "idle")
+            self.line("✗", "fatal: " + str(obj.get("message") or "failed"), 400)
+        elif t == "exit":
+            self.set_state(tid, "idle")
+            code = obj.get("code")
+            self.line("■", ("session exited (code %s)" % code) if code is not None else "session exited")
+            stderr = str(obj.get("stderr") or "").strip()
+            if stderr:
+                for ln in stderr.splitlines()[-4:]:
+                    self.line("!", ln, 300)
+        elif t == "agent" and obj.get("provider") == "claude":
+            self.trace_claude(obj.get("msg") or {})
+        elif t == "notify" and obj.get("provider") == "codex":
+            self.trace_codex(str(obj.get("method") or ""), obj.get("params") or {})
+
+    def trace_claude(self, msg):
+        typ = msg.get("type")
+        if typ == "assistant":
+            content = ((msg.get("message") or {}).get("content") or [])
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                bt = block.get("type")
+                if bt == "text":
+                    text = str(block.get("text") or "").strip()
+                    if text:
+                        for ln in text.splitlines()[:6]:
+                            self.line(" ", "claude: " + ln, 300)
+                elif bt == "tool_use":
+                    name = str(block.get("name") or "tool")
+                    detail = summarize_tool_input(name, block.get("input") or {})
+                    self.line("⚙", name + ": " + str(detail), 300)
+        elif typ == "user":
+            content = ((msg.get("message") or {}).get("content") or [])
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                    txt = block.get("content")
+                    if isinstance(txt, list):
+                        txt = " ".join(str(x.get("text") or "") for x in txt if isinstance(x, dict))
+                    self.line("✗", "tool error: " + str(txt or ""), 300)
+        elif typ == "result" and msg.get("is_error"):
+            self.line("✗", "claude error: " + str(msg.get("result") or msg.get("subtype") or ""), 400)
+
+    def trace_codex(self, method, params):
+        if method == "item/completed":
+            item = params.get("item") or {}
+            typ = item.get("type")
+            if typ == "agentMessage":
+                txt = str(item.get("text") or "").strip()
+                for ln in txt.splitlines()[:6]:
+                    self.line(" ", "codex: " + ln, 300)
+            elif typ == "commandExecution":
+                self.line("✓", "command: " + str(item.get("command") or ""), 240)
+            elif typ == "fileChange":
+                self.line("✎", "file changes")
 
 def login_shell_path():
     shell = os.environ.get("SHELL") or "/bin/sh"
@@ -216,6 +468,7 @@ def claude_message_output(msg):
 
 class ClaudeBridge:
     def __init__(self, cwd, model, effort, permission_mode, resume_id, cmd_queue, stop_event):
+        self.chat_thread_id = ""
         self.cwd = cwd or os.getcwd()
         self.model = model or ""
         self.effort = effort or ""
@@ -288,6 +541,8 @@ class ClaudeBridge:
                 self.stderr_tail.append(line)
                 if len(self.stderr_tail) > 40:
                     self.stderr_tail.pop(0)
+                if _TERMINAL_OUT is not None:
+                    _TERMINAL_OUT.line("!", line, 300)
         except Exception:
             pass
 
@@ -590,8 +845,8 @@ class ClaudeBridge:
         except Exception as exc:
             emit({"t": "fatal", "message": start_failure("claude", exc)})
             return 1
-        threading.Thread(target=self.stdout_loop, daemon=True).start()
-        threading.Thread(target=self.stderr_loop, daemon=True).start()
+        spawn_tagged(self.chat_thread_id, self.stdout_loop)
+        spawn_tagged(self.chat_thread_id, self.stderr_loop)
         while True:
             try:
                 cmd = self.cmd_queue.get(timeout=0.05)
@@ -654,6 +909,7 @@ def codex_effort(effort):
 
 class CodexBridge:
     def __init__(self, cwd, model, effort, permission_mode, resume_id, cmd_queue, stop_event):
+        self.chat_thread_id = ""
         self.cwd = cwd or os.getcwd()
         self.model = model or ""
         self.effort = effort or ""
@@ -723,6 +979,8 @@ class CodexBridge:
                 self.stderr_tail.append(line)
                 if len(self.stderr_tail) > 40:
                     self.stderr_tail.pop(0)
+                if _TERMINAL_OUT is not None:
+                    _TERMINAL_OUT.line("!", line, 300)
         except Exception:
             pass
 
@@ -894,7 +1152,7 @@ class CodexBridge:
                 except Exception:
                     continue
                 if "method" in msg and "id" in msg:
-                    threading.Thread(target=self.handle_server_request, args=(msg,), daemon=True).start()
+                    spawn_tagged(self.chat_thread_id, self.handle_server_request, args=(msg,))
                     continue
                 if "method" in msg:
                     self.handle_notification(str(msg.get("method") or ""), msg.get("params"))
@@ -1080,8 +1338,8 @@ class CodexBridge:
         except Exception as exc:
             emit({"t": "fatal", "message": start_failure("codex", exc)})
             return 1
-        threading.Thread(target=self.stdout_loop, daemon=True).start()
-        threading.Thread(target=self.stderr_loop, daemon=True).start()
+        spawn_tagged(self.chat_thread_id, self.stdout_loop)
+        spawn_tagged(self.chat_thread_id, self.stderr_loop)
         try:
             self.request("initialize", {
                 "clientInfo": {"name": "herdr-app", "title": "Herdr", "version": "0.1.0"},
@@ -1116,6 +1374,211 @@ class CodexBridge:
         emit({"t": "exit", "code": code if isinstance(code, int) else 1, "stderr": tail})
         return code if isinstance(code, int) else 1
 
+class Runner:
+    """Keeps provider bridges alive for one chat tab's terminal (one per thread)."""
+
+    def __init__(self, provider, cwd, model, effort, permission_mode, resume_id, cmd_queue, stop_event, output):
+        self.provider = provider
+        self.cwd = cwd
+        self.defaults = {
+            "model": model or "",
+            "effort": effort or "",
+            "permissionMode": permission_mode or "default",
+            "resumeId": resume_id or "",
+        }
+        self.cmd_queue = cmd_queue
+        self.stop_event = stop_event
+        self.output = output
+        self.lock = threading.Lock()
+        self.configs = {}
+        self.threads = {}
+
+    def cfg(self, tid):
+        with self.lock:
+            c = self.configs.get(tid)
+            if c is None:
+                c = dict(self.defaults)
+                self.configs[tid] = c
+            return dict(c)
+
+    def update_cfg(self, tid, cmd=None):
+        with self.lock:
+            c = self.configs.get(tid)
+            if c is None:
+                c = dict(self.defaults)
+                self.configs[tid] = c
+            if isinstance(cmd, dict):
+                if "model" in cmd and cmd.get("model") is not None:
+                    c["model"] = str(cmd.get("model") or "")
+                if "effort" in cmd and cmd.get("effort") is not None:
+                    c["effort"] = str(cmd.get("effort") or "")
+                if "permissionMode" in cmd and cmd.get("permissionMode") is not None:
+                    c["permissionMode"] = str(cmd.get("permissionMode") or "default")
+                if "resumeId" in cmd and cmd.get("resumeId") is not None:
+                    c["resumeId"] = str(cmd.get("resumeId") or "")
+                if "provider" in cmd and cmd.get("provider") is not None:
+                    c["provider"] = "codex" if cmd.get("provider") == "codex" else "claude"
+            provider = c.get("provider") or self.provider
+            try:
+                self.output.set_thread_app(tid, provider)
+            except Exception:
+                pass
+            return dict(c)
+
+    def on_event(self, tid, obj):
+        if not isinstance(obj, dict):
+            return
+        if obj.get("t") == "session" and obj.get("sessionId"):
+            with self.lock:
+                c = self.configs.setdefault(tid, dict(self.defaults))
+                c["resumeId"] = str(obj["sessionId"])
+        elif obj.get("t") == "exit":
+            # The provider process ended: hold new commands until its bridge thread unwinds.
+            with self.lock:
+                entry = self.threads.get(tid)
+                if entry is not None:
+                    entry["stopping"] = True
+
+    def start_bridge(self, tid, cmds):
+        first = cmds[0]
+        cfg = self.update_cfg(tid, first)
+        q = queue.Queue()
+        provider = "codex" if cfg.get("provider") == "codex" else "claude"
+        try:
+            ensure_cli_on_path(provider)
+        except Exception:
+            pass
+        cls = CodexBridge if provider == "codex" else ClaudeBridge
+        br = cls(
+            self.cwd,
+            cfg.get("model") or "",
+            cfg.get("effort") or "",
+            cfg.get("permissionMode") or "default",
+            cfg.get("resumeId") or "",
+            q,
+            threading.Event(),
+        )
+        br.chat_thread_id = tid
+        entry = {"bridge": br, "queue": q, "stopping": False, "pending": []}
+        with self.lock:
+            self.threads[tid] = entry
+        for cmd in cmds:
+            q.put(cmd)
+
+        def run_bridge():
+            _TLS.thread_id = tid
+            try:
+                br.run()
+            except Exception as exc:
+                emit({"t": "fatal", "message": str(exc)})
+            finally:
+                with self.lock:
+                    pending = []
+                    if self.threads.get(tid) is entry:
+                        self.threads.pop(tid, None)
+                        pending = entry.get("pending") or []
+                if pending:
+                    self.start_bridge(tid, pending)
+
+        threading.Thread(target=run_bridge, name="bridge-" + str(tid), daemon=True).start()
+
+    def stop_all(self):
+        with self.lock:
+            entries = list(self.threads.values())
+        for entry in entries:
+            try:
+                entry["queue"].put({"cmd": "stop"})
+            except Exception:
+                pass
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            with self.lock:
+                if not self.threads:
+                    break
+            time.sleep(0.05)
+        with self.lock:
+            entries = list(self.threads.values())
+        for entry in entries:
+            proc = getattr(entry.get("bridge"), "proc", None)
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                cmd = self.cmd_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if not isinstance(cmd, dict):
+                continue
+            name = cmd.get("cmd")
+            tid = str(cmd.get("threadId") or "default")
+            if name == "quit":
+                return 0
+            if name == "stop":
+                with self.lock:
+                    entry = self.threads.get(tid)
+                    if entry is not None and not entry.get("stopping"):
+                        entry["stopping"] = True
+                        entry.setdefault("pending", [])
+                        entry["queue"].put({"cmd": "stop"})
+                continue
+            if name == "interrupt":
+                with self.lock:
+                    entry = self.threads.get(tid)
+                    if entry is not None and not entry.get("stopping"):
+                        entry["queue"].put(cmd)
+                continue
+            if name in ("set_model", "set_permission_mode"):
+                self.update_cfg(tid, cmd)
+                with self.lock:
+                    entry = self.threads.get(tid)
+                    if entry is not None and not entry.get("stopping"):
+                        entry["queue"].put(cmd)
+                continue
+            if name == "respond":
+                with self.lock:
+                    entry = self.threads.get(tid)
+                    if entry is not None and not entry.get("stopping"):
+                        entry["queue"].put(cmd)
+                    else:
+                        entry = None
+                if entry is None:
+                    emit({"t": "resolved", "id": cmd.get("id"), "threadId": tid})
+                continue
+            if name in ("user", "steer", "compact"):
+                try:
+                    self.output.command(tid, cmd)
+                except Exception:
+                    pass
+                self.update_cfg(tid, cmd)
+                with self.lock:
+                    entry = self.threads.get(tid)
+                    if entry is not None and entry.get("stopping"):
+                        entry.setdefault("pending", []).append(cmd)
+                        entry = "pending"
+                if entry == "pending":
+                    continue
+                if entry is None:
+                    self.start_bridge(tid, [cmd])
+                else:
+                    entry["queue"].put(cmd)
+                continue
+        return 0
+
+def install_signals(stop_event):
+    def handler(signum, frame):
+        stop_event.set()
+    for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None), getattr(signal, "SIGINT", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, handler)
+            except Exception:
+                pass
+
 def main():
     provider = sys.argv[1] if len(sys.argv) > 1 else "claude"
     cwd = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
@@ -1123,13 +1586,60 @@ def main():
     effort = sys.argv[4] if len(sys.argv) > 4 else ""
     permission_mode = sys.argv[5] if len(sys.argv) > 5 else "default"
     resume_id = sys.argv[6] if len(sys.argv) > 6 else ""
+    fifo_arg = sys.argv[7] if len(sys.argv) > 7 else ""
+    log_arg = sys.argv[8] if len(sys.argv) > 8 else ""
     ensure_cli_on_path("codex" if provider == "codex" else "claude")
+    cmd_queue = queue.Queue()
+    stop_event = threading.Event()
+    if log_arg:
+        global _TERMINAL_OUT
+        run_dir = os.path.dirname(log_arg) or "."
+        try:
+            os.makedirs(run_dir, exist_ok=True)
+        except Exception:
+            pass
+        fifo_path = fifo_arg or os.path.join(run_dir, "in.fifo")
+        try:
+            os.unlink(fifo_path)
+        except OSError:
+            pass
+        try:
+            os.mkfifo(fifo_path, 0o600)
+        except OSError:
+            pass
+        fifo_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+        app = "codex" if provider == "codex" else "claude-code"
+        out = TerminalOutput(log_arg, app, cwd, provider)
+        _TERMINAL_OUT = out
+        runner = Runner(provider, cwd, model, effort, permission_mode, resume_id, cmd_queue, stop_event, out)
+        out.on_event = runner.on_event
+        def cleanup():
+            stop_event.set()
+            try:
+                os.close(fifo_fd)
+            except Exception:
+                pass
+            try:
+                os.unlink(fifo_path)
+            except OSError:
+                pass
+        atexit.register(cleanup)
+        install_signals(stop_event)
+        out.write_term("\x1b]2;herdr chat " + os.path.basename(cwd or "workspace") + "\x07")
+        out.line("herdr chat", provider + " · " + (cwd or ""), 400)
+        emit({"t": "ready", "fifo": fifo_path})
+        threading.Thread(target=read_fifo_loop, args=(fifo_fd, cmd_queue, stop_event), daemon=True).start()
+        code = 0
+        try:
+            code = runner.run()
+        finally:
+            runner.stop_all()
+            cleanup()
+        sys.exit(code or 0)
     workdir = tempfile.mkdtemp(prefix="herdr-chat-")
     fifo_path = os.path.join(workdir, "in.fifo")
     os.mkfifo(fifo_path, 0o600)
     fifo_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
-    cmd_queue = queue.Queue()
-    stop_event = threading.Event()
     def cleanup():
         stop_event.set()
         try:
@@ -1182,8 +1692,8 @@ export const FIFO_WRITE_SCRIPT = [
   "    os.close(fd)",
 ].join("\n");
 
-export function bridgeArgs({ provider, cwd, model, effort, permissionMode, resumeId }) {
-  return [
+export function bridgeArgs({ provider, cwd, model, effort, permissionMode, resumeId, fifoPath, logPath }) {
+  const args = [
     provider === "codex" ? "codex" : "claude",
     String(cwd || ""),
     String(model || ""),
@@ -1191,6 +1701,39 @@ export function bridgeArgs({ provider, cwd, model, effort, permissionMode, resum
     String(permissionMode || "default"),
     String(resumeId || ""),
   ];
+  if (fifoPath || logPath) args.push(String(fifoPath || ""), String(logPath || ""));
+  return args;
+}
+
+// Follows a runner log file on this machine (local tabs): prints complete new
+// lines as they are appended, from the byte offset given. The runner keeps it
+// alive until its terminal closes.
+export const TAIL_SCRIPT = [
+  "import sys, time",
+  "path, offset = sys.argv[1], int(sys.argv[2])",
+  "f = None",
+  "while True:",
+  "    if f is None:",
+  "        try:",
+  "            f = open(path, 'rb')",
+  "        except OSError:",
+  "            time.sleep(0.05)",
+  "            continue",
+  "    f.seek(offset)",
+  "    data = f.read()",
+  "    if data:",
+  "        end = data.rfind(b'\\n')",
+  "        if end >= 0:",
+  "            chunk = data[:end + 1]",
+  "            offset += len(chunk)",
+  "            sys.stdout.buffer.write(chunk)",
+  "            sys.stdout.buffer.flush()",
+  "    time.sleep(0.05)",
+].join("\n");
+
+// Writes UTF-8 text by hex chunks on this machine or another (a runner script).
+export function fileWriteScript(text, path) {
+  return ["python3", "-c", REMOTE_APPEND_SCRIPT, String(path || ""), encodeUtf8Hex(String(text || ""))];
 }
 
 export function bridgeArgv(options) {

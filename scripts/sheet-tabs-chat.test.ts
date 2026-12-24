@@ -173,12 +173,25 @@ test("clicking a chat tab switches to Chat and clicking a terminal tab switches 
   expect(h.sharedStore.get("work.mode")).toBe("main");
 });
 
-test("the tab bar has no Chat/Terminal toggle; chat and terminal are separate entries", () => {
+test("the tab bar's Chat/Terminal toggle switches a chat tab between its chat and terminal views", () => {
   const h = harness({ chatAgents: [chatAgent()] });
-  const tree = h.view.render(h.cx);
-  expect(findById(tree, "work-mode-toggle")).toBeNull();
-  expect(findById(tree, "mode-chat")).toBeNull();
-  expect(findById(tree, "mode-main")).toBeNull();
+  let tree = h.view.render(h.cx);
+  const toggle = findById(tree, "work-mode-toggle");
+  expect(toggle).not.toBeNull();
+  const terminalSeg = findById(tree, "mode-main");
+  expect(terminalSeg).not.toBeNull();
+  STATES.get(terminalSeg)!.clicks[0]({}, h.cx);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
+  expect(h.sharedStore.get("work.mode")).toBe("main");
+
+  h.calls.length = 0;
+  h.layout.children[1].active = "main";
+  tree = h.view.render(h.cx);
+  const chatSeg = findById(tree, "mode-chat");
+  STATES.get(chatSeg)!.clicks[0]({}, h.cx);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+  expect(h.calls).toContainEqual(["chat.focus"]);
+  expect(h.sharedStore.get("work.mode")).toBe("chat");
 });
 
 test("chat tab shows the provider icon, tab title and live thread status", () => {

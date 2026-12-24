@@ -499,19 +499,17 @@ test("chat mode is the default and launches a structured chat thread", async () 
   h.dialog.start(h.cx);
   await h.settled();
   expect(h.closed).toEqual(["ov-agent"]);
-  expect(h.calls).toEqual([
-    ["tab.new", { space: "s1", folder: "/Users/dev/codes/herdr-app", focus: true }],
-    ["layout.select", { stack: "work-mode", child: "chat" }],
-    ["chat.launch"],
-  ]);
+  // The chat mod builds the runner-backed tab itself from this payload.
+  expect(h.calls).toEqual([["chat.launch"]]);
   expect(h.sharedStore.get("chat.launch")).toMatchObject({
+    createTab: true,
+    existingSpaceId: "s1",
     provider: "claude",
     cwd: "/Users/dev/codes/herdr-app",
     machine: null,
     prompt: "Fix spacing",
     attachments: ["/tmp/a.png"],
   });
-  expect(h.sharedStore.get("work.mode")).toBe("chat");
 });
 
 test("the New Agent dialog switches between Chat and Terminal modes", async () => {
