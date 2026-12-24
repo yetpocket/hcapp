@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { REMOTE_APPEND_SCRIPT } from "../defaults/mods/chat/bridge.js";
 
 const modules = ["providers", "commands", "scroll", "minimap", "voice", "artifacts", "storage", "bridge", "session", "main"];
@@ -218,7 +220,7 @@ function harness(options: {
     removeItem: (k: string) => { storageData.delete(k); },
   });
   const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, encodeFifoCommand, encodeUtf8Hex, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, remoteTailArgs, shellQuote };`)();
-  const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
+  const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt, CLAUDE_TRUST_REMOTE_SCRIPT, CODEX_TRUST_REMOTE_SCRIPT };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
 
   const mainValues = {
     ...values,
@@ -264,7 +266,7 @@ function harness(options: {
   const runAfterTimers = () => { const list = afterTimers.splice(0); for (const t of list) t.fn(cx); };
   const runEveryTimers = () => { for (const t of everyTimers) t.fn(cx); };
   return {
-    chat, cx, state, files, storageData, sharedStore, calls, fifoWrites, execCalls, notifications,
+    chat, cx, state, files, storageData, sharedStore, calls, fifoWrites, execCalls, notifications, session,
     streamStops, tasks, errors, streams, stream, pushStreamEvent, pushBridge, pushCommand,
     runAfterTimers, runEveryTimers, tick, settle, cxNotify: () => notifyCount,
     failFifo(fn: typeof fifoFailure) { fifoFailure = fn; },
@@ -865,4 +867,76 @@ test("a remote machine without tmux falls back to the direct stream and reports 
   const thread = h.chat.threads[0];
   expect(thread.messages.at(-1).error).toContain("Remote chat session timed out on devbox");
   expect(thread.messages.at(-1).error).toContain("Install tmux");
+});
+
+test("approving trust for a remote folder records it on the remote machine, not in a local config", async () => {
+  let trustScript = "";
+  const h = harness({
+    files: { "/home/devbox/.claude.json": JSON.stringify({ projects: {} }) },
+    spaces: [{
+      id: "s1", name: "goredis", folder: "/data00/codes/goredis", machine: "devbox", active: true,
+      tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+    }],
+    execOverride: (cmd, args) => {
+      if (cmd === "sh" && (args as string[])[1] === 'printf "%s" "$HOME"') return { code: 0, stdout: "/home/devbox\n", stderr: "" };
+      if (cmd === "git" && (args as string[])[0] === "rev-parse") return { code: 0, stdout: "/data00/codes/goredis\n", stderr: "" };
+      if (cmd === "python3" && (args as string[])[1] === trustScript) return { code: 0, stdout: "updated\n", stderr: "" };
+      return null;
+    },
+  });
+  trustScript = h.session.CLAUDE_TRUST_REMOTE_SCRIPT;
+  h.chat.draft = "分析 goredis 代码";
+  h.chat.input.set_value(h.chat.draft);
+  h.chat.sendCurrent(h.cx);
+  await h.settle();
+  const thread = h.chat.threads[0];
+  expect(h.chat.trustPrompts.get(thread.id)).toMatchObject({ kind: "trust" });
+  expect(h.chat.sessions.size).toBe(0);
+
+  h.chat.respondToPrompt(h.cx, h.chat.trustPrompts.get(thread.id), { type: "option", optionIndex: 0 });
+  await h.settle();
+
+  const call = h.execCalls.find(([cmd, args]) => cmd === "python3" && (args as string[])[1] === trustScript);
+  expect(call).toBeDefined();
+  expect((call![1] as string[]).slice(0, 2)).toEqual(["-c", trustScript]);
+  expect((call![1] as string[]).slice(2)).toEqual(["/home/devbox/.claude.json", "/data00/codes/goredis"]);
+  expect((call![2] as any).on).toBe("devbox");
+  expect(thread.trusted).toBe(true);
+  expect(h.chat.trustPrompts.get(thread.id)).toBeUndefined();
+  // The local harness file is untouched: the write went to the remote machine.
+  expect(h.files.get("/home/devbox/.claude.json")).toBe(JSON.stringify({ projects: {} }));
+  expect(h.chat.sessions.size).toBe(1);
+});
+
+test("remote trust scripts update provider configs atomically and idempotently", async () => {
+  const h = harness();
+  const dir = await mkdtemp(join(tmpdir(), "herdr-trust-"));
+  const run = (script: string, file: string, cwd: string) => {
+    const r = Bun.spawnSync(["python3", "-c", script, file, cwd]);
+    return { code: r.exitCode, out: r.stdout.toString().trim(), err: r.stderr.toString().trim() };
+  };
+
+  const claudeFile = join(dir, "claude.json");
+  await writeFile(claudeFile, JSON.stringify({ theme: "dark", projects: { "/other": { hasTrustDialogAccepted: true } } }));
+  await chmod(claudeFile, 0o640);
+  let r = run(h.session.CLAUDE_TRUST_REMOTE_SCRIPT, claudeFile, "/data00/codes/goredis");
+  expect(r).toMatchObject({ code: 0, out: "updated" });
+  const claude = JSON.parse(await readFile(claudeFile, "utf8"));
+  expect(claude.theme).toBe("dark");
+  expect(claude.projects["/other"]).toEqual({ hasTrustDialogAccepted: true });
+  expect(claude.projects["/data00/codes/goredis"]).toEqual({ hasTrustDialogAccepted: true });
+  expect((await stat(claudeFile)).mode & 0o777).toBe(0o640);
+  const firstClaude = await readFile(claudeFile, "utf8");
+  r = run(h.session.CLAUDE_TRUST_REMOTE_SCRIPT, claudeFile, "/data00/codes/goredis");
+  expect(r).toMatchObject({ code: 0, out: "trusted" });
+  expect(await readFile(claudeFile, "utf8")).toBe(firstClaude);
+
+  const codexFile = join(dir, "nested", "config.toml");
+  r = run(h.session.CODEX_TRUST_REMOTE_SCRIPT, codexFile, "/data00/codes/goredis");
+  expect(r).toMatchObject({ code: 0, out: "updated" });
+  const toml = await readFile(codexFile, "utf8");
+  expect(toml).toBe('\n[projects."/data00/codes/goredis"]\ntrust_level = "trusted"\n');
+  r = run(h.session.CODEX_TRUST_REMOTE_SCRIPT, codexFile, "/data00/codes/goredis");
+  expect(r).toMatchObject({ code: 0, out: "trusted" });
+  expect(await readFile(codexFile, "utf8")).toBe(toml);
 });

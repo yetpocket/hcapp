@@ -180,9 +180,113 @@ export async function isFolderTrusted({ provider, cwd, machine = null, homeDir }
   }
 }
 
+// Trust records go into provider config files. `writeTextFile` only writes
+// files on this machine, so a remote thread edits them on the remote machine
+// with one python step (read, parse, write atomically): the snapshot cannot go
+// stale between two remote calls.
+const REMOTE_CONFIG_WRITE = [
+  "target = os.path.realpath(path)",
+  "parent = os.path.dirname(target) or '.'",
+  "os.makedirs(parent, exist_ok=True)",
+  "fd, tmp = tempfile.mkstemp(prefix='.herdr-trust-', dir=parent)",
+  "try:",
+  "    with os.fdopen(fd, 'w', encoding='utf-8') as f:",
+  "        f.write(text)",
+  "    try:",
+  "        os.chmod(tmp, os.stat(target).st_mode & 0o7777)",
+  "    except FileNotFoundError:",
+  "        os.chmod(tmp, 0o600)",
+  "    os.replace(tmp, target)",
+  "except Exception:",
+  "    try:",
+  "        os.unlink(tmp)",
+  "    except OSError:",
+  "        pass",
+  "    raise",
+  "print('updated')",
+];
+
+export const CLAUDE_TRUST_REMOTE_SCRIPT = [
+  "import json, os, sys, tempfile",
+  "path, cwd = sys.argv[1], sys.argv[2]",
+  "try:",
+  "    raw = open(path, encoding='utf-8').read()",
+  "except FileNotFoundError:",
+  "    raw = ''",
+  "data = {}",
+  "if raw.strip():",
+  "    try:",
+  "        data = json.loads(raw)",
+  "    except Exception:",
+  "        data = {}",
+  "if not isinstance(data, dict):",
+  "    data = {}",
+  "projects = data.get('projects')",
+  "if not isinstance(projects, dict):",
+  "    projects = {}",
+  "    data['projects'] = projects",
+  "entry = projects.get(cwd)",
+  "if not isinstance(entry, dict):",
+  "    entry = {}",
+  "if entry.get('hasTrustDialogAccepted') is True:",
+  "    print('trusted')",
+  "    sys.exit(0)",
+  "entry = dict(entry)",
+  "entry['hasTrustDialogAccepted'] = True",
+  "projects[cwd] = entry",
+  "text = json.dumps(data, indent=2, ensure_ascii=False) + '\\n'",
+  ...REMOTE_CONFIG_WRITE,
+].join("\n");
+
+export const CODEX_TRUST_REMOTE_SCRIPT = [
+  "import os, re, sys, tempfile",
+  "path, cwd = sys.argv[1], sys.argv[2]",
+  "escaped = cwd.replace('\\\\', '\\\\\\\\').replace('\"', '\\\\\"')",
+  "header = '[projects.\"%s\"]' % escaped",
+  "try:",
+  "    raw = open(path, encoding='utf-8').read()",
+  "except FileNotFoundError:",
+  "    raw = ''",
+  "in_section = False",
+  "trusted = False",
+  "for line in raw.splitlines():",
+  "    trimmed = line.strip()",
+  "    if trimmed.startswith('[') and trimmed.endswith(']'):",
+  "        in_section = trimmed == header",
+  "        continue",
+  "    if in_section and re.match(r'^trust_level\\s*=\\s*\"trusted\"\\s*(?:#.*)?$', trimmed):",
+  "        trusted = True",
+  "        break",
+  "if trusted:",
+  "    print('trusted')",
+  "    sys.exit(0)",
+  "addition = '\\n[projects.\"%s\"]\\ntrust_level = \"trusted\"\\n' % escaped",
+  "prefix = '\\n' if raw and not raw.endswith('\\n') else ''",
+  "text = raw + prefix + addition",
+  ...REMOTE_CONFIG_WRITE,
+].join("\n");
+
+async function recordRemoteTrusted({ provider, path, machine, homeDir }) {
+  const configPath = provider === "codex" ? codexConfigPath(homeDir) : claudeConfigPath(homeDir);
+  if (!configPath) return { ok: false, error: "Home folder unknown" };
+  const script = provider === "codex" ? CODEX_TRUST_REMOTE_SCRIPT : CLAUDE_TRUST_REMOTE_SCRIPT;
+  let lastError = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await exec("python3", ["-c", script, configPath, path], { on: machine, timeout: 15000 });
+      if (r && r.code === 0) return { ok: true, path };
+      lastError = String(r?.stderr || r?.stdout || "").trim().split(/\r?\n/).slice(-3).join("\n");
+    } catch (err) {
+      lastError = String(err?.message ?? err ?? "").trim();
+    }
+  }
+  return { ok: false, error: lastError || "Could not update provider config" };
+}
+
 export async function recordFolderTrusted({ provider, cwd, machine = null, homeDir }) {
   const path = await resolveTrustPath(cwd, machine);
   if (!path) return { ok: true, path };
+  if (machine) return recordRemoteTrusted({ provider, path, machine, homeDir });
   const on = machine || undefined;
   if (provider === "codex") {
     const configPath = codexConfigPath(homeDir);

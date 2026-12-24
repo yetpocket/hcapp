@@ -260,9 +260,10 @@ Esc cancels prompts/stops, 1-9 picks options, `/compact` compacts, and prompts
 sent while a turn runs are queued (with a Queued badge and remove button) until
 the turn ends. Before the
 first turn in an untrusted folder, chat asks "Trust this folder?" and records
-the answer in `~/.claude.json` (`projects[path].hasTrustDialogAccepted`) or
-`~/.codex/config.toml` (`[projects."path"] trust_level = "trusted"`) instead of
-opening the terminal trust dialog. Threads persist per tab with history,
+the answer in the thread machine's `~/.claude.json`
+(`projects[path].hasTrustDialogAccepted`) or `~/.codex/config.toml`
+(`[projects."path"] trust_level = "trusted"`) instead of opening the terminal
+trust dialog. Threads persist per tab with history,
 model/effort/permission pickers, `@` files, `$` skills, `/` commands (including
 `/fork`), attachments, find, minimap, fork/retry, plan saving, voice and
 artifact export. A chat session whose bridge exited and cleaned up its FIFO
