@@ -509,6 +509,7 @@ export function createTurnState() {
     text: "",
     work: [],
     error: null,
+    retry: null,
     usage: null,
     durationMs: null,
     costUsd: null,
@@ -633,6 +634,66 @@ function extractToolResultText(content) {
   return "";
 }
 
+function retryNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function parseRetryAt(ts) {
+  if (typeof ts === "number" && Number.isFinite(ts)) return ts;
+  if (typeof ts === "string" && ts) {
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+// Extracts retry progress from Claude Code system/api_error (transcript) and
+// system/api_retry (stream-json) events so the UI can show attempts instead of
+// an indefinite "Thinking…" while requests are failing and backing off.
+export function claudeRetryInfo(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const attempt = retryNumber(obj.retryAttempt ?? obj.attempt);
+  const maxRetries = retryNumber(obj.maxRetries ?? obj.max_retries);
+  const delayMs = retryNumber(obj.retryInMs ?? obj.retry_delay_ms);
+  const status = retryNumber(obj.error?.status ?? obj.error_status ?? obj.status);
+  const rawMessage =
+    obj.error?.formatted ??
+    obj.error?.message ??
+    (typeof obj.error === "string" ? obj.error : "") ??
+    obj.message ??
+    "";
+  const cleaned = rawMessage ? cleanProviderError(rawMessage) : "";
+  if (!attempt && !maxRetries && !delayMs && !status && !cleaned) return null;
+  return {
+    attempt,
+    maxRetries,
+    delayMs,
+    status,
+    message: cleaned || (status ? `HTTP ${status}` : "Request failed"),
+    at: parseRetryAt(obj.timestamp),
+  };
+}
+
+export function formatRetryStatus(retry, compact = false) {
+  if (!retry || typeof retry !== "object") return "";
+  const attempt = retryNumber(retry.attempt);
+  const maxRetries = retryNumber(retry.maxRetries);
+  const label = attempt > 0
+    ? (maxRetries > 0 ? `Retrying ${attempt}/${maxRetries}` : `Retrying ${attempt}`)
+    : "Retrying";
+  if (compact) return label;
+  const parts = [label];
+  const delayMs = retryNumber(retry.delayMs);
+  if (delayMs > 0) parts.push(`next attempt in ${Math.max(1, Math.round(delayMs / 1000))}s`);
+  const status = retryNumber(retry.status);
+  if (status > 0) parts.push(`HTTP ${status}`);
+  let text = parts.join(" · ");
+  const message = String(retry.message ?? "").trim();
+  if (message && message !== `HTTP ${status}`) text += ` — ${message}`;
+  return text;
+}
+
 function applyClaudeEvent(state, ev) {
   if (!ev || typeof ev !== "object") return false;
   if (typeof ev.session_id === "string" && ev.session_id) {
@@ -640,6 +701,19 @@ function applyClaudeEvent(state, ev) {
   }
 
   if (ev.type === "system") {
+    if (ev.subtype === "api_error" || ev.subtype === "api_retry") {
+      const retry = claudeRetryInfo(ev);
+      if (retry) {
+        // Retry notices carry an attempt/delay; a bare api_error is terminal.
+        if (retry.attempt > 0 || retry.delayMs > 0) {
+          state.retry = retry;
+        } else {
+          state.retry = null;
+          state.error = cleanProviderError(retry.message);
+        }
+        return true;
+      }
+    }
     if (typeof ev.model === "string" && ev.model) state.model = ev.model;
     if (Array.isArray(ev.slash_commands)) state.slashCommands = ev.slash_commands;
     if (Array.isArray(ev.skills)) state.skills = ev.skills;
@@ -693,6 +767,19 @@ function applyClaudeEvent(state, ev) {
   }
 
   if (ev.type === "assistant" && ev.message && typeof ev.message === "object") {
+    if (ev.isApiErrorMessage || ev.is_api_error_message) {
+      const errContent = Array.isArray(ev.message.content) ? ev.message.content : [];
+      const errText = errContent
+        .filter(b => b?.type === "text" && typeof b.text === "string")
+        .map(b => b.text)
+        .join("\n")
+        .trim();
+      if (errText) {
+        state.error = cleanProviderError(errText);
+        state.retry = null;
+        return true;
+      }
+    }
     if (typeof ev.message.model === "string" && ev.message.model && ev.message.model !== "<synthetic>") {
       state.model = ev.message.model;
     }
@@ -744,6 +831,7 @@ function applyClaudeEvent(state, ev) {
       }
     }
     state._sawStreamText = false;
+    state.retry = null;
     return true;
   }
 
@@ -763,6 +851,7 @@ function applyClaudeEvent(state, ev) {
   }
 
   if (ev.type === "result") {
+    state.retry = null;
     if (typeof ev.duration_ms === "number") state.durationMs = ev.duration_ms;
     if (typeof ev.total_cost_usd === "number") state.costUsd = ev.total_cost_usd;
     if (ev.usage && typeof ev.usage === "object") state.usage = ev.usage;
@@ -783,6 +872,7 @@ function applyClaudeEvent(state, ev) {
   }
 
   if (ev.type === "error") {
+    state.retry = null;
     state.error = cleanProviderError(ev.error?.message ?? ev.message ?? JSON.stringify(ev));
     return true;
   }

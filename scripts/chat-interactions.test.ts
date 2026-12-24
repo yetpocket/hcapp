@@ -208,7 +208,7 @@ function harness(options: {
     notify: (n: any) => notifications.push(n),
   };
 
-  const providers = new Function(`${sources.providers}\nreturn { DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath, parseCodexToml, buildCatalog, findModelInfo, createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError, computeDiffSummary, estimateContextLimit };`)();
+  const providers = new Function(`${sources.providers}\nreturn { DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath, parseCodexToml, buildCatalog, findModelInfo, createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError, computeDiffSummary, estimateContextLimit, claudeRetryInfo, formatRetryStatus };`)();
   const commands = new Function("estimateContextLimit", `${sources.commands}\nreturn { BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems, buildPromptHistoryStep, findTimelineMatches, proposedPlanTitle, collapsedPlanPreview, formatTokenCount, computeContextMeter };`)(providers.estimateContextLimit);
   const scroll = new Function(`${sources.scroll}\nreturn { timelineScrollStep };`)();
   const minimap = new Function(`${sources.minimap}\nreturn { TIMELINE_MINIMAP_MIN_ITEMS, deriveMinimapItems, buildMinimapMarks, minimapBarWidth, estimateCurrentMinimapIndex, minimapPreviewOffsetPx };`)();
@@ -939,4 +939,75 @@ test("remote trust scripts update provider configs atomically and idempotently",
   r = run(h.session.CODEX_TRUST_REMOTE_SCRIPT, codexFile, "/data00/codes/goredis");
   expect(r).toMatchObject({ code: 0, out: "trusted" });
   expect(await readFile(codexFile, "utf8")).toBe(toml);
+});
+
+test("Claude retry notices surface retry progress instead of an indefinite Thinking state", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch } });
+  h.pushCommand("launch");
+  await h.tick();
+  const thread = h.chat.threads[0];
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.pushBridge(s, { t: "agent", msg: {
+    type: "system", subtype: "api_retry", attempt: 3, max_retries: 10,
+    retry_delay_ms: 39671, error_status: 403, error: "authentication_failed",
+  } });
+  await h.tick();
+  const assistant = thread.messages.at(-1);
+  expect(assistant).toMatchObject({ role: "assistant", streaming: true });
+  expect(assistant.retry).toMatchObject({ attempt: 3, maxRetries: 10, delayMs: 39671, status: 403 });
+  expect(h.chat.liveStatus({}, thread, null, "12m 0s")).toEqual({
+    kind: "working",
+    label: "Retrying 3/10 · 12m 0s",
+  });
+  const tree = h.render();
+  const txt = textOf(tree);
+  expect(txt).toContain("Retrying 3/10");
+  expect(txt).toContain("HTTP 403");
+
+  // Recovering clears retry state and returns to the normal working label.
+  h.pushBridge(s, claudeAssistant("Recovered."));
+  await h.tick();
+  expect(thread.messages.at(-1).retry).toBeNull();
+  expect(h.chat.liveStatus({}, thread, null, "12m 0s").label).toBe("Working · 12m 0s");
+});
+
+test("a failed Claude API turn shows the provider error and returns queued follow-ups to the composer", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
+    id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+    tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
+  }] });
+  h.pushCommand("launch");
+  await h.tick();
+  const thread = h.chat.threads[0];
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  h.pushBridge(s, { t: "turn", status: "started" });
+  h.chat.draft = "nihao";
+  h.chat.input.set_value("nihao");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  expect(thread.messages.find(m => m.text === "nihao")?.queued).toBe(true);
+
+  h.pushBridge(s, { t: "agent", msg: {
+    type: "assistant", is_api_error_message: true, api_error_status: 403,
+    message: { role: "assistant", model: "<synthetic>", content: [{ type: "text", text: "API Error: Request blocked (HTTP 403)" }] },
+  } });
+  h.pushBridge(s, { t: "agent", msg: {
+    type: "result", subtype: "success", is_error: true, num_turns: 1, duration_ms: 251585,
+    result: "API Error: Request blocked (HTTP 403)",
+  } });
+  h.pushBridge(s, { t: "turn", status: "failed", error: "API Error: Request blocked before it reached Anthropic's API (HTTP 403)" });
+  await h.tick();
+
+  const failed = thread.messages.find(m => m.role === "assistant" && m.error);
+  expect(failed).toBeDefined();
+  expect(failed.error).toContain("HTTP 403");
+  expect(failed.streaming).toBe(false);
+  expect(failed.retry).toBeNull();
+  expect(h.chat.isThreadRunning(thread)).toBe(false);
+  expect(thread.messages.some(m => m.text === "nihao")).toBe(false);
+  expect(h.chat.draft).toBe("nihao");
 });

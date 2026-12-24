@@ -15,6 +15,7 @@ import {
   DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath,
   parseCodexToml, buildCatalog, findModelInfo,
   createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError,
+  formatRetryStatus,
 } from "./providers.js";
 import {
   BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, encodeUtf8Hex,
@@ -722,23 +723,33 @@ export default class Chat extends View {
             if (!ev) break;
             if (this.sessions.get(thread.id) !== session) break;
             if (ev.kind === "stdout") {
-              remote.lineOffset += 1;
-              const line = String(ev.line ?? "").trim();
-              if (!line) continue;
-              if (!line.startsWith("{")) {
-                session.lastStderr = line;
-                continue;
-              }
-              let msg;
-              try { msg = JSON.parse(line); } catch { session.lastStderr = line; continue; }
-              if (msg.t === "runner_exit") {
-                if (!session.exitInfo) {
-                  session.exitInfo = { code: typeof msg.code === "number" ? msg.code : 1, stderr: session.lastStderr || "" };
+              // A stream chunk may carry more than one log line; count and
+              // process each so the tail resume offset stays exact.
+              let bridgeEnded = false;
+              for (const piece of String(ev.line ?? "").split(/\r?\n/)) {
+                const line = piece.trim();
+                if (!line) continue;
+                remote.lineOffset += 1;
+                if (!line.startsWith("{")) {
+                  session.lastStderr = line;
+                  continue;
                 }
-                break;
+                let msg;
+                try { msg = JSON.parse(line); } catch { session.lastStderr = line; continue; }
+                if (msg.t === "runner_exit") {
+                  if (!session.exitInfo) {
+                    session.exitInfo = { code: typeof msg.code === "number" ? msg.code : 1, stderr: session.lastStderr || "" };
+                  }
+                  bridgeEnded = true;
+                  break;
+                }
+                this.handleBridgeMessage(session, thread, msg, cx);
+                if (msg.t === "exit") {
+                  bridgeEnded = true;
+                  break;
+                }
               }
-              this.handleBridgeMessage(session, thread, msg, cx);
-              if (msg.t === "exit") break;
+              if (bridgeEnded) break;
             } else if (ev.kind === "stderr") {
               if (ev.line) {
                 if (/timed out after/.test(ev.line)) timedOut = true;
@@ -834,6 +845,14 @@ export default class Chat extends View {
       if (session.provider === "claude" && msg.msg) {
         if (!session.turnState) session.turnState = createTurnState();
         applyStreamLine("claude", session.turnState, JSON.stringify(msg.msg));
+        const m = msg.msg;
+        const terminalError = (m.type === "result" || m.is_api_error_message || m.isApiErrorMessage)
+          && session.turnState.error && !session.turnState.retry;
+        if (terminalError) {
+          // Show the failure as soon as the terminal error arrives even if the
+          // following `turn` event is delayed or lost in the log stream.
+          session.running = false;
+        }
         this.syncAssistantFromTurn(session, thread);
         cx.notify();
       }
@@ -923,8 +942,15 @@ export default class Chat extends View {
     }
     if (st.todos?.length) thread.todos = st.todos;
     if (st.usage) thread.usage = st.usage;
+    am.retry = st.retry ?? null;
+    if (st.retry) {
+      // A new retry supersedes any transient failure from the previous attempt.
+      am.error = null;
+      if (thread.bannerError) thread.bannerError = null;
+    }
     if (st.error) {
       am.error = st.error;
+      if (!st.retry) am.streaming = false;
       thread.bannerError = st.error;
     }
   }
@@ -957,6 +983,7 @@ export default class Chat extends View {
         if (st.usage) thread.usage = st.usage;
       }
       am.streaming = false;
+      am.retry = null;
       am.durationMs = st?.durationMs ?? (Date.now() - (session.turnStartedAt || Date.now()));
       am.at = Date.now();
       if (status === "interrupted") {
@@ -1000,6 +1027,7 @@ export default class Chat extends View {
         text: "",
         work: [],
         error: null,
+        retry: null,
         streaming: true,
         provider: thread.provider,
         model: next.model,
@@ -1014,7 +1042,34 @@ export default class Chat extends View {
       cx?.notify();
       return;
     }
-    if (status !== "completed" && Array.isArray(session.queuedSends)) session.queuedSends = [];
+    if (status !== "completed" && Array.isArray(session.queuedSends) && session.queuedSends.length > 0) {
+      // Follow-ups typed while the failed turn ran were never sent. Remove the
+      // optimistic queued bubbles and give the text back to the composer.
+      const queued = session.queuedSends.splice(0);
+      const ids = new Set(queued.map(item => item.messageId));
+      const texts = [];
+      for (const item of queued) {
+        const msg = thread.messages.find(m => m.id === item.messageId);
+        if (msg?.text) texts.push(msg.text);
+      }
+      thread.messages = thread.messages.filter(m => !ids.has(m.id));
+      const restored = texts.join("\n\n");
+      if (restored) {
+        const nowCtx = this.currentContext();
+        if (this.activeThread(nowCtx)?.id === thread.id) {
+          if (!this.draft.trim() && !this.attachments.length) {
+            this.draft = restored;
+            try { this.input?.set_value(restored); } catch {}
+          }
+        } else {
+          const scopeKey = threadScopeKey(thread);
+          const saved = this.draftsByScope?.get(scopeKey);
+          if (!saved || (!String(saved.draft ?? "").trim() && !(saved.attachments?.length))) {
+            this.draftsByScope?.set(scopeKey, { draft: restored, attachments: [], citations: [] });
+          }
+        }
+      }
+    }
     if (!looking) this.announceFinished(thread, am, status, error);
     this.persist();
     this.publishChatAgents();
@@ -1770,6 +1825,7 @@ export default class Chat extends View {
       text: "",
       work: [],
       error: null,
+      retry: null,
       streaming: true,
       provider,
       model,
@@ -4041,9 +4097,12 @@ export default class Chat extends View {
       ))
       .when(artifacts !== null, el => el.child(artifacts))
       .when(msg.streaming && !msg.text, el => el.child(
-        h_flex().gap(8).items_center().py(2).text_size(12.5).text_color(t.muted)
-          .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(t.working).spin(900))
-          .child(isLast && workingElapsed ? `Thinking… · ${workingElapsed}` : "Thinking…")
+        h_flex().gap(8).items_center().py(2).text_size(12.5)
+          .text_color(msg.retry ? t.working : t.muted)
+          .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(msg.retry ? t.working : t.muted).spin(900))
+          .child(msg.retry
+            ? formatRetryStatus(msg.retry)
+            : (isLast && workingElapsed ? `Thinking… · ${workingElapsed}` : "Thinking…"))
       ))
       .when(Boolean(msg.error && msg.text), el => el.child(
         v_flex().mt(4).p(10).gap(4).rounded(10).bg(alpha(t.blocked, "14")).border(1).border_color(alpha(t.blocked, "55"))
@@ -4106,6 +4165,10 @@ export default class Chat extends View {
     const session = this.sessionFor(thread);
     if (activePrompt) return { kind: "blocked", label: "Needs you" };
     if (session?.running) {
+      const retry = session.turnState?.retry;
+      if (retry) {
+        return { kind: "working", label: formatRetryStatus(retry, true) + (workingElapsed ? ` · ${workingElapsed}` : "") };
+      }
       return { kind: "working", label: workingElapsed ? `Working · ${workingElapsed}` : "Working" };
     }
     if (session?.starting) return { kind: "working", label: "Starting" };
@@ -5143,11 +5206,16 @@ export default class Chat extends View {
     const activePrompt = this.activePrompt(thread);
     this.syncPromptUiState(activePrompt);
     const running = this.isThreadRunning(thread);
+    const liveSession = this.sessionFor(thread);
 
     if (running) {
-      if (!this.workingSinceByScope.has(ctx.scopeKey)) {
-        this.workingSinceByScope.set(ctx.scopeKey, Date.now());
-      }
+      // Anchor the elapsed timer to the prompt that started the turn, not to
+      // the first render that noticed the running state.
+      const anchor = Number.isFinite(liveSession?.turnStartedAt) && liveSession.turnStartedAt > 0
+        ? liveSession.turnStartedAt
+        : Date.now();
+      const prev = this.workingSinceByScope.get(ctx.scopeKey);
+      if (!Number.isFinite(prev) || anchor > prev) this.workingSinceByScope.set(ctx.scopeKey, anchor);
     } else {
       this.workingSinceByScope.delete(ctx.scopeKey);
     }
