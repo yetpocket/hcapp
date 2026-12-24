@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REMOTE_APPEND_SCRIPT } from "../defaults/mods/chat/bridge.js";
+import { REMOTE_APPEND_SCRIPT, REMOTE_WAIT_SCRIPT } from "../defaults/mods/chat/bridge.js";
 
 const modules = ["providers", "commands", "scroll", "minimap", "voice", "artifacts", "storage", "bridge", "session", "main"];
 const stripped = async (name: string) => {
@@ -151,7 +151,7 @@ function harness(options: {
     exec: async (cmd: string, args: string[], opts: any = {}) => {
       execCalls.push([cmd, args, opts]);
       const forced = options.execOverride?.(cmd, args, opts);
-      if (forced) return forced;
+      if (forced != null) return forced;
       if (cmd === "python3" && args[0] === "-c" && args[1] === bridge.FIFO_WRITE_SCRIPT) {
         const command = JSON.parse(Buffer.from(args[3], "hex").toString("utf8"));
         const fail = fifoFailure?.(args[2], command);
@@ -219,7 +219,7 @@ function harness(options: {
     setItem: (k: string, v: string) => { storageData.set(k, v); },
     removeItem: (k: string) => { storageData.delete(k); },
   });
-  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, encodeFifoCommand, encodeUtf8Hex, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, remoteTailArgs, shellQuote };`)();
+  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, encodeFifoCommand, encodeUtf8Hex, utf8ByteLength, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, shellQuote };`)();
   const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt, CLAUDE_TRUST_REMOTE_SCRIPT, CODEX_TRUST_REMOTE_SCRIPT };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
 
   const mainValues = {
@@ -243,6 +243,7 @@ function harness(options: {
       every(ms: number, fn: (cx: unknown) => void) { everyTimers.push({ ms, fn }); },
       after(ms: number, fn: (cx: unknown) => void) { afterTimers.push({ ms, fn }); },
     },
+    sleep: (ms: number) => new Promise<void>(res => setTimeout(res, Math.min(ms, 0))),
     stop_propagation() {},
     write_to_clipboard() {},
   };
@@ -396,7 +397,7 @@ test("a finished turn says so with its reply, and the toast opens the conversati
   expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("idle");
 });
 
-test("a prompt queued before bridge ready is written once ready, and a prompt while running queues until completion", async () => {
+test("a prompt before bridge ready is sent once ready, and a prompt while running is submitted immediately as a steer", async () => {
   const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
     id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
     tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
@@ -408,35 +409,40 @@ test("a prompt queued before bridge ready is written once ready, and a prompt wh
   h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
   await h.tick();
   expect(h.fifoWrites).toHaveLength(1);
-  expect(h.fifoWrites[0].command).toMatchObject({ cmd: "user", text: "Fix the bug" });
+  const firstTurnId = h.chat.threads[0].messages[1].id;
+  expect(h.fifoWrites[0].command).toMatchObject({ cmd: "user", text: "Fix the bug", turnId: firstTurnId });
 
-  // Mid-turn prompt is queued in the thread, then sent when the turn completes.
-  h.pushBridge(s, { t: "turn", status: "started" });
+  // Mid-turn prompt is steered into the session immediately, without a Queued bubble.
+  h.pushBridge(s, { t: "turn", status: "started", turnId: firstTurnId });
   h.chat.draft = "Also add tests";
   h.chat.input.set_value("Also add tests");
   h.chat.sendCurrent(h.cx);
   await h.tick();
-  expect(h.chat.threads[0].messages.at(-1)).toMatchObject({ role: "user", text: "Also add tests", queued: true });
-  expect(h.fifoWrites).toHaveLength(1);
-  h.pushBridge(s, { t: "turn", status: "completed" });
-  await h.tick();
   expect(h.fifoWrites).toHaveLength(2);
-  expect(h.fifoWrites[1].command).toMatchObject({ cmd: "user", text: "Also add tests" });
-  expect(h.chat.threads[0].messages.find(m => m.text === "Also add tests")).toMatchObject({ queued: false });
+  expect(h.fifoWrites[1].command).toMatchObject({ cmd: "steer", text: "Also add tests" });
+  const thread = h.chat.threads[0];
+  const steerTurnId = thread.messages.at(-1)!.id;
+  expect(h.fifoWrites[1].command.turnId).toBe(steerTurnId);
+  expect(thread.messages.at(-2)).toMatchObject({ role: "user", text: "Also add tests" });
+  expect(thread.messages.at(-2).queued).toBeUndefined();
+  expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", streaming: true });
+  // The previous assistant segment is frozen immediately.
+  const previous = thread.messages.find(m => m.role === "assistant" && m.id !== steerTurnId)!;
+  expect(previous.streaming).toBe(false);
+  expect(previous.text).toBe("*Stopped.*");
 
-  // A queued message can be removed before it is sent.
-  h.pushBridge(s, { t: "turn", status: "started" });
-  h.chat.draft = "Never mind";
-  h.chat.input.set_value("Never mind");
-  h.chat.sendCurrent(h.cx);
+  // Events from the interrupted turn are ignored (stale turn id).
+  h.pushBridge(s, { ...claudeAssistant("old partial"), turnId: firstTurnId });
+  h.pushBridge(s, { t: "turn", status: "interrupted", turnId: firstTurnId });
   await h.tick();
-  const queued = h.chat.threads[0].messages.find(m => m.text === "Never mind");
-  expect(queued?.queued).toBe(true);
-  h.chat.removeQueuedMessage(h.chat.threads[0], queued.id, h.cx);
-  h.pushBridge(s, { t: "turn", status: "completed" });
+  expect(thread.messages.at(-1)).toMatchObject({ id: steerTurnId, streaming: true, text: "" });
+
+  // New turn events finalize the steered assistant reply.
+  h.pushBridge(s, { ...claudeAssistant("New reply"), turnId: steerTurnId });
+  h.pushBridge(s, { t: "turn", status: "completed", turnId: steerTurnId });
   await h.tick();
-  expect(h.fifoWrites).toHaveLength(2);
-  expect(h.chat.threads[0].messages.some(m => m.text === "Never mind")).toBe(false);
+  expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "New reply", streaming: false });
+  expect(h.chat.isThreadRunning(thread)).toBe(false);
 });
 
 test("approvals and questions block the chat agent and answer through the FIFO", async () => {
@@ -779,13 +785,39 @@ test("a completed turn with no reply shows an explicit error instead of a blank 
 });
 
 function remoteLaunchHarness(execOverride?: (cmd: string, args: string[], opts: any) => any) {
+  // The remote log is long-polled through `python3 -c REMOTE_WAIT_SCRIPT`;
+  // this keeps an in-memory copy per test and wakes a pending poll on writes.
+  const remote = {
+    text: "",
+    wake: [] as (() => void)[],
+    readFrom(offset: number) {
+      const buf = Buffer.from(remote.text, "utf8");
+      if (offset >= buf.length) return "";
+      const slice = buf.subarray(offset);
+      const nl = slice.lastIndexOf(0x0a);
+      if (nl < 0) return "";
+      return slice.subarray(0, nl + 1).toString("utf8");
+    },
+  };
   const spaces = [{
     id: "s1", name: "gateway", folder: "/repo", machine: "devbox", active: true,
     tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
   }];
-  return harness({
+  const h = harness({
     spaces,
-    execOverride,
+    execOverride: (cmd, args, opts) => {
+      const forced = execOverride?.(cmd, args, opts);
+      if (forced != null) return forced;
+      if (cmd === "python3" && args[0] === "-c" && args[1] === REMOTE_WAIT_SCRIPT) {
+        const offset = Number(args[3]);
+        const chunk = remote.readFrom(offset);
+        if (chunk) return { code: 0, stdout: chunk, stderr: "" };
+        return new Promise(resolve => {
+          remote.wake.push(() => resolve({ code: 0, stdout: remote.readFrom(offset), stderr: "" }));
+        });
+      }
+      return null;
+    },
     initialShared: {
       "chat.launch": {
         ...launch,
@@ -795,9 +827,16 @@ function remoteLaunchHarness(execOverride?: (cmd: string, args: string[], opts: 
       },
     },
   });
+  const pushLog = (lines: string[]) => {
+    remote.text += lines.join("\n") + "\n";
+    const waiting = remote.wake.splice(0);
+    for (const fn of waiting) fn();
+  };
+  const pushLine = (msg: any) => pushLog([JSON.stringify(msg)]);
+  return Object.assign(h, { pushLog, pushLine });
 }
 
-test("remote chat sessions run in tmux so they survive the 10-minute exec limit and resume reading after a tail timeout", async () => {
+test("remote chat sessions run in tmux and follow the log through long-poll exec calls", async () => {
   const h = remoteLaunchHarness();
   h.pushCommand("launch");
   await h.settle();
@@ -813,38 +852,41 @@ test("remote chat sessions run in tmux so they survive the 10-minute exec limit 
   expect(launchCmd).toContain("run.sh");
   expect(launchCmd).toContain("bridge.py");
 
-  const tail1 = h.lastStream!;
-  expect(tail1.cmd).toBe("tail");
-  expect(tail1.args.slice(0, 3)).toEqual(["-n", "+1", "-f"]);
-  expect(tail1.args[3]).toMatch(/^\/tmp\/herdr-chat-.*\/out\.log$/);
-  expect(tail1.opts.on).toBe("devbox");
-  const logPath = tail1.args[3];
+  // `hc exec` buffers output, so the mod long-polls the log file instead of streaming `tail -f`.
+  const waitCalls = () => h.execCalls.filter(([cmd, args]) => cmd === "python3" && (args as string[])[1] === REMOTE_WAIT_SCRIPT);
+  expect(waitCalls().length).toBeGreaterThanOrEqual(1);
+  const firstWait = waitCalls()[0];
+  expect((firstWait[1] as string[])[2]).toMatch(/^\/tmp\/herdr-chat-.*\/out\.log$/);
+  expect((firstWait[1] as string[])[3]).toBe("0");
+  expect((firstWait[2] as any).on).toBe("devbox");
+  const logPath = (firstWait[1] as string[])[2];
 
-  h.pushBridge(tail1, { t: "ready", fifo: "/tmp/herdr-chat-remote/in.fifo" });
-  h.pushBridge(tail1, { t: "turn", status: "started" });
+  // Two lines returned in one chunk are both processed, and the next offset advances by UTF-8 bytes.
+  const readyLine = JSON.stringify({ t: "ready", fifo: "/tmp/herdr-chat-remote/in.fifo" });
+  const startedLine = JSON.stringify({ t: "turn", status: "started" });
+  h.pushLog([readyLine, startedLine]);
   await h.settle();
+  expect(h.fifoWrites.at(-1)).toMatchObject({ path: "/tmp/herdr-chat-remote/in.fifo", command: { cmd: "user", text: "Review the MR" } });
+  const afterTwo = waitCalls().at(-1)!;
+  expect((afterTwo[1] as string[])[2]).toBe(logPath);
+  expect((afterTwo[1] as string[])[3]).toBe(String(Buffer.byteLength(`${readyLine}\n${startedLine}\n`, "utf8")));
 
-  // The core's exec cap kills `tail`; the tmux session lives on and we resume at the next line.
-  h.pushStreamEvent(tail1, { kind: "stderr", line: "[hc] timed out after 600000 ms: ended" });
-  h.pushStreamEvent(tail1, { kind: "exit", code: 124 });
-  await h.settle();
-  const tail2 = h.lastStream!;
-  expect(tail2).not.toBe(tail1);
-  expect(tail2.cmd).toBe("tail");
-  expect(tail2.args.slice(0, 2)).toEqual(["-n", "+3"]);
-  expect(tail2.args[3]).toBe(logPath);
-
-  h.pushBridge(tail2, claudeAssistant("Remote reply"));
-  h.pushBridge(tail2, { t: "turn", status: "completed" });
+  // Multibyte reply text advances the byte offset exactly.
+  const replyLine = JSON.stringify({ ...claudeAssistant("Remote reply 你好"), turnId: h.fifoWrites.at(-1)!.command.turnId });
+  const doneLine = JSON.stringify({ t: "turn", status: "completed", turnId: h.fifoWrites.at(-1)!.command.turnId });
+  h.pushLog([replyLine, doneLine]);
   await h.settle();
   const thread = h.chat.threads[0];
-  expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "Remote reply", streaming: false });
+  expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "Remote reply 你好", streaming: false });
+  const afterReply = waitCalls().at(-1)!;
+  expect((afterReply[1] as string[])[3]).toBe(String(Buffer.byteLength(`${readyLine}\n${startedLine}\n${replyLine}\n${doneLine}\n`, "utf8")));
 
   // Bridge exit ends the session and tears down the tmux session.
-  h.pushBridge(tail2, { t: "exit", code: 0, stderr: "" });
+  h.pushLine({ t: "exit", code: 0, stderr: "" });
   await h.settle();
   expect(h.chat.sessions.size).toBe(0);
   expect(h.execCalls.some(([cmd, args, opts]) => cmd === "tmux" && (args as string[])[0] === "kill-session" && (opts as any).on === "devbox")).toBe(true);
+  expect(h.execCalls.some(([cmd, args, opts]) => cmd === "sh" && /rm -rf '?\/tmp\/herdr-chat-/.test((args as string[])[1] ?? "") && (opts as any).on === "devbox")).toBe(true);
 });
 
 test("a remote machine without tmux falls back to the direct stream and reports the exec timeout clearly", async () => {
@@ -973,7 +1015,7 @@ test("Claude retry notices surface retry progress instead of an indefinite Think
   expect(h.chat.liveStatus({}, thread, null, "12m 0s").label).toBe("Working · 12m 0s");
 });
 
-test("a failed Claude API turn shows the provider error and returns queued follow-ups to the composer", async () => {
+test("a failed Claude API turn shows the provider error and clears the thinking state", async () => {
   const h = harness({ initialShared: { "chat.launch": launch }, spaces: [{
     id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
     tabs: [{ id: "t2", name: "2", named: false, active: true, settled: false }],
@@ -985,11 +1027,6 @@ test("a failed Claude API turn shows the provider error and returns queued follo
   h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
   await h.tick();
   h.pushBridge(s, { t: "turn", status: "started" });
-  h.chat.draft = "nihao";
-  h.chat.input.set_value("nihao");
-  h.chat.sendCurrent(h.cx);
-  await h.tick();
-  expect(thread.messages.find(m => m.text === "nihao")?.queued).toBe(true);
 
   h.pushBridge(s, { t: "agent", msg: {
     type: "assistant", is_api_error_message: true, api_error_status: 403,
@@ -1008,6 +1045,4 @@ test("a failed Claude API turn shows the provider error and returns queued follo
   expect(failed.streaming).toBe(false);
   expect(failed.retry).toBeNull();
   expect(h.chat.isThreadRunning(thread)).toBe(false);
-  expect(thread.messages.some(m => m.text === "nihao")).toBe(false);
-  expect(h.chat.draft).toBe("nihao");
 });

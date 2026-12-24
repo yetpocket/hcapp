@@ -257,8 +257,8 @@ plans, todos, context usage and errors render as structured, selectable text.
 Approvals, questions, plan approval and permission requests appear as prompt
 cards in chat (options, question forms, feedback); Enter sends immediately,
 Esc cancels prompts/stops, 1-9 picks options, `/compact` compacts, and prompts
-sent while a turn runs are queued (with a Queued badge and remove button) until
-the turn ends. Before the
+sent while a turn runs are submitted immediately to steer the running turn
+(Claude Code is interrupted and steered; Codex uses `turn/steer`). Before the
 first turn in an untrusted folder, chat asks "Trust this folder?" and records
 the answer in the thread machine's `~/.claude.json`
 (`projects[path].hasTrustDialogAccepted`) or `~/.codex/config.toml`
@@ -272,11 +272,12 @@ the next send starts a fresh session. The bridge resolves the provider CLI
 through the app's PATH, the login shell's PATH (including interactive nvm
 credentials), and node's usual bin folders, so remote and launcher-started
 chats find `claude`/`codex` too. Remote chat sessions run in a detached tmux
-session on the machine and the mod follows its log file, restarting the reader
-when the core's 600 s cap ends it, so long turns survive; without tmux the
-10-minute limit is reported clearly. A turn that ends without any reply shows an
-explicit error naming the provider's result subtype and its stderr tail instead
-of a blank message. A turn that ends while you are not looking
+session on the machine and the mod long-polls its log file (since `hc exec`
+buffers remote output until the command exits), so long turns survive; without
+tmux the 10-minute limit is reported clearly. The chat tab's terminal stays a
+plain shell; the agent runs in the bridge, not in that tab. A turn that ends
+without any reply shows an explicit error naming the provider's result subtype
+and its stderr tail instead of a blank message. A turn that ends while you are not looking
 at that conversation posts a notification with the start of its reply; click
 it to open the chat (a failed turn says it failed).
 `sheet-pane` draws pane headers. There is no status row; the agent count sits

@@ -19,8 +19,8 @@ import {
 } from "./providers.js";
 import {
   BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, encodeUtf8Hex,
-  REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WRITE_CHARS,
-  remotePaths, remoteLaunchCommand, remoteTailArgs, shellQuote,
+  REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS,
+  remotePaths, remoteLaunchCommand, shellQuote, utf8ByteLength,
 } from "./bridge.js";
 import {
   buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted,
@@ -586,11 +586,12 @@ export default class Chat extends View {
       prompt: null,
       turnState: null,
       assistantMsg: null,
+      turnId: null,
       turnStartedAt: 0,
       lastError: null,
       lastStderr: "",
       exitInfo: null,
-      queuedSends: [],
+      staleTurnIds: new Set(),
       restartOnIdle: false,
       machine: thread.machine ?? null,
       cwd: thread.cwd || this.currentContext().cwd || "",
@@ -697,7 +698,7 @@ export default class Chat extends View {
     const launch = remoteLaunchCommand(paths, args);
     const r = await exec("tmux", ["new-session", "-d", "-s", paths.tmux, launch], { on: machine, cwd: paths.dir, timeout: 15000 });
     if (!r || r.code !== 0) throw new Error((r?.stderr || r?.stdout || "cannot start tmux chat session").trim());
-    const remote = { paths, machine, lineOffset: 0, tailId: null, done: false };
+    const remote = { paths, machine, byteOffset: 0, lastDataAt: Date.now(), done: false };
     session.remote = remote;
     if (this.sessions.get(thread.id) !== session) {
       this.cleanupRemote(remote);
@@ -707,67 +708,87 @@ export default class Chat extends View {
     return true;
   }
 
+  async remoteTmuxSessionAlive(machine, name) {
+    try {
+      const r = await exec("tmux", ["has-session", "-t", name], { on: machine, timeout: 5000 });
+      if (!r) return null;
+      return r.code === 0;
+    } catch {
+      return null;
+    }
+  }
+
   followRemoteSession(session, thread, remote, cx) {
     cx.spawn(async cx => {
-      while (this.sessions.get(thread.id) === session) {
-        let timedOut = false;
-        let tailCode = null;
-        const sid = streamStart("tail", remoteTailArgs(remote.paths, remote.lineOffset + 1), {
-          on: remote.machine,
-          cwd: remote.paths.dir,
-        });
-        remote.tailId = sid;
+      let failures = 0;
+      while (this.sessions.get(thread.id) === session && !remote.done) {
+        let r = null;
         try {
-          for (;;) {
-            const ev = await streamNext(sid);
-            if (!ev) break;
-            if (this.sessions.get(thread.id) !== session) break;
-            if (ev.kind === "stdout") {
-              // A stream chunk may carry more than one log line; count and
-              // process each so the tail resume offset stays exact.
-              let bridgeEnded = false;
-              for (const piece of String(ev.line ?? "").split(/\r?\n/)) {
-                const line = piece.trim();
-                if (!line) continue;
-                remote.lineOffset += 1;
-                if (!line.startsWith("{")) {
-                  session.lastStderr = line;
-                  continue;
-                }
-                let msg;
-                try { msg = JSON.parse(line); } catch { session.lastStderr = line; continue; }
-                if (msg.t === "runner_exit") {
-                  if (!session.exitInfo) {
-                    session.exitInfo = { code: typeof msg.code === "number" ? msg.code : 1, stderr: session.lastStderr || "" };
-                  }
-                  bridgeEnded = true;
-                  break;
-                }
-                this.handleBridgeMessage(session, thread, msg, cx);
-                if (msg.t === "exit") {
-                  bridgeEnded = true;
-                  break;
-                }
+          r = await exec(
+            "python3",
+            ["-c", REMOTE_WAIT_SCRIPT, remote.paths.log, String(remote.byteOffset), "10"],
+            { on: remote.machine, timeout: 15000 },
+          );
+        } catch (err) {
+          session.lastError = String(err?.message ?? err ?? "Chat stream error");
+          failures += 1;
+          if (failures >= 6) break;
+          await cx.sleep(500);
+          continue;
+        }
+        if (this.sessions.get(thread.id) !== session || remote.done) break;
+        if (!r || r.code !== 0) {
+          const text = String(r?.stderr || r?.stdout || "").trim();
+          if (text) session.lastStderr = text;
+          failures += 1;
+          if (failures >= 20) {
+            session.lastError = session.lastError || session.lastStderr || "Remote chat log is unavailable";
+            break;
+          }
+          await cx.sleep(500);
+          continue;
+        }
+        failures = 0;
+        const chunk = String(r.stdout ?? "");
+        if (chunk) {
+          remote.lastDataAt = Date.now();
+          remote.byteOffset += utf8ByteLength(chunk);
+          let bridgeEnded = false;
+          for (const piece of chunk.split(/\r?\n/)) {
+            const line = piece.trim();
+            if (!line) continue;
+            if (!line.startsWith("{")) {
+              session.lastStderr = line;
+              continue;
+            }
+            let msg;
+            try { msg = JSON.parse(line); } catch { session.lastStderr = line; continue; }
+            if (msg.t === "runner_exit") {
+              if (!session.exitInfo) {
+                session.exitInfo = { code: typeof msg.code === "number" ? msg.code : 1, stderr: session.lastStderr || "" };
               }
-              if (bridgeEnded) break;
-            } else if (ev.kind === "stderr") {
-              if (ev.line) {
-                if (/timed out after/.test(ev.line)) timedOut = true;
-              }
-            } else if (ev.kind === "error") {
-              session.lastError = ev.message || "Chat stream error";
-            } else if (ev.kind === "exit") {
-              tailCode = ev.code;
+              bridgeEnded = true;
+              break;
+            }
+            this.handleBridgeMessage(session, thread, msg, cx);
+            if (msg.t === "exit") {
+              bridgeEnded = true;
+              break;
             }
           }
-        } finally {
-          if (remote.tailId === sid) remote.tailId = null;
-          try { streamStop(sid); } catch {}
+          if (bridgeEnded) break;
+        } else {
+          await cx.sleep(100);
+          if (Date.now() - remote.lastDataAt >= 30000) {
+            const alive = await this.remoteTmuxSessionAlive(remote.machine, remote.paths.tmux);
+            if (this.sessions.get(thread.id) !== session || remote.done) break;
+            if (alive === false) {
+              if (!session.exitInfo) session.lastError = session.lastError || "Chat session ended unexpectedly.";
+              break;
+            }
+            remote.lastDataAt = Date.now();
+          }
         }
-        if (this.sessions.get(thread.id) !== session) break;
-        if (session.exitInfo) break;
-        if (timedOut || tailCode === 124) continue;
-        break;
       }
       this.cleanupRemote(remote);
       if (this.sessions.get(thread.id) === session) this.handleSessionExit(session, thread, cx);
@@ -777,10 +798,6 @@ export default class Chat extends View {
   cleanupRemote(remote) {
     if (!remote || remote.done) return;
     remote.done = true;
-    if (remote.tailId) {
-      try { streamStop(remote.tailId); } catch {}
-      remote.tailId = null;
-    }
     if (!remote.machine) return;
     exec("tmux", ["kill-session", "-t", remote.paths.tmux], { on: remote.machine, timeout: 5000 }).catch(() => {});
     exec("sh", ["-c", `rm -rf ${shellQuote(remote.paths.dir)}`], { on: remote.machine, timeout: 5000 }).catch(() => {});
@@ -812,6 +829,8 @@ export default class Chat extends View {
   handleBridgeMessage(session, thread, msg, cx) {
     if (!msg || typeof msg !== "object") return;
     const kind = msg.t;
+    const turnId = msg.turnId == null ? "" : String(msg.turnId);
+    const staleTurn = Boolean(turnId && ((session.staleTurnIds && session.staleTurnIds.has(turnId)) || (session.turnId && turnId !== session.turnId)));
     if (kind === "ready") {
       session.fifoPath = String(msg.fifo || "");
       session.ready = true;
@@ -842,6 +861,7 @@ export default class Chat extends View {
       return;
     }
     if (kind === "agent") {
+      if (staleTurn) return;
       if (session.provider === "claude" && msg.msg) {
         if (!session.turnState) session.turnState = createTurnState();
         applyStreamLine("claude", session.turnState, JSON.stringify(msg.msg));
@@ -859,6 +879,7 @@ export default class Chat extends View {
       return;
     }
     if (kind === "notify") {
+      if (staleTurn) return;
       if (session.provider === "codex") {
         if (!session.turnState) session.turnState = createTurnState();
         applyCodexAppServerNotification(session.turnState, msg.method, msg.params);
@@ -868,6 +889,7 @@ export default class Chat extends View {
       return;
     }
     if (kind === "turn") {
+      if (staleTurn) return;
       const status = String(msg.status || "");
       if (status === "started") {
         session.running = true;
@@ -880,6 +902,7 @@ export default class Chat extends View {
       return;
     }
     if (kind === "prompt") {
+      if (staleTurn) return;
       const prompt = buildPromptFromBridge(msg);
       session.prompt = prompt;
       this.syncPromptUiState(prompt);
@@ -888,6 +911,7 @@ export default class Chat extends View {
       return;
     }
     if (kind === "resolved") {
+      if (staleTurn) return;
       if (session.prompt && session.prompt.id === msg.id) {
         session.prompt = null;
         this.promptLastId = null;
@@ -897,6 +921,7 @@ export default class Chat extends View {
       return;
     }
     if (kind === "error") {
+      if (staleTurn) return;
       const text = cleanProviderError(String(msg.message || "Provider error"));
       if (text) {
         thread.bannerError = text;
@@ -1004,6 +1029,7 @@ export default class Chat extends View {
     session.assistantMsg = null;
     session.turnState = null;
     session.prompt = null;
+    session.turnId = null;
     if (this.promptLastId) this.promptLastId = null;
     thread.updatedAt = Date.now();
     thread.finishedAt = thread.updatedAt;
@@ -1011,64 +1037,6 @@ export default class Chat extends View {
     const looking = this.isChatViewShown() && window()?.active !== false && this.findThread(ctx)?.id === thread.id;
     if (this.isChatViewShown() && this.findThread(ctx)?.id === thread.id) {
       thread.seenAt = thread.finishedAt;
-    }
-    if (status === "completed" && Array.isArray(session.queuedSends) && session.queuedSends.length > 0 && this.sessions.get(thread.id) === session) {
-      const next = session.queuedSends.shift();
-      if (next.messageId) {
-        const queuedMsg = thread.messages.find(m => m.id === next.messageId);
-        if (queuedMsg) {
-          queuedMsg.queued = false;
-          queuedMsg.at = Date.now();
-        }
-      }
-      const am = {
-        id: makeId("a"),
-        role: "assistant",
-        text: "",
-        work: [],
-        error: null,
-        retry: null,
-        streaming: true,
-        provider: thread.provider,
-        model: next.model,
-        effort: next.effort,
-        at: Date.now(),
-        durationMs: 0,
-      };
-      thread.messages.push(am);
-      this.beginTurn(session, thread, am, next.text, next.files, next.model, next.effort, next.permissionMode, cx);
-      this.persist();
-      this.publishChatAgents();
-      cx?.notify();
-      return;
-    }
-    if (status !== "completed" && Array.isArray(session.queuedSends) && session.queuedSends.length > 0) {
-      // Follow-ups typed while the failed turn ran were never sent. Remove the
-      // optimistic queued bubbles and give the text back to the composer.
-      const queued = session.queuedSends.splice(0);
-      const ids = new Set(queued.map(item => item.messageId));
-      const texts = [];
-      for (const item of queued) {
-        const msg = thread.messages.find(m => m.id === item.messageId);
-        if (msg?.text) texts.push(msg.text);
-      }
-      thread.messages = thread.messages.filter(m => !ids.has(m.id));
-      const restored = texts.join("\n\n");
-      if (restored) {
-        const nowCtx = this.currentContext();
-        if (this.activeThread(nowCtx)?.id === thread.id) {
-          if (!this.draft.trim() && !this.attachments.length) {
-            this.draft = restored;
-            try { this.input?.set_value(restored); } catch {}
-          }
-        } else {
-          const scopeKey = threadScopeKey(thread);
-          const saved = this.draftsByScope?.get(scopeKey);
-          if (!saved || (!String(saved.draft ?? "").trim() && !(saved.attachments?.length))) {
-            this.draftsByScope?.set(scopeKey, { draft: restored, attachments: [], citations: [] });
-          }
-        }
-      }
     }
     if (!looking) this.announceFinished(thread, am, status, error);
     this.persist();
@@ -1104,10 +1072,12 @@ export default class Chat extends View {
     session.stopping = false;
     session.assistantMsg = assistantMsg;
     session.turnState = createTurnState();
+    session.turnId = assistantMsg.id;
     session.turnStartedAt = Date.now();
     session.lastError = null;
     this.sendSessionCommand(session, thread, {
       cmd: "user",
+      turnId: assistantMsg.id,
       text,
       attachments: files,
       model,
@@ -1170,7 +1140,7 @@ export default class Chat extends View {
     if (this.sessions.get(thread.id) !== session) return;
     const text = String(err?.message ?? err ?? "Failed to send to chat session");
     thread.bannerError = text;
-    if (command?.cmd === "user" && session.assistantMsg) {
+    if ((command?.cmd === "user" || command?.cmd === "steer") && session.assistantMsg) {
       this.finalizeTurn(session, thread, "failed", text, cx);
     } else {
       this.persist();
@@ -1219,7 +1189,6 @@ export default class Chat extends View {
         session.assistantMsg = null;
         session.turnState = null;
       }
-      session.queuedSends = [];
       if (thread) {
         thread.updatedAt = Date.now();
         this.persist();
@@ -1789,26 +1758,10 @@ export default class Chat extends View {
     thread.agentVisible = true;
     const existing = this.sessionFor(thread);
     if (existing && existing.running) {
-      // The provider is mid-turn: keep the message queued and send it when the turn ends.
-      const queuedId = makeId("u");
-      thread.messages.push({
-        id: queuedId,
-        role: "user",
-        text,
-        attachments: files,
-        at: now,
-        queued: true,
-      });
-      existing.queuedSends = Array.isArray(existing.queuedSends) ? existing.queuedSends : [];
-      existing.queuedSends.push({ messageId: queuedId, text, files, model, effort, permissionMode });
-      if (opts?.overridePrompt === null) this.clearComposer();
-      this.pickerOpen = false;
-      this.historyOpen = false;
-      this.modeOpen = false;
-      this.requestScrollBottom(false);
-      this.persist();
-      this.publishChatAgents();
-      cx.notify();
+      // Submit immediately into the running turn (steer) instead of holding a
+      // client-side queue; the bridge interrupts/stears the provider and emits
+      // events for the new turn under a fresh turn id.
+      this.steerRunningTurn(existing, thread, text, files, model, effort, permissionMode, opts, cx);
       return;
     }
 
@@ -1853,6 +1806,81 @@ export default class Chat extends View {
       return;
     }
     this.beginTurn(session, thread, assistantMsg, text, files, model, effort, permissionMode, cx);
+    this.publishChatAgents();
+  }
+
+  steerRunningTurn(session, thread, text, files, model, effort, permissionMode, opts, cx) {
+    const now = Date.now();
+    const prev = session.assistantMsg;
+    if (session.turnState) this.syncAssistantFromTurn(session, thread);
+    if (prev) {
+      prev.streaming = false;
+      prev.retry = null;
+      for (const w of prev.work ?? []) {
+        if (w.status === "running") w.status = "done";
+      }
+      if (!prev.text && !(prev.work?.length) && !prev.proposedPlan && !prev.error) prev.text = "*Stopped.*";
+      prev.durationMs = Math.max(0, now - (session.turnStartedAt || prev.at || now));
+      prev.at = now;
+    }
+    if (session.turnId) {
+      if (!session.staleTurnIds) session.staleTurnIds = new Set();
+      session.staleTurnIds.add(session.turnId);
+    }
+    session.assistantMsg = null;
+    session.turnState = null;
+    session.prompt = null;
+    if (this.promptLastId) this.promptLastId = null;
+
+    thread.messages.push({
+      id: makeId("u"),
+      role: "user",
+      text,
+      attachments: files,
+      at: now,
+    });
+    const assistantMsg = {
+      id: makeId("a"),
+      role: "assistant",
+      text: "",
+      work: [],
+      error: null,
+      retry: null,
+      streaming: true,
+      provider: thread.provider,
+      model,
+      effort,
+      at: now,
+      durationMs: 0,
+    };
+    thread.messages.push(assistantMsg);
+    thread.updatedAt = now;
+
+    if (opts?.overridePrompt === null) this.clearComposer();
+    this.pickerOpen = false;
+    this.historyOpen = false;
+    this.modeOpen = false;
+    this.requestScrollBottom(false);
+
+    session.assistantMsg = assistantMsg;
+    session.turnState = createTurnState();
+    session.turnId = assistantMsg.id;
+    session.turnStartedAt = now;
+    session.running = true;
+    session.starting = !session.ready;
+    session.stopping = false;
+    session.lastError = null;
+    this.persist();
+    cx.notify();
+    this.sendSessionCommand(session, thread, {
+      cmd: "steer",
+      turnId: assistantMsg.id,
+      text,
+      attachments: files,
+      model,
+      effort,
+      permissionMode,
+    }, cx);
     this.publishChatAgents();
   }
 
@@ -2324,18 +2352,6 @@ export default class Chat extends View {
       { id: makeId("cite"), label: label || "Quote", text: clean.slice(0, 1500), kind },
     ];
     try { this.input.focus(); } catch {}
-    cx?.notify();
-  }
-
-  removeQueuedMessage(thread, msgId, cx) {
-    if (!thread || !msgId) return;
-    const session = this.sessionFor(thread);
-    if (session && Array.isArray(session.queuedSends)) {
-      session.queuedSends = session.queuedSends.filter(item => item.messageId !== msgId);
-    }
-    thread.messages = thread.messages.filter(m => !(m.id === msgId && m.queued));
-    this.persist();
-    this.publishChatAgents(cx);
     cx?.notify();
   }
 
@@ -2969,11 +2985,12 @@ export default class Chat extends View {
     }
     if (session.stopping) return;
     session.stopping = true;
+    const stopTurnId = session.turnId;
     if (thread) this.sendSessionCommand(session, thread, { cmd: "interrupt" }, cx);
     if (cx?.timer?.after) {
       cx.timer.after(2000, cx => {
         const still = this.sessions.get(threadId);
-        if (still === session && still.running) {
+        if (still === session && still.running && still.turnId === stopTurnId) {
           this.stopSessionProcess(threadId, cx, { stopped: true });
         }
       });
@@ -4039,19 +4056,6 @@ export default class Chat extends View {
           ))
           .when(Boolean(msg.text), el => el.child(
             h_flex().gap(4).items_center()
-              .when(msg.queued, el => el.child(
-                h_flex().id(`queued-${msg.id}`).h(20).px(6).gap(4).items_center().rounded(5)
-                  .bg(t.raised).text_size(10.5).text_color(t.dim)
-                  .child("Queued")
-                  .child(div().id(`queued-x-${msg.id}`).text_color(t.dim).cursor_pointer()
-                    .hover(s => s.text_color(t.blocked))
-                    .tooltip("Remove queued message")
-                    .on_click((_e, cx) => {
-                      cx.stop_propagation();
-                      this.removeQueuedMessage(thread, msg.id, cx);
-                    })
-                    .child(svg("mods/workspace-chrome/x.svg").size(10)))
-              ))
               .child(this.copyButton(t, `u-${msg.id}`, msg.text, "Copy message"))
           )));
     }

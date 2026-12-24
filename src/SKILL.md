@@ -134,9 +134,11 @@ for Claude Code and Codex driven through the stream-json control protocol or
 `codex app-server` JSON-RPC; it shows approvals, questions, plans and a trust
 folder card in chat instead of requiring the terminal.
 Remote chat sessions run under tmux on the remote machine so the core's
-10-minute `hc exec` limit cannot cut long turns; the mod tails their log file
-and resumes after the limit, falling back to the direct stream with a clear
-timeout error when tmux is missing.
+10-minute `hc exec` limit cannot cut long turns; the mod long-polls their log
+file (since `hc exec` buffers remote output until exit) and keeps reading
+across polls, falling back to the direct stream with a clear timeout error
+when tmux is missing. The chat tab's terminal stays a plain shell; the agent
+runs in the bridge, not in that tab.
 Chat sessions also appear in the Agents sidebar (published as `chat.agents`)
 with terminal-aligned status, Needs you entries and right-click Pin/Unpin;
 clicking one selects its tab and switches to Chat, and its × ends the chat

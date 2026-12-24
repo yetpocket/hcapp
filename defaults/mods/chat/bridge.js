@@ -232,6 +232,9 @@ class ClaudeBridge:
         self.stderr_tail = []
         self.turn_output = False
         self.interrupted = False
+        self.turn_id = ""
+        self.turn_active = False
+        self.suppress_turn = False
 
     def send(self, obj):
         with self.write_lock:
@@ -315,6 +318,7 @@ class ClaudeBridge:
             emit({
                 "t": "prompt",
                 "id": prompt_id,
+                "turnId": self.turn_id,
                 "prompt": {
                     "kind": "question",
                     "requestId": request_id,
@@ -331,6 +335,7 @@ class ClaudeBridge:
             emit({
                 "t": "prompt",
                 "id": prompt_id,
+                "turnId": self.turn_id,
                 "prompt": {
                     "kind": "plan",
                     "requestId": request_id,
@@ -351,6 +356,7 @@ class ClaudeBridge:
         emit({
             "t": "prompt",
             "id": prompt_id,
+            "turnId": self.turn_id,
             "prompt": {
                 "kind": "approval",
                 "requestId": request_id,
@@ -381,13 +387,26 @@ class ClaudeBridge:
                     self.emitted_session_id = sid
                     emit({"t": "session", "sessionId": sid})
                 if typ == "control_request":
-                    self.handle_control_request(msg)
+                    if not self.suppress_turn:
+                        self.handle_control_request(msg)
                     continue
                 if typ == "control_response":
                     continue
+                if self.suppress_turn:
+                    # A steered turn's partial output and its interrupted result
+                    # belong to the previous message in the thread; drop them
+                    # until the interruption boundary so the new turn starts clean.
+                    if typ == "result":
+                        self.suppress_turn = False
+                        self.interrupted = False
+                        self.turn_output = False
+                    continue
                 if claude_message_output(msg):
                     self.turn_output = True
-                emit({"t": "agent", "provider": "claude", "msg": msg})
+                agent_event = {"t": "agent", "provider": "claude", "msg": msg}
+                if self.turn_id:
+                    agent_event["turnId"] = self.turn_id
+                emit(agent_event)
                 if typ == "result":
                     failed = bool(msg.get("is_error")) or msg.get("subtype") in ("error_during_execution", "error_max_turns")
                     status = "failed" if failed else "completed"
@@ -415,22 +434,45 @@ class ClaudeBridge:
                         error = detail + ("\n" + tail if tail else " (no provider output on stderr)")
                     self.turn_output = False
                     self.interrupted = False
-                    emit({"t": "turn", "status": status, "error": error})
+                    self.turn_active = False
+                    turn_event = {"t": "turn", "status": status, "error": error}
+                    if self.turn_id:
+                        turn_event["turnId"] = self.turn_id
+                    emit(turn_event)
         except Exception as exc:
             emit({"t": "error", "message": str(exc)})
+
+    def send_user(self, cmd):
+        blocks = build_claude_content(cmd.get("text"), cmd.get("attachments"))
+        message = {
+            "type": "user",
+            "message": {"role": "user", "content": blocks},
+            "parent_tool_use_id": None,
+        }
+        if self.session_id:
+            message["session_id"] = self.session_id
+        self.send(message)
 
     def handle_command(self, cmd):
         name = cmd.get("cmd")
         if name == "user":
-            blocks = build_claude_content(cmd.get("text"), cmd.get("attachments"))
-            message = {
-                "type": "user",
-                "message": {"role": "user", "content": blocks},
-                "parent_tool_use_id": None,
-            }
-            if self.session_id:
-                message["session_id"] = self.session_id
-            self.send(message)
+            self.turn_id = str(cmd.get("turnId") or self.turn_id or "")
+            self.turn_active = True
+            self.turn_output = False
+            self.send_user(cmd)
+            return True
+        if name == "steer":
+            self.turn_id = str(cmd.get("turnId") or "")
+            if self.turn_active:
+                # Claude Code queues input sent mid-turn; interrupt first so the
+                # new message steers the running turn immediately. Its partial
+                # output and interrupted result are suppressed above.
+                self.interrupted = True
+                self.suppress_turn = True
+                self.control_request({"subtype": "interrupt"})
+            self.turn_active = True
+            self.turn_output = False
+            self.send_user(cmd)
             return True
         if name == "interrupt":
             self.interrupted = True
@@ -629,6 +671,7 @@ class CodexBridge:
         self.pending_prompts = {}
         self.thread_id = ""
         self.current_turn_id = ""
+        self.client_turn_id = ""
         self.stderr_tail = []
 
     def send(self, obj):
@@ -760,7 +803,7 @@ class CodexBridge:
         entry = {"event": threading.Event(), "method": method, "params": params, "rpc_id": rpc_id}
         with self.prompt_lock:
             self.pending_prompts[prompt_id] = entry
-        emit({"t": "prompt", "id": prompt_id, "prompt": prompt})
+        emit({"t": "prompt", "id": prompt_id, "turnId": self.client_turn_id, "prompt": prompt})
         entry["event"].wait()
         if entry.get("error") is not None:
             self.send({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": str(entry["error"])}})
@@ -807,8 +850,8 @@ class CodexBridge:
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             if turn.get("id"):
                 self.current_turn_id = str(turn.get("id"))
-            emit({"t": "notify", "provider": "codex", "method": method, "params": params})
-            emit({"t": "turn", "status": "started"})
+            emit({"t": "notify", "provider": "codex", "method": method, "params": params, "turnId": self.client_turn_id})
+            emit({"t": "turn", "status": "started", "turnId": self.client_turn_id})
             return
         if method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
@@ -818,14 +861,16 @@ class CodexBridge:
                 err = str(turn["error"].get("message") or turn["error"])
             elif turn.get("error"):
                 err = str(turn.get("error"))
-            emit({"t": "notify", "provider": "codex", "method": method, "params": params})
+            turn_id = self.client_turn_id
+            emit({"t": "notify", "provider": "codex", "method": method, "params": params, "turnId": turn_id})
             if status == "completed":
-                emit({"t": "turn", "status": "completed"})
+                emit({"t": "turn", "status": "completed", "turnId": turn_id})
             elif status == "interrupted":
-                emit({"t": "turn", "status": "interrupted"})
+                emit({"t": "turn", "status": "interrupted", "turnId": turn_id})
             else:
-                emit({"t": "turn", "status": "failed", "error": err or "Turn failed"})
+                emit({"t": "turn", "status": "failed", "error": err or "Turn failed", "turnId": turn_id})
             self.current_turn_id = ""
+            self.client_turn_id = ""
             return
         if method == "thread/started":
             thread = params.get("thread") if isinstance(params.get("thread"), dict) else {}
@@ -835,8 +880,8 @@ class CodexBridge:
         elif method == "error":
             err = params.get("error") if isinstance(params.get("error"), dict) else params
             message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
-            emit({"t": "error", "message": message})
-        emit({"t": "notify", "provider": "codex", "method": method, "params": params})
+            emit({"t": "error", "message": message, "turnId": self.client_turn_id})
+        emit({"t": "notify", "provider": "codex", "method": method, "params": params, "turnId": self.client_turn_id})
 
     def stdout_loop(self):
         try:
@@ -896,61 +941,94 @@ class CodexBridge:
         if self.thread_id:
             emit({"t": "session", "sessionId": self.thread_id})
 
+    def input_items(self, cmd):
+        text = str(cmd.get("text") or "")
+        inputs = []
+        notes = []
+        for att in cmd.get("attachments") or []:
+            if isinstance(att, dict):
+                path = str(att.get("path") or "").strip()
+                is_img = bool(att.get("isImage")) or is_image_path(path)
+            else:
+                path = str(att or "").strip()
+                is_img = is_image_path(path)
+            if not path:
+                continue
+            if is_img:
+                inputs.append({"type": "localImage", "path": path})
+            else:
+                notes.append(path)
+        if notes:
+            prefix = "\n".join("[Attached file: %s]" % p for p in notes)
+            text = (prefix + "\n\n" + text) if text else prefix
+        inputs.insert(0, {"type": "text", "text": text})
+        return inputs
+
+    def start_turn(self, cmd, inputs=None):
+        if inputs is None:
+            inputs = self.input_items(cmd)
+        model = str(cmd.get("model") or self.model or "")
+        effort = codex_effort(cmd.get("effort") or self.effort)
+        mode = str(cmd.get("permissionMode") or self.permission_mode or "default")
+        params = {
+            "threadId": self.thread_id,
+            "input": inputs,
+            "cwd": self.cwd,
+            **codex_permissions(mode),
+        }
+        if model:
+            params["model"] = model
+        if effort:
+            params["effort"] = effort
+        if model:
+            settings = {"model": model}
+            if effort:
+                settings["reasoning_effort"] = effort
+            params["collaborationMode"] = {
+                "mode": "plan" if mode == "plan" else "default",
+                "settings": settings,
+            }
+        try:
+            result = self.request("turn/start", params)
+            turn = result.get("turn") if isinstance(result, dict) else {}
+            if isinstance(turn, dict) and turn.get("id"):
+                self.current_turn_id = str(turn["id"])
+        except Exception as exc:
+            turn_id = self.client_turn_id
+            emit({"t": "error", "message": str(exc), "turnId": turn_id})
+            emit({"t": "turn", "status": "failed", "error": str(exc), "turnId": turn_id})
+
     def handle_command(self, cmd):
         name = cmd.get("cmd")
         if name == "user":
             if not self.thread_id:
-                emit({"t": "error", "message": "Codex thread is not ready yet."})
+                emit({"t": "error", "message": "Codex thread is not ready yet.", "turnId": str(cmd.get("turnId") or "")})
                 return True
-            text = str(cmd.get("text") or "")
-            inputs = []
-            notes = []
-            for att in cmd.get("attachments") or []:
-                if isinstance(att, dict):
-                    path = str(att.get("path") or "").strip()
-                    is_img = bool(att.get("isImage")) or is_image_path(path)
-                else:
-                    path = str(att or "").strip()
-                    is_img = is_image_path(path)
-                if not path:
-                    continue
-                if is_img:
-                    inputs.append({"type": "localImage", "path": path})
-                else:
-                    notes.append(path)
-            if notes:
-                prefix = "\n".join("[Attached file: %s]" % p for p in notes)
-                text = (prefix + "\n\n" + text) if text else prefix
-            inputs.insert(0, {"type": "text", "text": text})
-            model = str(cmd.get("model") or self.model or "")
-            effort = codex_effort(cmd.get("effort") or self.effort)
-            mode = str(cmd.get("permissionMode") or self.permission_mode or "default")
-            params = {
-                "threadId": self.thread_id,
-                "input": inputs,
-                "cwd": self.cwd,
-                **codex_permissions(mode),
-            }
-            if model:
-                params["model"] = model
-            if effort:
-                params["effort"] = effort
-            if model:
-                settings = {"model": model}
-                if effort:
-                    settings["reasoning_effort"] = effort
-                params["collaborationMode"] = {
-                    "mode": "plan" if mode == "plan" else "default",
-                    "settings": settings,
-                }
-            try:
-                result = self.request("turn/start", params)
-                turn = result.get("turn") if isinstance(result, dict) else {}
-                if isinstance(turn, dict) and turn.get("id"):
-                    self.current_turn_id = str(turn["id"])
-            except Exception as exc:
-                emit({"t": "error", "message": str(exc)})
-                emit({"t": "turn", "status": "failed", "error": str(exc)})
+            self.client_turn_id = str(cmd.get("turnId") or self.client_turn_id or "")
+            self.start_turn(cmd)
+            return True
+        if name == "steer":
+            turn_id = str(cmd.get("turnId") or self.client_turn_id or "")
+            if not self.thread_id:
+                emit({"t": "error", "message": "Codex thread is not ready yet.", "turnId": turn_id})
+                return True
+            inputs = self.input_items(cmd)
+            if self.current_turn_id:
+                previous = self.client_turn_id
+                self.client_turn_id = turn_id
+                try:
+                    self.request("turn/steer", {
+                        "threadId": self.thread_id,
+                        "expectedTurnId": self.current_turn_id,
+                        "input": inputs,
+                    })
+                    return True
+                except Exception as exc:
+                    self.client_turn_id = previous
+                    emit({"t": "turn", "status": "failed", "error": str(exc), "turnId": turn_id})
+                    return True
+            self.client_turn_id = turn_id
+            self.start_turn(cmd, inputs)
             return True
         if name == "interrupt":
             if self.thread_id and self.current_turn_id:
@@ -1120,9 +1198,11 @@ export function bridgeArgv(options) {
 }
 
 // A remote chat session runs in a detached tmux session: herdr-core ends
-// `hc exec` and everything it started after 600 s, which cut long turns. The
-// mod follows the session's log file with `tail`, restarting it from the last
-// line read whenever the core's cap ends that read.
+// `hc exec` and everything it started after 600 s, which cut long turns.
+// `hc exec` also buffers a remote program's output until it exits, so a
+// streaming `tail -f` never delivers anything. Instead, wait on the log file
+// with a short remote poll that prints only complete new lines and exits as
+// soon as there is output (or after its wait timeout), then run it again.
 export const REMOTE_APPEND_SCRIPT = ["import sys", "with open(sys.argv[1], 'ab') as f:", "    f.write(bytes.fromhex(sys.argv[2]))"].join("\n");
 export const REMOTE_RUNNER_SCRIPT = [
   "#!/bin/sh",
@@ -1131,6 +1211,25 @@ export const REMOTE_RUNNER_SCRIPT = [
   "code=$?",
   "printf '{\"t\":\"runner_exit\",\"code\":%s}\\n' \"$code\" >> \"$LOG\"",
   "",
+].join("\n");
+export const REMOTE_WAIT_SCRIPT = [
+  "import sys, time",
+  "path, offset, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])",
+  "deadline = time.time() + timeout",
+  "while True:",
+  "    try:",
+  "        with open(path, 'rb') as f:",
+  "            f.seek(offset)",
+  "            data = f.read()",
+  "    except OSError:",
+  "        data = b''",
+  "    end = data.rfind(b'\\n')",
+  "    if end >= 0:",
+  "        sys.stdout.buffer.write(data[:end + 1])",
+  "        break",
+  "    if time.time() >= deadline:",
+  "        break",
+  "    time.sleep(0.1)",
 ].join("\n");
 // hex is two bytes per character: keep each remote write well under argv limits.
 export const REMOTE_WRITE_CHARS = 24000;
@@ -1156,8 +1255,28 @@ export function remoteLaunchCommand(paths, args) {
   return [paths.runner, paths.log, ...args].map(shellQuote).join(" ");
 }
 
-export function remoteTailArgs(paths, fromLine) {
-  return ["-n", `+${Math.max(1, Number(fromLine) || 1)}`, "-f", paths.log];
+export function utf8ByteLength(text) {
+  const s = String(text ?? "");
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x80) {
+      n += 1;
+    } else if (code < 0x800) {
+      n += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        n += 4;
+        i++;
+      } else {
+        n += 3;
+      }
+    } else {
+      n += 3;
+    }
+  }
+  return n;
 }
 
 // QuickJS has no browser text/base64 globals, so encode UTF-8 to hex by hand.

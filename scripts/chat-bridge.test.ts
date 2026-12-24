@@ -4,7 +4,7 @@ import { globSync } from "node:fs";
 import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BRIDGE_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT } from "../defaults/mods/chat/bridge.js";
+import { BRIDGE_SCRIPT, REMOTE_WAIT_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT, utf8ByteLength } from "../defaults/mods/chat/bridge.js";
 
 const FIFO_WRITER = FIFO_WRITE_SCRIPT;
 
@@ -158,6 +158,7 @@ test("encodeFifoCommand writes UTF-8 JSON lines without browser globals", () => 
   const decoded = JSON.parse(Buffer.from(hex, "hex").toString("utf8"));
   expect(decoded).toEqual(cmd);
   expect(hex).toMatch(/^[0-9a-f]+$/);
+  expect(utf8ByteLength(cmd.text)).toBe(Buffer.byteLength(cmd.text, "utf8"));
 });
 
 test("FIFO writer reports a cleaned-up fifo as an ended session without a traceback", async () => {
@@ -204,6 +205,135 @@ print("has_nvm:", str(any(p in os.environ["PATH"] for p in extra)).lower())
   expect(stdout).not.toContain("Traceback");
 });
 
+
+test("Claude bridge steers a running turn by interrupting and sending the new message immediately", async () => {
+  const bin = await fakeBin("claude", `#!/usr/bin/env python3
+import sys, json, threading, time
+lock = threading.Lock()
+def out(o):
+    with lock:
+        sys.stdout.write(json.dumps(o)+"\\n"); sys.stdout.flush()
+def render(name, stop):
+    for i in range(3):
+        time.sleep(0.15)
+        if stop.is_set():
+            return
+        out({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"%s-%d " % (name, i)}}})
+    if stop.is_set():
+        return
+    out({"type":"assistant","session_id":"sess-steer","message":{"id":"m-"+name,"model":"claude-test","content":[{"type":"text","text":name+" done"}]}})
+    out({"type":"result","subtype":"success","session_id":"sess-steer","result":name+" done","num_turns":1,"duration_ms":10})
+interrupted = threading.Event()
+active = None
+first = True
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    typ = msg.get("type")
+    if typ == "control_request" and (msg.get("request") or {}).get("subtype") == "interrupt":
+        interrupted.set()
+        if active is not None:
+            active.join()
+            active = None
+        out({"type":"control_response","response":{"subtype":"success","request_id":msg.get("request_id"),"response":{}}})
+        out({"type":"result","subtype":"error_during_execution","is_error":True,"session_id":"sess-steer","result":""})
+        continue
+    if typ == "user":
+        if first:
+            first = False
+            active = threading.Thread(target=render, args=("first", interrupted), daemon=True)
+            active.start()
+        else:
+            out({"type":"system","subtype":"init","session_id":"sess-steer"})
+            render("second", threading.Event())
+`);
+  let steered = false;
+  const events = await runBridge("claude", bin, (ev, fifo) => {
+    if (ev.t === "ready") send(fifo, { cmd: "user", turnId: "t1", text: "first", attachments: [] });
+    if (!steered && ev.t === "agent" && ev.turnId === "t1" && ev.msg?.type === "stream_event") {
+      steered = true;
+      send(fifo, { cmd: "steer", turnId: "t2", text: "second", attachments: [] });
+    }
+    if (ev.t === "turn" && ev.status === "completed" && ev.turnId === "t2") send(fifo, { cmd: "stop" });
+  });
+  expect(steered).toBe(true);
+  const completed = events.filter(e => e.t === "turn" && e.status === "completed");
+  expect(completed).toHaveLength(1);
+  expect(completed[0].turnId).toBe("t2");
+  expect(events.some(e => e.t === "turn" && e.status === "interrupted")).toBe(false);
+  expect(events.some(e => e.t === "agent" && e.turnId === "t2" && e.msg?.type === "assistant")).toBe(true);
+  expect(events.some(e => e.t === "agent" && e.turnId === "t2" && e.msg?.type === "assistant" && e.msg.message.content[0].text === "second done")).toBe(true);
+});
+
+test("Codex bridge steers the active turn with turn/steer and tags events with the new turn id", async () => {
+  const bin = await fakeBin("codex", `#!/usr/bin/env python3
+import sys, json, threading
+lock = threading.Lock()
+def out(o):
+    with lock:
+        sys.stdout.write(json.dumps(o)+"\\n"); sys.stdout.flush()
+def respond(id, result): out({"jsonrpc":"2.0","id":id,"result":result})
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    if "id" in msg and "method" in msg:
+        m, id = msg["method"], msg["id"]
+        params = msg.get("params") or {}
+        if m == "initialize": respond(id, {"userAgent":"codex/0.172.0"})
+        elif m == "thread/start": respond(id, {"thread":{"id":"thr-1"}})
+        elif m == "turn/start":
+            respond(id, {"turn":{"id":"turn-1"}})
+            out({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"inProgress","items":[]}}})
+            out({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"m1","delta":"first"}})
+        elif m == "turn/steer":
+            if params.get("expectedTurnId") != "turn-1":
+                out({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"wrong turn"}})
+                continue
+            respond(id, {"turnId":"turn-1"})
+            out({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"m2","delta":"steered"}})
+            out({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed","items":[]}}})
+`);
+  let steered = false;
+  let sawSteerMethod = false;
+  const events = await runBridge("codex", bin, (ev, fifo) => {
+    if (ev.t === "ready") send(fifo, { cmd: "user", turnId: "c1", text: "first", attachments: [], model: "gpt-test", effort: "high", permissionMode: "acceptEdits" });
+    if (!steered && ev.t === "notify" && ev.method === "item/agentMessage/delta") {
+      steered = true;
+      send(fifo, { cmd: "steer", turnId: "c2", text: "second", attachments: [] });
+    }
+    if (ev.t === "turn" && ev.status === "completed") send(fifo, { cmd: "stop" });
+  });
+  expect(steered).toBe(true);
+  const steeredEvent = events.find(e => e.t === "notify" && e.params?.itemId === "m2");
+  expect(steeredEvent?.turnId).toBe("c2");
+  expect(events.some(e => e.t === "notify" && e.method === "item/agentMessage/delta" && e.turnId === "c2" && e.params?.delta === "steered")).toBe(true);
+  const completed = events.find(e => e.t === "turn" && e.status === "completed");
+  expect(completed?.turnId).toBe("c2");
+  expect(events.some(e => e.t === "turn" && e.status === "failed")).toBe(false);
+});
+
+test("REMOTE_WAIT_SCRIPT returns only complete new lines and waits for output", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "herdr-wait-test-"));
+  const file = join(dir, "out.log");
+  await writeFile(file, "");
+  const started = Date.now();
+  const proc = Bun.spawn(["python3", "-c", REMOTE_WAIT_SCRIPT, file, "0", "2"], { stdout: "pipe", stderr: "pipe" });
+  await new Promise(res => setTimeout(res, 120));
+  await writeFile(file, "one\ntwo\npartial 你好\n");
+  const code = await proc.exited;
+  const out = await new Response(proc.stdout).text();
+  expect(code).toBe(0);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(100);
+  expect(out).toBe("one\ntwo\npartial 你好\n");
+  const offset = Buffer.byteLength(out, "utf8");
+  const after = Bun.spawnSync(["python3", "-c", REMOTE_WAIT_SCRIPT, file, String(offset), "0.05"]);
+  expect(after.exitCode).toBe(0);
+  expect(after.stdout.toString()).toBe("");
+});
 
 test("a Claude success result with no reply is reported as an error with stderr context", async () => {
   const bin = await fakeBin("claude", `#!/usr/bin/env python3
