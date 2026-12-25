@@ -10663,6 +10663,132 @@ export default class Probe extends View { render() { return div().child("probe")
         }));
     }
 
+    /// Headless end-to-end test using the real shipped `chat`, `sheet-tabs`, and
+    /// `main.json` `work-mode` stack (starting on `main`, just like a fresh app).
+    /// Exercises the real `run_as` + `SHOWN_COPIES` + QuickJS mod lifecycle so
+    /// hidden-mod command failures like `chat.launch failed` cannot slip past JS mocks.
+    #[test]
+    fn shipped_chat_and_tabs_work_mode_commands_headless() {
+        in_own_process("shipped_chat_and_tabs_work_mode_commands_headless_inner");
+    }
+
+    #[gpui::test]
+    fn shipped_chat_and_tabs_work_mode_commands_headless_inner(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("shipped_chat_and_tabs_work_mode_commands_headless_inner") {
+            return;
+        }
+        // Build a layout matching `defaults/layouts/main.json`'s real `tabs` + `work-mode` stack.
+        let main_layout: serde_json::Value = serde_json::from_str(include_str!("../defaults/layouts/main.json")).unwrap();
+        fn find_json<'a>(v: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+            if v.get("id").and_then(|x| x.as_str()) == Some(id) { return Some(v); }
+            v.get("children").and_then(|x| x.as_array())?.iter().find_map(|c| find_json(c, id))
+        }
+        let tabs_node = find_json(&main_layout, "tabs").unwrap().clone();
+        let work_mode_node = find_json(&main_layout, "work-mode").unwrap().clone();
+        assert_eq!(work_mode_node["active"], "main", "shipped main.json starts in Terminal mode");
+        let layout = json!({
+            "id": "root",
+            "type": "column",
+            "children": [tabs_node, work_mode_node]
+        });
+        let (view, cx) = open_window(cx, "unused-probe", "", layout);
+        cx.run_until_parked();
+
+        // 1. On startup (`work-mode: "main"`), `chat` is neither loaded nor shown:
+        //    calling `chat.launch` directly MUST fail with the exact host error.
+        view.update_in(cx, |this, window, cx| {
+            assert!(this.copies.get("chat").is_none(), "inactive stack child `chat` starts unloaded");
+            assert!(this.copies.get("tabs").and_then(|c| c.root.as_ref()).is_some(), "shipped sheet-tabs loaded cleanly");
+            let err = this.run_as("chat.launch", json!({}), false, window, cx);
+            assert!(err["error"].as_str().is_some_and(|s| s.contains("unknown command")), "expected hidden-mod error, got {err}");
+        });
+
+        // 2. Selecting `work-mode -> chat` first (what `new-agent.js` now does) mounts
+        //    the real shipped `chat` mod cleanly and makes `chat.launch` succeed with
+        //    zero error overlays.
+        crate::mods::set_shared("chat.launch".into(), json!({
+            "id": "headless-launch-1",
+            "createTab": false,
+            "provider": "claude",
+            "cwd": "/tmp",
+            "prompt": "",
+            "attachments": [],
+        }));
+        view.update_in(cx, |this, window, cx| {
+            let sel = this.run_as("layout.select", json!({ "stack": "work-mode", "child": "chat" }), false, window, cx);
+            assert!(sel.get("error").is_none(), "layout.select failed: {sel}");
+            assert!(this.copies.get("chat").and_then(|c| c.root.as_ref()).is_some(), "shipped chat mod must mount without QuickJS errors");
+            let res = this.run_as("chat.launch", json!({}), false, window, cx);
+            assert_eq!(res, json!({ "ok": true }), "chat.launch after layout.select must succeed: {res}");
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |this, _window, _cx| {
+            assert!(this.overlays.is_empty(), "no error toast overlays should open: {:?}", this.overlays.iter().map(|o| &o.id).collect::<Vec<_>>());
+            assert_eq!(crate::mods::shared("chat.launch"), Some(json!(null)), "shipped chat mod must consume chat.launch");
+        });
+
+        // 3. Switch back to Terminal (`sheet-tabs.mode_terminal`): `chat` stays alive in
+        //    `copies` but leaves `SHOWN_COPIES`, so direct `chat.focusAgent` fails while
+        //    the notification toast action `sheet-tabs.focus_chat_agent` succeeds and
+        //    switches back to Chat cleanly with zero error overlays.
+        view.update_in(cx, |this, window, cx| {
+            let to_term = this.run_as("sheet-tabs.mode_terminal", json!({}), false, window, cx);
+            assert_eq!(to_term, json!({ "ok": true }), "{to_term}");
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |this, window, cx| {
+            let direct = this.run_as("chat.focusAgent", json!({}), false, window, cx);
+            assert!(direct["error"].as_str().is_some_and(|s| s.contains("unknown command")), "hidden chat must reject direct command: {direct}");
+            let via_tabs = this.run_as("sheet-tabs.focus_chat_agent", json!({}), false, window, cx);
+            assert_eq!(via_tabs, json!({ "ok": true }), "toast action via sheet-tabs must succeed: {via_tabs}");
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |this, _window, _cx| {
+            assert!(this.overlays.is_empty(), "no error toast overlays after sheet-tabs.focus_chat_agent");
+            assert_eq!(crate::mods::shared("work.mode"), Some(json!("chat")));
+        });
+
+        // 4. While Chat is hidden behind Terminal (`work-mode: "main"`), background
+        //    shared-bus requests (`chat.pinAgent`, `chat.closeAgent`) are consumed by
+        //    the live hidden `chat` copy without needing `run("chat.*")` or error toasts.
+        view.update_in(cx, |this, window, cx| {
+            let to_term = this.run_as("sheet-tabs.mode_terminal", json!({}), false, window, cx);
+            assert_eq!(to_term, json!({ "ok": true }), "{to_term}");
+        });
+        cx.run_until_parked();
+        crate::mods::set_shared("chat.pinAgent".into(), json!({ "threadId": "missing-thread", "pinned": true }));
+        crate::mods::set_shared("chat.closeAgent".into(), json!({ "threadId": "missing-thread" }));
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        view.update_in(cx, |this, _window, _cx| {
+            assert_eq!(crate::mods::shared("chat.pinAgent"), Some(json!(null)), "hidden chat must consume chat.pinAgent via shared bus");
+            assert_eq!(crate::mods::shared("chat.closeAgent"), Some(json!(null)), "hidden chat must consume chat.closeAgent via shared bus");
+            assert!(this.overlays.is_empty(), "no error toast overlays after background pin/close");
+        });
+
+        // 5. The real shipped `sheet-side` New Agent dialog mounts and renders cleanly.
+        view.update_in(cx, |this, window, cx| {
+            this.open_overlay("new-agent-test".into(), json!({
+                "mod": "sheet-side",
+                "kind": "dialog",
+                "width": 540,
+                "height": 620,
+                "props": { "dialog": "new-agent" },
+            }), window, cx);
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                view.read(cx).copies.get("overlay:new-agent-test").and_then(|c| c.root.as_ref()).is_some(),
+                "shipped New Agent dialog must mount without QuickJS errors",
+            );
+        });
+        view.update_in(cx, |this, window, cx| {
+            this.close_overlay("new-agent-test", window, cx);
+        });
+    }
+
     #[test]
     fn done_alert_does_not_open_toast_overlay() {
         in_own_process_with("done_alert_does_not_open_toast_overlay_inner", &[("HERDR_APP_NO_SOUND", "1")]);

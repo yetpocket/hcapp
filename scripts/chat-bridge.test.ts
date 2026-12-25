@@ -4,7 +4,7 @@ import { globSync } from "node:fs";
 import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BRIDGE_SCRIPT, REMOTE_WAIT_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT, loginShellArgv, utf8ByteLength } from "../defaults/mods/chat/bridge.js";
+import { BRIDGE_SCRIPT, REMOTE_WAIT_SCRIPT, RUNNER_SYNC_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT, loginShellArgv, utf8ByteLength } from "../defaults/mods/chat/bridge.js";
 
 const FIFO_WRITER = FIFO_WRITE_SCRIPT;
 
@@ -608,4 +608,35 @@ test("loginShellArgv preserves empty string arguments and spaces across shells",
   expect(r.exitCode).toBe(0);
   const lastLine = r.stdout.toString().trim().split(/\r?\n/).pop()!;
   expect(JSON.parse(lastLine)).toEqual(["claude", "/tmp/my dir", "", "max", "", "/tmp/in.fifo"]);
+});
+
+test("RUNNER_SYNC_SCRIPT replays a turn compactly and reports exact EOF byte offset", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "herdr-sync-test-"));
+  const log = join(dir, "events.log");
+  const lines = [
+    JSON.stringify({ t: "ready", fifo: "/tmp/in.fifo", threadId: "default" }),
+    JSON.stringify({ t: "session", sessionId: "sess-1", threadId: "th-1" }),
+    JSON.stringify({ t: "turn", status: "started", turnId: "a-old", threadId: "th-1" }),
+    JSON.stringify({ t: "turn", status: "completed", turnId: "a-old", threadId: "th-1" }),
+    JSON.stringify({ t: "turn", status: "started", turnId: "a-live", threadId: "th-1" }),
+    JSON.stringify({ t: "agent", provider: "claude", turnId: "a-live", threadId: "th-1", msg: { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "stale delta" } } } }),
+    JSON.stringify({ t: "agent", provider: "claude", turnId: "a-live", threadId: "th-1", msg: { type: "assistant", message: { id: "m1", model: "claude-test", content: [{ type: "tool_use", id: "tu1", name: "Bash", input: { command: "ls" } }] } } }),
+    JSON.stringify({ t: "agent", provider: "claude", turnId: "a-live", threadId: "th-1", msg: { type: "user", tool_use_result: "x".repeat(50000), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "y".repeat(5000) }] } } }),
+    JSON.stringify({ t: "agent", provider: "claude", turnId: "a-live", threadId: "th-1", msg: { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "live tail" } } } }),
+  ];
+  const raw = lines.join("\n") + "\n";
+  await writeFile(log, raw);
+  const r = Bun.spawnSync(["python3", "-c", RUNNER_SYNC_SCRIPT, log, "th-1", "a-live"]);
+  expect(r.exitCode).toBe(0);
+  const out = r.stdout.toString().trim().split("\n").map(l => JSON.parse(l));
+  expect(out[0]).toEqual({ t: "ready", fifo: "/tmp/in.fifo" });
+  expect(out[1]).toEqual({ t: "session", sessionId: "sess-1", threadId: "th-1" });
+  expect(out.at(-1)).toEqual({ t: "__sync_offset__", offset: Buffer.byteLength(raw, "utf8") });
+  // Stale stream_event before last assistant was compacted out; live tail after last assistant was kept.
+  expect(out.some(e => e.msg?.event?.delta?.text === "stale delta")).toBe(false);
+  expect(out.some(e => e.msg?.event?.delta?.text === "live tail")).toBe(true);
+  // Huge tool_use_result was stripped and tool_result content was truncated.
+  const userEv = out.find(e => e.msg?.type === "user");
+  expect(userEv.msg.tool_use_result).toBeUndefined();
+  expect(userEv.msg.message.content[0].content.length).toBeLessThan(2100);
 });

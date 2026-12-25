@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REMOTE_APPEND_SCRIPT, REMOTE_WAIT_SCRIPT } from "../defaults/mods/chat/bridge.js";
+import { REMOTE_APPEND_SCRIPT, REMOTE_WAIT_SCRIPT, RUNNER_SYNC_SCRIPT } from "../defaults/mods/chat/bridge.js";
 
 const modules = ["providers", "commands", "scroll", "minimap", "voice", "artifacts", "storage", "bridge", "session", "main"];
 const stripped = async (name: string) => {
@@ -286,7 +286,7 @@ function harness(options: {
     setItem: (k: string, v: string) => { storageData.set(k, v); },
     removeItem: (k: string) => { storageData.delete(k); },
   });
-  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, loginShellArgv, encodeFifoCommand, encodeUtf8Hex, utf8ByteLength, TAIL_SCRIPT, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, shellQuote };`)();
+  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, loginShellArgv, encodeFifoCommand, encodeUtf8Hex, utf8ByteLength, TAIL_SCRIPT, RUNNER_SYNC_SCRIPT, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, shellQuote };`)();
   const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt, CLAUDE_TRUST_REMOTE_SCRIPT, CODEX_TRUST_REMOTE_SCRIPT };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
 
   const mainValues = {
@@ -1314,4 +1314,126 @@ test("mounting chat with a pending chat.launch consumes it immediately in init w
   h.pushCommand("launch");
   await h.settle(10);
   expect(h.calls.filter(c => c[0] === "tab.new")).toHaveLength(1);
+});
+
+test("restarting the app reattaches to a still-running hc chat runner, replays progress, and streams completion live", async () => {
+  const savedThread = {
+    id: "thread-live",
+    title: "Long task",
+    scopeKey: "tab:t2",
+    terminalId: null,
+    spaceId: "s1",
+    tabId: "t2",
+    cwd: "/repo",
+    machine: null,
+    provider: "claude",
+    model: "cjadk/gemini-4-neon",
+    effort: "high",
+    permissionMode: "bypassPermissions",
+    sessionId: "sess-live",
+    agentVisible: true,
+    chatTerminal: "t3h",
+    chatFifo: "/tmp/run-live/in.fifo",
+    chatLog: "/tmp/run-live/events.log",
+    chatRunDir: "/tmp/run-live",
+    chatScript: "/tmp/run-live/runner.py",
+    createdAt: 1000,
+    updatedAt: 2000,
+    messages: [
+      { id: "u-1", role: "user", text: "Run long job", attachments: [], at: 1000 },
+      { id: "a-live", role: "assistant", text: "", work: [], error: null, streaming: false, inProgress: true, at: 1000 },
+    ],
+  };
+  const h = harness({
+    initialStorage: {
+      "chat.threads.v1": JSON.stringify([savedThread]),
+      "chat.active.v1": JSON.stringify({ "tab:t2": "thread-live" }),
+    },
+    terminals: [{
+      address: "t3h", state: "live", status: "working",
+      labels: { "herdr.tab": "t2", "herdr.space": "s1", "herdr.chat": "1", "herdr.chat.run": "/tmp/run-live" },
+    }],
+    execOverride: (cmd, args) => {
+      if (cmd === "python3" && args[0] === "-c" && args[1] === RUNNER_SYNC_SCRIPT) {
+        const replay = [
+          { t: "ready", fifo: "/tmp/run-live/in.fifo" },
+          { t: "turn", status: "started", turnId: "a-live", threadId: "thread-live" },
+          { t: "agent", provider: "claude", turnId: "a-live", threadId: "thread-live", msg: { type: "assistant", message: { id: "m1", model: "gemini-4-neon", content: [{ type: "tool_use", id: "tu-1", name: "Bash", input: { command: "git status" } }] } } },
+          { t: "__sync_offset__", offset: 2048 },
+        ].map(o => JSON.stringify(o)).join("\n") + "\n";
+        return { code: 0, stdout: replay, stderr: "" };
+      }
+      return null;
+    },
+  });
+  await h.settle(20);
+  const thread = h.chat.threads.find((t: any) => t.id === "thread-live");
+  expect(h.chat.isThreadRunning(thread)).toBe(true);
+  expect(thread.messages.at(-1).streaming).toBe(true);
+  expect(thread.messages.at(-1).work).toHaveLength(1);
+  expect(h.lastStream?.args).toContain("2048");
+
+  // Live events arriving after restart complete the reattached turn seamlessly.
+  h.pushStreamEvent(h.lastStream!, { kind: "stdout", line: JSON.stringify({ ...claudeAssistant("Finished after restart!"), turnId: "a-live", threadId: "thread-live" }) });
+  h.pushStreamEvent(h.lastStream!, { kind: "stdout", line: JSON.stringify({ t: "turn", status: "completed", turnId: "a-live", threadId: "thread-live" }) });
+  await h.tick();
+  expect(h.chat.isThreadRunning(thread)).toBe(false);
+  expect(thread.messages.at(-1)).toMatchObject({ text: "Finished after restart!", streaming: false, inProgress: false });
+});
+
+test("restarting the app after a turn already finished in hc recovers the final reply from events.log", async () => {
+  const savedThread = {
+    id: "thread-done",
+    title: "Finished offline",
+    scopeKey: "tab:t2",
+    terminalId: null,
+    spaceId: "s1",
+    tabId: "t2",
+    cwd: "/repo",
+    machine: null,
+    provider: "claude",
+    model: "cjadk/gemini-4-neon",
+    effort: "high",
+    permissionMode: "bypassPermissions",
+    sessionId: "sess-done",
+    agentVisible: true,
+    chatTerminal: "t3h",
+    chatFifo: "/tmp/run-done/in.fifo",
+    chatLog: "/tmp/run-done/events.log",
+    chatRunDir: "/tmp/run-done",
+    chatScript: "/tmp/run-done/runner.py",
+    createdAt: 1000,
+    updatedAt: 2000,
+    messages: [
+      { id: "u-1", role: "user", text: "Do work", attachments: [], at: 1000 },
+      { id: "a-done", role: "assistant", text: "", work: [], error: null, streaming: false, at: 1000 },
+    ],
+  };
+  const h = harness({
+    initialStorage: {
+      "chat.threads.v1": JSON.stringify([savedThread]),
+      "chat.active.v1": JSON.stringify({ "tab:t2": "thread-done" }),
+    },
+    terminals: [{
+      address: "t3h", state: "live", status: "idle",
+      labels: { "herdr.tab": "t2", "herdr.space": "s1", "herdr.chat": "1", "herdr.chat.run": "/tmp/run-done" },
+    }],
+    execOverride: (cmd, args) => {
+      if (cmd === "python3" && args[0] === "-c" && args[1] === RUNNER_SYNC_SCRIPT) {
+        const replay = [
+          { t: "ready", fifo: "/tmp/run-done/in.fifo" },
+          { t: "turn", status: "started", turnId: "a-done", threadId: "thread-done" },
+          { ...claudeAssistant("Recovered offline reply!"), turnId: "a-done", threadId: "thread-done" },
+          { t: "turn", status: "completed", turnId: "a-done", threadId: "thread-done" },
+          { t: "__sync_offset__", offset: 4096 },
+        ].map(o => JSON.stringify(o)).join("\n") + "\n";
+        return { code: 0, stdout: replay, stderr: "" };
+      }
+      return null;
+    },
+  });
+  await h.settle(20);
+  const thread = h.chat.threads.find((t: any) => t.id === "thread-done");
+  expect(h.chat.isThreadRunning(thread)).toBe(false);
+  expect(thread.messages.at(-1)).toMatchObject({ text: "Recovered offline reply!", streaming: false, inProgress: false });
 });

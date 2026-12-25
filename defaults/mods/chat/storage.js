@@ -49,7 +49,7 @@ export function loadThreads() {
         scopeKey: threadScopeKey(t),
         messages: Array.isArray(t.messages)
           ? t.messages.filter(m => record(m) && typeof m.id === "string" && typeof m.text === "string")
-            .map(m => ({ ...m, streaming: false }))
+            .map(m => ({ ...m, streaming: false, ...(m.inProgress ? { inProgress: true } : {}) }))
           : [],
       }));
     }
@@ -76,6 +76,7 @@ export function saveThreads(threads) {
         messages: (thread.messages ?? []).slice(-MAX_MESSAGES_PER_THREAD).map(m => ({
           ...m,
           streaming: false,
+          ...((m.streaming || m.inProgress) ? { inProgress: true } : { inProgress: undefined }),
           work: Array.isArray(m.work)
             ? m.work.slice(-40).map(w => ({
                 id: w.id,

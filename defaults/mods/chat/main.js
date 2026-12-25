@@ -18,7 +18,7 @@ import {
   formatRetryStatus,
 } from "./providers.js";
 import {
-  BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, loginShellArgv, encodeUtf8Hex, TAIL_SCRIPT,
+  BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, loginShellArgv, encodeUtf8Hex, TAIL_SCRIPT, RUNNER_SYNC_SCRIPT,
   REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS,
   remotePaths, remoteLaunchCommand, shellQuote, utf8ByteLength,
 } from "./bridge.js";
@@ -171,6 +171,7 @@ export default class Chat extends View {
     this.sessions = new Map(); // threadId -> structured provider bridge session
     this.transports = new Map(); // runner terminal address -> shared log transport
     this.freshRunnerThreads = new Set(); // threads whose runner was launched this app run
+    this.reattachedRunners = new Set(); // `${threadId}:${addr}` -> already synced after restart/reload
     this.tabRunnerMeta = new Map(); // tabId -> runner terminal metadata (reused by new threads in the tab)
     for (const t of this.threads) {
       if (t && t.chatTerminal && (t.tabId || String(t.scopeKey || "").startsWith("tab:"))) {
@@ -385,6 +386,7 @@ export default class Chat extends View {
     if (shared("chat.focusAgent")) this.focusChatAgent(cx);
     if (shared("chat.closeAgent")) this.closeChatAgent(cx);
     if (shared("chat.pinAgent")) this.pinChatAgent(cx);
+    this.reattachLiveRunners(cx);
     this.publishChatAgents(cx);
 
     // Listen for focus commands from pane.go / keybindings.
@@ -427,6 +429,7 @@ export default class Chat extends View {
       if (shared("chat.closeAgent")) this.closeChatAgent(cx);
       if (shared("chat.pinAgent")) this.pinChatAgent(cx);
       this.checkTransports(cx);
+      this.reattachLiveRunners(cx);
       this.publishChatAgents(cx);
       const ctx = this.currentContext();
       const thread = this.activeThread(ctx);
@@ -812,7 +815,94 @@ export default class Chat extends View {
     return (terminals() ?? []).some(t => t && t.address === address && t.state === "live");
   }
 
-  ensureTransport(thread, cx, { assumeLive = false } = {}) {
+  runnerTerminalBusy(address) {
+    if (!address) return false;
+    const rec = (terminals() ?? []).find(t => t && t.address === address && t.state === "live");
+    return Boolean(rec && (rec.status === "working" || rec.status === "blocked"));
+  }
+
+  // After an app restart or mod reload, reattach to any live `hc` chat runner
+  // that is still running a turn (or finished one while the app was closed) and
+  // replay its active turn from `events.log` before resuming live tailing.
+  reattachLiveRunners(cx) {
+    if (checking() || !cx) return;
+    const liveList = (terminals() ?? []).filter(t => t && t.state === "live" && t.address);
+    if (!liveList.length) return;
+    const liveByAddr = new Map(liveList.map(t => [t.address, t]));
+    const prefs = this.effectivePrefs();
+    let attached = false;
+    for (const thread of this.threads) {
+      if (!thread || this.sessions.has(thread.id)) continue;
+      if (!thread.chatTerminal) this.discoverTabRunner(thread);
+      const addr = thread.chatTerminal;
+      if (!addr || !thread.chatLog || !thread.chatFifo) continue;
+      const termRec = liveByAddr.get(addr);
+      if (!termRec) continue;
+      const key = `${thread.id}:${addr}`;
+      if (this.reattachedRunners.has(key)) continue;
+      const termBusy = termRec.status === "working" || termRec.status === "blocked";
+      const lastMsg = thread.messages?.[thread.messages.length - 1] ?? null;
+      const unfinishedMsg = Boolean(
+        lastMsg && lastMsg.role === "assistant" && (
+          lastMsg.inProgress
+          || (!lastMsg.text && !lastMsg.error && !lastMsg.proposedPlan && !lastMsg.durationMs)
+        )
+      );
+      if (!termBusy && !unfinishedMsg) continue;
+      this.reattachedRunners.add(key);
+      const provider = thread.provider || prefs.provider;
+      const assistantMsg = lastMsg?.role === "assistant" ? lastMsg : null;
+      if (assistantMsg && termBusy) {
+        assistantMsg.streaming = true;
+        assistantMsg.inProgress = true;
+      }
+      const session = {
+        threadId: thread.id,
+        provider: provider === "codex" ? "codex" : "claude",
+        streamId: null,
+        fifoPath: "",
+        ready: false,
+        running: Boolean(termBusy || unfinishedMsg),
+        starting: false,
+        stopping: false,
+        sessionId: thread.sessionId || null,
+        model: thread.model || "",
+        effort: thread.effort || prefs.effort || "",
+        permissionMode: thread.permissionMode ?? prefs.permissionMode ?? "",
+        pendingCommands: [],
+        prompt: null,
+        turnState: createTurnState(),
+        assistantMsg,
+        turnId: assistantMsg?.id ?? null,
+        turnStartedAt: assistantMsg?.at || Date.now(),
+        lastError: null,
+        lastStderr: "",
+        exitInfo: null,
+        staleTurnIds: new Set(),
+        restartOnIdle: false,
+        transport: null,
+        machine: thread.machine ?? null,
+        cwd: thread.cwd || "",
+      };
+      this.sessions.set(thread.id, session);
+      const transport = this.ensureTransport(thread, cx, {
+        replayThreadId: thread.id,
+        replayTurnId: session.turnId || "",
+      });
+      if (transport) {
+        this.attachRunnerSession(session, thread, transport, cx);
+        attached = true;
+      } else {
+        this.sessions.delete(thread.id);
+      }
+    }
+    if (attached) {
+      this.publishChatAgents(cx);
+      cx.notify?.();
+    }
+  }
+
+  ensureTransport(thread, cx, { assumeLive = false, replayThreadId = "", replayTurnId = "" } = {}) {
     const addr = thread?.chatTerminal;
     if (!addr || !thread.chatLog || !thread.chatFifo) return null;
     const existing = this.transports.get(addr);
@@ -826,9 +916,11 @@ export default class Chat extends View {
       fifoPath: thread.chatFifo,
       logPath: thread.chatLog,
       // Both fresh and reattached transports stay unready until ready/offset resolves,
-      // preventing reattached sends from racing ahead of `os.path.getsize(logPath)`.
+      // preventing reattached sends from racing ahead of log sync.
       ready: false,
       fresh,
+      replayThreadId: fresh ? "" : String(replayThreadId || ""),
+      replayTurnId: fresh ? "" : String(replayTurnId || ""),
       started: false,
       done: false,
       startedAt: Date.now(),
@@ -911,14 +1003,65 @@ export default class Chat extends View {
     transport.started = true;
     cx.spawn(async cx => {
       if (!transport.fresh) {
-        // Reattached after an app restart: read the current log length BEFORE
-        // flushing any queued commands so new events are never skipped.
-        try {
-          const r = await exec("python3", ["-c", "import os,sys\nprint(os.path.getsize(sys.argv[1]))", transport.logPath], { on: transport.machine || undefined, timeout: 5000 });
-          if (r && r.code === 0) transport.byteOffset = Number(String(r.stdout || "").trim()) || 0;
-        } catch {}
-        if (this.transports.get(transport.addr) !== transport || transport.done) return;
-        this.markTransportReady(transport, cx);
+        if (transport.replayThreadId) {
+          // Reattached to an in-flight (or just-finished) turn after restart:
+          // replay the turn's events from events.log and pick up from its exact EOF offset.
+          let sawTurnEvent = false;
+          try {
+            const r = await exec(
+              "python3",
+              ["-c", RUNNER_SYNC_SCRIPT, transport.logPath, transport.replayThreadId, transport.replayTurnId || ""],
+              { on: transport.machine || undefined, timeout: 15000 },
+            );
+            if (r && r.code === 0 && r.stdout) {
+              for (const raw of String(r.stdout).split(/\r?\n/)) {
+                const line = raw.trim();
+                if (!line || !line.startsWith("{")) continue;
+                let parsed;
+                try { parsed = JSON.parse(line); } catch { continue; }
+                if (parsed.t === "__sync_offset__") {
+                  transport.byteOffset = Number(parsed.offset) || 0;
+                  continue;
+                }
+                if (parsed.t === "ready") {
+                  if (parsed.fifo) transport.fifoPath = String(parsed.fifo);
+                  continue;
+                }
+                if (parsed.t === "turn" || parsed.t === "agent" || parsed.t === "notify" || parsed.t === "prompt") {
+                  sawTurnEvent = true;
+                }
+                this.handleRunnerLogLine(transport, line, cx);
+              }
+            }
+          } catch {}
+          if (this.transports.get(transport.addr) !== transport || transport.done) return;
+          const reattached = transport.sessions.get(transport.replayThreadId);
+          if (reattached && reattached.running && !reattached.prompt && !this.runnerTerminalBusy(transport.terminal)) {
+            // The runner is idle and no completion event was in the log: clear the spinner.
+            reattached.running = false;
+            if (reattached.assistantMsg) {
+              reattached.assistantMsg.streaming = false;
+              reattached.assistantMsg.inProgress = false;
+              if (!sawTurnEvent && !reattached.assistantMsg.text && !reattached.assistantMsg.error) {
+                reattached.assistantMsg.error = "Chat turn ended while the window was closed.";
+              }
+            }
+            reattached.assistantMsg = null;
+            reattached.turnState = null;
+            this.persist();
+            this.publishChatAgents(cx);
+          }
+          this.markTransportReady(transport, cx);
+        } else {
+          // Reattached to an idle runner after restart: read the current log length BEFORE
+          // flushing any queued commands so new events are never skipped.
+          try {
+            const r = await exec("python3", ["-c", "import os,sys\nprint(os.path.getsize(sys.argv[1]))", transport.logPath], { on: transport.machine || undefined, timeout: 5000 });
+            if (r && r.code === 0) transport.byteOffset = Number(String(r.stdout || "").trim()) || 0;
+          } catch {}
+          if (this.transports.get(transport.addr) !== transport || transport.done) return;
+          this.markTransportReady(transport, cx);
+        }
       }
       if (this.transports.get(transport.addr) !== transport || transport.done) return;
       if (transport.machine) await this.followRemoteTransport(transport, cx);
@@ -1511,6 +1654,7 @@ export default class Chat extends View {
         this.mergeThreadUsage(thread, st);
       }
       am.streaming = false;
+      am.inProgress = false;
       am.retry = null;
       am.durationMs = st?.durationMs ?? (Date.now() - (session.turnStartedAt || Date.now()));
       am.at = Date.now();
@@ -1684,6 +1828,7 @@ export default class Chat extends View {
           }
         }
         am.streaming = false;
+        am.inProgress = false;
         am.at = Date.now();
         if (stopped && !am.text && !am.error) am.text = "*Stopped.*";
         session.assistantMsg = null;
@@ -5926,6 +6071,7 @@ export default class Chat extends View {
       this.ensureWorkspaceIndex(cx, ctx);
     }
 
+    this.reattachLiveRunners(cx);
     this.publishChatAgents(cx);
     const thread = this.activeThread(ctx);
     if (!checking() && this.isChatViewShown() && thread.finishedAt && (thread.seenAt ?? 0) < thread.finishedAt) {
