@@ -1537,11 +1537,12 @@ export default class Chat extends View {
     thread.updatedAt = Date.now();
     thread.finishedAt = thread.updatedAt;
     const ctx = this.currentContext();
-    const looking = this.isChatViewShown() && window()?.active !== false && this.findThread(ctx)?.id === thread.id;
     if (this.isChatViewShown() && this.findThread(ctx)?.id === thread.id) {
       thread.seenAt = thread.finishedAt;
     }
-    if (!looking) this.announceFinished(thread, am, status, error);
+    if (status === "completed" || status === "failed") {
+      this.lastFinishedThreadId = thread.id;
+    }
     this.persist();
     this.publishChatAgents();
     cx?.notify();
@@ -1551,22 +1552,6 @@ export default class Chat extends View {
       this.stopSessionProcess(thread.id, cx, { stopped: false });
       thread.sessionId = sid;
     }
-  }
-
-  // A turn that ends while the person isn't looking at this conversation
-  // says so, with the start of the reply; the toast opens the chat.
-  announceFinished(thread, am, status, error) {
-    if (status !== "completed" && status !== "failed") return;
-    const failed = status === "failed";
-    const text = String(failed ? cleanProviderError(String(error || am?.error || "Turn failed")) : am?.text ?? "");
-    const line = text.split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? "";
-    this.lastFinishedThreadId = thread.id;
-    notify({
-      title: `${thread.title || "Chat"} ${failed ? "failed" : "finished"}`,
-      body: line ? (line.length > 300 ? `${line.slice(0, 299)}…` : line) : undefined,
-      level: failed ? "error" : "info",
-      action: { name: "sheet-tabs.focus_chat_agent" },
-    });
   }
 
   beginTurn(session, thread, assistantMsg, text, files, model, effort, permissionMode, cx) {

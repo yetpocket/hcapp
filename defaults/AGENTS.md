@@ -290,9 +290,9 @@ core terminal appears once in the Agents sidebar as its chat row (a small
 terminal button opens the session terminal); the sidebar hides the duplicate
 herdr-core agent row for chat-runner terminals. A turn that ends
 without any reply shows an explicit error naming the provider's result subtype
-and its stderr tail instead of a blank message. A turn that ends while you are not looking
-at that conversation posts a notification with the start of its reply; click
-it to open the chat (a failed turn says it failed).
+and its stderr tail instead of a blank message. A turn that ends while you are
+not looking at that conversation marks the thread Done in the sidebar without
+posting a completion toast.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows
@@ -1068,8 +1068,9 @@ What's about the user, never a look:
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
-  it, Herdr plays a sound and (unless they're looking) posts a toast that
-  goes there when clicked. `done` / `blocked` replace the bundled MP3s
+  it, Herdr plays a sound; when an agent needs the person (and they aren't
+  looking), it also posts a toast that goes there when clicked. Finished tasks
+  do not post a toast. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
@@ -1190,7 +1191,7 @@ What's about the user, never a look:
 
 Every pane, agent and terminal carries `program`: its name, icon and tile,
 from one table, so every mod shows the same, and the app's own toasts
-("Kiro finished") use the same names. An agent's own report wins;
+("Kiro needs you") use the same names. An agent's own report wins;
 else the program the terminal runs (an interpreter shows what it runs:
 `node .../vite` is Vite, `npx vitest` is Vitest); shells are `shell`,
 anything unlisted is `program` with a color of its own. The built-in table

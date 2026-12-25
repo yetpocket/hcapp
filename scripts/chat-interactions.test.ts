@@ -402,8 +402,7 @@ test("launching chat streams a turn, publishes the sidebar agent, and focus/clos
   await h.tick();
   expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("done");
   expect((h.sharedStore.get("chat.agents") as any[])[0].focused).toBe(false);
-  expect(h.notifications).toHaveLength(1);
-  expect(h.notifications[0]).toMatchObject({ title: "Fix the bug finished", action: { name: "sheet-tabs.focus_chat_agent" } });
+  expect(h.notifications).toHaveLength(0);
 
   h.sharedStore.set("chat.focusAgent", { threadId: thread.id, tabId: "t2", spaceId: "s1", at: 1 });
   h.pushCommand("focusAgent");
@@ -420,7 +419,7 @@ test("launching chat streams a turn, publishes the sidebar agent, and focus/clos
   expect(h.sharedStore.get("chat.agents")).toEqual([]);
 });
 
-test("a finished turn says so with its reply, and the toast opens the conversation", async () => {
+test("a finished turn does not post a completion toast while still marking Done and tracking lastFinishedThreadId", async () => {
   const h = harness({ initialShared: { "chat.launch": launch } });
   h.pushCommand("launch");
   await h.tick();
@@ -434,7 +433,7 @@ test("a finished turn says so with its reply, and the toast opens the conversati
   await h.tick();
   expect(h.notifications).toHaveLength(0, "seen in Chat: no toast");
 
-  // Chat hidden: the turn's reply arrives as a notification.
+  // Chat hidden: completion marks the thread Done without posting a toast.
   h.state.layout.children[0].active = "main";
   h.chat.draft = "Second";
   h.chat.input.set_value("Second");
@@ -445,18 +444,11 @@ test("a finished turn says so with its reply, and the toast opens the conversati
   h.pushBridge(s2, claudeAssistant("Tests pass; nothing else changed."));
   h.pushBridge(s2, { t: "turn", status: "completed" });
   await h.tick();
-  expect(h.notifications).toHaveLength(1);
-  expect(h.notifications[0]).toMatchObject({
-    title: "Fix the bug finished",
-    body: "Tests pass; nothing else changed.",
-    level: "info",
-    action: { name: "sheet-tabs.focus_chat_agent" },
-  });
+  expect(h.notifications).toHaveLength(0);
   expect(h.chat.lastFinishedThreadId).toBe(thread.id);
   expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("done");
 
-  // Clicking the toast runs chat.focusAgent with nothing else set: it opens
-  // the conversation that last finished.
+  // Running chat.focusAgent with nothing else set still opens the latest finished conversation.
   h.pushCommand("focusAgent");
   await h.tick();
   expect(h.calls).toContainEqual(["space.select", { id: "s1" }]);

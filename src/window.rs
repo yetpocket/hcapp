@@ -141,6 +141,13 @@ fn unix_agent_argv(sh: String, cmd: Vec<String>, login: bool) -> Vec<String> {
     run
 }
 
+/// Whether an agent alert should open a bottom-right toast overlay.
+/// Finished turns do not post a toast; only agents that need the person do
+/// (unless the person is already looking at that agent).
+fn should_toast_alert(alert: model::Alert, looking: bool) -> bool {
+    !looking && alert != model::Alert::Done
+}
+
 /// A toast's title and body for an agent alert.
 fn alert_text(name: &str, alert: model::Alert, _record: Option<&Value>, place: Option<String>) -> (String, Option<String>) {
     let title = match alert {
@@ -387,7 +394,7 @@ struct Copy {
     error: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum OverlayKind {
     Dialog,
     Popup,
@@ -2758,9 +2765,10 @@ impl AppWindow {
         }
     }
 
-    /// Tells the person an agent needs them or finished: Herdr's sounds, and a
-    /// toast (drawn by the `toast` mod; click it to go there) unless they're
-    /// looking at that agent.
+    /// Tells the person an agent needs them or finished: Herdr's sounds, and
+    /// (when an agent needs them and they aren't looking at it) a toast drawn
+    /// by the `toast` mod (click it to go there). Finished tasks do not open a
+    /// toast.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         if settings::get().sounds.enabled {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
@@ -2772,7 +2780,7 @@ impl AppWindow {
             self.save();
             self.publish(cx);
         }
-        if looking {
+        if !should_toast_alert(alert, looking) {
             return;
         }
         let rec = self.live.get(addr);
@@ -6752,10 +6760,14 @@ mod tests {
 
     #[test]
     fn agent_alert_toast_uses_agent_name_and_place() {
-        use super::{alert_text, model};
+        use super::{alert_text, model, should_toast_alert};
         let place = Some("Project / Build".to_owned());
         assert_eq!(alert_text("Claude", model::Alert::Done, None, place.clone()), ("Claude finished".into(), place.clone()));
         assert_eq!(alert_text("Claude", model::Alert::Blocked, None, place.clone()), ("Claude needs you".into(), place));
+        assert!(!should_toast_alert(model::Alert::Done, false), "finished tasks never open a toast");
+        assert!(!should_toast_alert(model::Alert::Done, true), "finished tasks never open a toast");
+        assert!(should_toast_alert(model::Alert::Blocked, false), "blocked agents still toast when unseen");
+        assert!(!should_toast_alert(model::Alert::Blocked, true), "blocked agents skip toast while looking");
     }
 
     #[test]
@@ -10649,5 +10661,30 @@ export default class Probe extends View { render() { return div().child("probe")
             this.documents.entry("old".into()).or_default().connection(false, None, Some("old needs a core update; run hc machine update old".into()));
             assert_eq!(this.disconnected_remote_machines(), vec!["devbox".to_owned()]);
         }));
+    }
+
+    #[test]
+    fn done_alert_does_not_open_toast_overlay() {
+        in_own_process_with("done_alert_does_not_open_toast_overlay_inner", &[("HERDR_APP_NO_SOUND", "1")]);
+    }
+
+    #[gpui::test]
+    fn done_alert_does_not_open_toast_overlay_inner(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("done_alert_does_not_open_toast_overlay_inner") {
+            return;
+        }
+        let layout = json!({ "id": "root", "type": "row", "children": [] });
+        let (view, cx) = open_window(cx, "unused-probe", "", layout);
+        cx.run_until_parked();
+        view.update_in(cx, |this, window, cx| {
+            this.overlays.clear();
+            this.live.insert("t1".into(), json!({ "address": "t1", "name": "Claude" }));
+            this.alert("t1", super::model::Alert::Done, false, window, cx);
+            assert!(this.overlays.is_empty(), "finished task alert must not open a toast overlay");
+            this.alert("t1", super::model::Alert::Blocked, false, window, cx);
+            assert_eq!(this.overlays.len(), 1, "blocked agent alert still opens a toast when unseen");
+            assert_eq!(this.overlays[0].kind, super::OverlayKind::Toast);
+        });
     }
 }
