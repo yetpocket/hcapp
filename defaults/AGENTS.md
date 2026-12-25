@@ -213,9 +213,9 @@ worktree lookup leaves the dialog and its draft open without saving a launch.
 `sheet-tabs` shows tabs,
 opens the new-tab menu, surfaces a clickable Needs you pill that jumps to the next blocked agent/helper/external session, and
 switches the workspace to the `work-mode` stack child matching the selected tab (Terminal's `main` block, or the `chat` block for chat threads), and its Chat/Terminal toggle (`sheet-tabs.mode_chat` / `sheet-tabs.mode_terminal` palette commands too) switches the active chat tab to its runner terminal view (the live trace of what the provider is doing) and back. It
-remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session in the `work-mode` stack's `external-preview` block). A changed file's diff opens in
-its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), which
-closes like any other tab. The Changes panel keeps VS Code's Merge, Staged and
+remembers the Files or Changes panel per space (temporarily hiding background repo panels while previewing an external terminal session in the `work-mode` stack's `external-preview` block). Clicking a file in the Files panel opens its read-only preview in its own `Files` tab (`tab.new {mod: "files", props: {role: "preview", tab: true}}`), and a changed file's diff opens in
+its own `Changes` tab (`tab.new {mod: "changes", props: {role: "diff"}}`), both of which
+close like any other tab. The Changes panel keeps VS Code's Merge, Staged and
 Changes groups (list or tree, sorted by name, path or status) above a
 GitLens-style Commits section: lane graph, avatars, author and branch filters,
 date markers, per-commit files as a list or tree, full commit message on

@@ -166,3 +166,218 @@ test("Files uses guest shell only for WSL or remote folders on Windows", async (
     }
   }
 });
+
+function createFilesHarness(options: {
+  centerLayout?: boolean;
+  spaces?: any[];
+  panes?: any[];
+  focused?: any;
+  files?: Record<string, string | null>;
+} = {}) {
+  const sharedStore = new Map<string, any>();
+  const commandsRun: { name: string; args: any }[] = [];
+  const editors: any[] = [];
+  const spawned: Promise<any>[] = [];
+  let activeSpaces = options.spaces ?? [
+    { id: "s1", active: true, folder: "/repo", machine: null, tabs: [{ id: "t1", active: true }] },
+  ];
+  let activePanes = options.panes ?? [
+    { pane: "p1", tab: "t1", cwd: "/repo/sub", focused: true },
+  ];
+  let activeFocused = options.focused ?? { pane: "p1", cwd: "/repo/sub" };
+  const fileContents: Record<string, string | null> = { ...(options.files ?? {}) };
+
+  const layoutObj = options.centerLayout === false
+    ? { root: { id: "standalone", type: "block" } }
+    : { root: { id: "work-mode", type: "stack", active: "chat", children: [{ id: "chat" }, { id: "main" }, { id: "diff" }] } };
+
+  const makeEl = (tag: string) => {
+    const el: any = { tag, idVal: null, childrenList: [], handlers: {} };
+    const proxy: any = new Proxy(el, {
+      get(target, prop: string) {
+        if (prop in target) return target[prop];
+        if (prop === "id") return (v: string) => { target.idVal = v; return proxy; };
+        if (prop === "child") return (c: any) => { target.childrenList.push(c); return proxy; };
+        if (prop === "children") return (cs: any[]) => { target.childrenList.push(...cs); return proxy; };
+        if (prop === "when") return (cond: any, fn: (p: any) => any) => (cond ? fn(proxy) : proxy);
+        if (prop === "on_click" || prop === "on_key_down") return (fn: any) => { target.handlers[prop] = fn; return proxy; };
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+
+  const EditorState = {
+    new(opts: any) {
+      const state = { ...opts, released: false, release() { this.released = true; } };
+      editors.push(state);
+      return state;
+    },
+  };
+  const Editor = { new(state: any) { return makeEl(`Editor(${state.language})`); } };
+  const cx: any = {
+    notify() {},
+    focus_handle() { return { focus() {} }; },
+    timer: { every() {}, after() {} },
+    sleep: async () => {},
+    spawn(fn: (cx: any) => Promise<any>) {
+      let done = false;
+      const p = fn(cx).finally(() => { done = true; });
+      spawned.push(p);
+      return { is_done: () => done };
+    },
+  };
+
+  const Files = new Function(
+    "View", "div", "svg", "v_flex", "h_flex", "Editor", "EditorState",
+    "spaces", "panes", "focused", "exec", "readTextFile", "watchFolder",
+    "layout", "run", "theme", "settings", "window", "props", "shared", "setShared",
+    `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`,
+  )(
+    class {},
+    () => makeEl("div"),
+    (p: string) => makeEl(`svg:${p}`),
+    () => makeEl("v_flex"),
+    () => makeEl("h_flex"),
+    Editor,
+    EditorState,
+    () => activeSpaces,
+    () => activePanes,
+    () => activeFocused,
+    async (cmd: string, args: string[]) => {
+      if (cmd === "sh") return { code: 0, stdout: "f\0a.ts\0f\0b.ts\0", stderr: "" };
+      if (cmd === "git" && args.includes("--show-toplevel")) return { code: 0, stdout: "/repo\n", stderr: "" };
+      if (cmd === "git" && args.includes("status")) return { code: 0, stdout: " M sub/a.ts\0", stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    },
+    async (path: string) => (path in fileContents ? fileContents[path] : null),
+    async () => { throw new Error("no watch in test"); },
+    () => layoutObj,
+    (name: string, args: any) => { commandsRun.push({ name, args }); },
+    () => ({
+      foreground: "#ffffff", background: "#111111", surface: "#181818", raised: "#222222",
+      border: "#333333", hover: "#2a2a2a", selected: "#303030", muted: "#aaaaaa", dim: "#777777",
+      accent: "#3b82f6", blocked: "#f59e0b", ansi1: "#ef4444", ansi2: "#22c55e", ansi3: "#eab308",
+      ansi4: "#3b82f6", ansi5: "#a855f7", ansi6: "#06b6d4",
+    }),
+    () => ({ font_family: "JetBrains Mono", font_size: 13 }),
+    () => ({ active: true, platform: "macos" }),
+    () => ({ bare: true }),
+    (k: string) => sharedStore.get(k),
+    (k: string, v: any) => { sharedStore.set(k, v); },
+  );
+
+  const flush = async () => {
+    while (spawned.length) {
+      const batch = spawned.splice(0, spawned.length);
+      await Promise.all(batch);
+    }
+  };
+
+  return {
+    Files,
+    cx,
+    sharedStore,
+    commandsRun,
+    editors,
+    fileContents,
+    flush,
+    setState(next: { spaces?: any[]; panes?: any[]; focused?: any }) {
+      if (next.spaces) activeSpaces = next.spaces;
+      if (next.panes) activePanes = next.panes;
+      if (next.focused) activeFocused = next.focused;
+    },
+  };
+}
+
+test("Clicking a file in Files opens a center Files tab instead of replacing the right sidebar", async () => {
+  const h = createFilesHarness({
+    files: {
+      "/repo/sub/a.ts": "export const a = 1;\n",
+      "/repo/sub/b.ts": "export const b = 2;\n",
+    },
+  });
+  const sidebar = new h.Files();
+  sidebar.init({ bare: true }, h.cx);
+  await h.flush();
+
+  sidebar.openFile("a.ts", h.cx);
+
+  // Right sidebar keeps the file tree (does not open inline preview).
+  expect(sidebar.file).toBeNull();
+  expect(h.sharedStore.get("files.preview")).toMatchObject({
+    root: "/repo/sub",
+    on: null,
+    path: "a.ts",
+    mark: "M",
+    space: "s1",
+  });
+  expect(h.commandsRun).toContainEqual({ name: "layout.select", args: { stack: "work-mode", child: "main" } });
+  expect(h.commandsRun).toContainEqual({
+    name: "tab.new",
+    args: { name: "Files", mod: "files", props: { role: "preview", tab: true } },
+  });
+
+  // Focusing the newly created Files mod pane keeps the sidebar at /repo/sub instead of jumping to space.folder (/repo).
+  h.setState({
+    spaces: [{ id: "s1", active: true, folder: "/repo", machine: null, tabs: [{ id: "t1" }, { id: "t-files", active: true }] }],
+    panes: [
+      { pane: "p1", tab: "t1", cwd: "/repo/sub", focused: false },
+      { pane: "p-files", tab: "t-files", mod: "files", focused: true },
+    ],
+    focused: { pane: "p-files" },
+  });
+  sidebar.render(h.cx);
+  expect(sidebar.root).toBe("/repo/sub");
+
+  // Center preview view loads the selected file into a read-only editor.
+  const center = new h.Files();
+  center.init({ role: "preview", tab: true }, h.cx);
+  await h.flush();
+  expect(center._previewView.code).toMatchObject({
+    language: "js",
+    readonly: true,
+    value: "export const a = 1;\n",
+  });
+  expect(center._previewView.lineCount).toBe(2);
+
+  // Clicking a second file reuses the open Files tab instead of opening a duplicate tab.
+  h.commandsRun.length = 0;
+  sidebar.openFile("b.ts", h.cx);
+  expect(h.commandsRun).toContainEqual({ name: "layout.select", args: { stack: "work-mode", child: "main" } });
+  expect(h.commandsRun).toContainEqual({ name: "tab.select", args: { id: "t-files" } });
+  expect(h.commandsRun.some(c => c.name === "tab.new")).toBe(false);
+
+  center.render(h.cx);
+  await h.flush();
+  expect(h.editors[0].released).toBe(true);
+  expect(center._previewView.code).toMatchObject({
+    language: "js",
+    readonly: true,
+    value: "export const b = 2;\n",
+  });
+
+  // Closing the center tab closes the tab and releases the editor state.
+  h.commandsRun.length = 0;
+  center._previewView.close(h.cx);
+  expect(h.editors[1].released).toBe(true);
+  expect(h.commandsRun).toEqual([{ name: "tab.close", args: {} }]);
+});
+
+test("Files keeps inline preview in standalone layouts without work-mode", async () => {
+  const h = createFilesHarness({
+    centerLayout: false,
+    files: { "/repo/sub/a.ts": "hello\n" },
+  });
+  const sidebar = new h.Files();
+  sidebar.init({ bare: true }, h.cx);
+  await h.flush();
+
+  sidebar.openFile("a.ts", h.cx);
+  await h.flush();
+
+  expect(sidebar.file).toBe("a.ts");
+  expect(sidebar.code).toMatchObject({ language: "js", readonly: true, value: "hello\n" });
+  expect(h.commandsRun).toEqual([]);
+});
+

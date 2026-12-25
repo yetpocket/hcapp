@@ -840,6 +840,142 @@ export default class extends View {
 }
 
 #[gpui::test]
+fn files_opens_preview_in_center_tab_in_gpui(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View } from "gpui-kit";
+import { nextCommand } from "herdr";
+import Files from "./mods/files/main.js";
+export default class extends View {
+  init(_props, cx) {
+    this.sidebar = new Files();
+    this.sidebar.init({ bare: true }, cx);
+    this.center = null;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "open-file") {
+          this.sidebar.openFile("src/app.ts", cx);
+        } else if (cmd === "mount-center") {
+          this.center = new Files();
+          this.center.init({ role: "preview", tab: true }, cx);
+          cx.notify();
+        } else if (cmd === "close-center") {
+          this.center?._previewView?.close(cx);
+        }
+      }
+    });
+  }
+  render(cx) { return this.center ? this.center.render(cx) : this.sidebar.render(cx); }
+}
+"#).unwrap();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<String>();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    values.insert("focused".into(), Value::Null);
+    let rx_for_mod = cmd_rx.clone();
+    let herdr = module(values, calls.clone())
+        .async_function("nextCommand", move |_| {
+            let rx = rx_for_mod.clone();
+            Ok(async move {
+                match rx.recv().await {
+                    Ok(cmd) => Ok(cmd.into()),
+                    Err(_) => std::future::pending().await,
+                }
+            })
+        })
+        .async_function("exec", move |a| {
+            let cmd = a.string(0)?;
+            let args = strings(a.get(1));
+            let out = if cmd == "sh" {
+                (0, "d\0src\0f\0README.md\0")
+            } else if args.iter().any(|arg| arg == "--show-toplevel") {
+                (0, "/fixture/project\n")
+            } else if args.iter().any(|arg| arg == "status") {
+                (0, " M src/app.ts\0")
+            } else {
+                (1, "")
+            };
+            Ok(std::future::ready(Ok(to_host(&json!({"code": out.0, "stdout": out.1, "stderr": ""})))))
+        })
+        .async_function("readTextFile", move |a| {
+            assert_eq!(a.string(0)?, "/fixture/project/src/app.ts");
+            Ok(std::future::ready(Ok("export const answer = 42;\nconsole.log(answer);\n".into())))
+        });
+    herdr_shell::policy::set_default(Policy::new().with_host_module(herdr).unwrap());
+
+    let window = cx.add_window(|_, _| Empty);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let view = visual.update(|window, cx| {
+        let root = runtime.try_load(staged.0.clone(), window, cx).unwrap();
+        let view: gpui::Entity<herdr_shell::ScriptView> = root.read(cx).content().clone().downcast().unwrap();
+        window.replace_root(cx, |_, _| RootedView(root));
+        view
+    });
+    visual.run_until_parked();
+
+    let draw = |visual: &mut gpui::VisualTestContext| {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.read(cx).snapshot().unwrap().debug_tree()
+        })
+    };
+
+    // Clicking a file opens it in a center Files tab instead of replacing the sidebar tree.
+    cmd_tx.try_send("open-file".into()).unwrap();
+    visual.run_until_parked();
+    let sidebar_tree = draw(&mut visual);
+    assert!(sidebar_tree.contains("files-tree"), "{sidebar_tree}");
+    assert!(!sidebar_tree.contains("files-back"), "{sidebar_tree}");
+    let recorded = calls.borrow();
+    assert!(
+        recorded.effects.iter().any(|(name, args)| name == "run"
+            && args.first().and_then(|v| v.as_str()) == Some("layout.select")
+            && args.get(1) == Some(&json!({"stack": "work-mode", "child": "main"}))),
+        "expected layout.select to switch work-mode to main, got {:?}",
+        recorded.effects
+    );
+    assert!(
+        recorded.effects.iter().any(|(name, args)| name == "run"
+            && args.first().and_then(|v| v.as_str()) == Some("tab.new")
+            && args.get(1) == Some(&json!({"name": "Files", "mod": "files", "props": {"role": "preview", "tab": true}}))),
+        "expected tab.new to open the Files preview tab, got {:?}",
+        recorded.effects
+    );
+    assert_eq!(
+        recorded.shared.get("files.preview").and_then(|v| v.get("path")).and_then(|v| v.as_str()),
+        Some("src/app.ts")
+    );
+    drop(recorded);
+
+    // Center preview view renders the file toolbar and read-only editor.
+    cmd_tx.try_send("mount-center".into()).unwrap();
+    visual.run_until_parked();
+    let center_tree = draw(&mut visual);
+    assert!(center_tree.contains("center-file"), "{center_tree}");
+    assert!(center_tree.contains("src/"), "{center_tree}");
+    assert!(center_tree.contains("app.ts"), "{center_tree}");
+    assert!(center_tree.contains("Copy Path"), "{center_tree}");
+    assert!(center_tree.contains("center-file-close"), "{center_tree}");
+
+    // Closing the center preview tab dispatches tab.close.
+    cmd_tx.try_send("close-center".into()).unwrap();
+    visual.run_until_parked();
+    let recorded = calls.borrow();
+    assert!(
+        recorded.effects.iter().any(|(name, args)| name == "run"
+            && args.first().and_then(|v| v.as_str()) == Some("tab.close")),
+        "expected tab.close when closing center preview tab, got {:?}",
+        recorded.effects
+    );
+    drop(recorded);
+
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
 fn mod_code_revisions_share_successes_and_failures_without_poisoning_old_copies(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
