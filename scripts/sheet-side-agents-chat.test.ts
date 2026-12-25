@@ -40,11 +40,12 @@ function findById(node: unknown, id: string): any {
   return found;
 }
 
-function harness({ chatAgents = [] as any[], terminalAgents = [] as any[], allTerminals = [] as any[] } = {}) {
+function harness({ chatAgents = [] as any[], terminalAgents = [] as any[], allTerminals = [] as any[], workMode = "chat" as string | null } = {}) {
   const calls: unknown[][] = [];
   const overlays: unknown[] = [];
   const agentOrders: string[][] = [];
   const sharedStore = new Map<string, unknown>([["chat.agents", chatAgents]]);
+  if (workMode) sharedStore.set("work.mode", workMode);
   const storage = new Map<string, string>();
   const spaces = [{
     id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true, status: null,
@@ -69,6 +70,7 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[], allTe
     setShared: (k: string, v: unknown) => sharedStore.set(k, v),
     setAgentOrder: (order: string[]) => agentOrders.push(order),
     window: () => ({ visible: true }),
+    layout: () => ({ id: "root", children: [{ id: "work-mode", active: workMode ?? "chat" }] }),
     layoutOptions: () => ({}),
     openOverlay: (opts: unknown) => overlays.push(opts),
     EXTERNAL_AGENT_KEY: "external.preview",
@@ -247,4 +249,13 @@ test("sub-agents spawned by a chat terminal nest under its row and setAgentOrder
   const { main } = h.list.splitRows(theme, false, null, 268);
   expect(findById(main, "helper-chat:thread1-t3f-child")).not.toBeNull();
   expect(h.agentOrders.at(-1)).toEqual(["t3f"]);
+});
+
+test("closing a chat agent while Terminal view is active writes shared closeAgent without calling chat.closeAgent", () => {
+  const { list, calls, sharedStore } = harness({ chatAgents: [chatAgent()], workMode: "main" });
+  const { main } = list.splitRows(theme, false, null, 268);
+  const close = findById(main, "agent-working-x-chat:thread1");
+  STATES.get(close)!.clicks[0]({}, { notify() {}, stop_propagation() {} });
+  expect(sharedStore.get("chat.closeAgent")).toMatchObject({ threadId: "thread1" });
+  expect(calls).not.toContainEqual(["chat.closeAgent"]);
 });

@@ -499,8 +499,11 @@ test("chat mode is the default and launches a structured chat thread", async () 
   h.dialog.start(h.cx);
   await h.settled();
   expect(h.closed).toEqual(["ov-agent"]);
-  // The chat mod builds the runner-backed tab itself from this payload.
-  expect(h.calls).toEqual([["chat.launch"]]);
+  // Select the chat stack child first so the chat mod is mounted and shown before `chat.launch` runs.
+  expect(h.calls).toEqual([
+    ["layout.select", { stack: "work-mode", child: "chat" }],
+    ["chat.launch"],
+  ]);
   expect(h.sharedStore.get("chat.launch")).toMatchObject({
     createTab: true,
     existingSpaceId: "s1",

@@ -834,6 +834,10 @@ export class NewAgentDialog {
             attachments: [...this.attachments],
             at: Date.now(),
           });
+          // Ensure the chat stack child is mounted and shown before sending `chat.launch`:
+          // `<mod>.<command>` only reaches shown mod copies.
+          run("layout.select", { stack: "work-mode", child: "chat" });
+          setShared("work.mode", "chat");
           run("chat.launch");
           return;
         }

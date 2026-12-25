@@ -381,6 +381,7 @@ export default class Chat extends View {
 
     if (checking()) return;
 
+    if (shared("chat.launch")) this.consumeChatLaunch(cx);
     if (shared("chat.focusAgent")) this.focusChatAgent(cx);
     if (shared("chat.closeAgent")) this.closeChatAgent(cx);
     if (shared("chat.pinAgent")) this.pinChatAgent(cx);
@@ -407,6 +408,16 @@ export default class Chat extends View {
           this.pinChatAgent(cx);
         }
       }
+    });
+
+    // Shared-state bus poll so background close/pin/focus requests from the
+    // sidebar, menu or picker apply promptly even when Chat is hidden behind Terminal.
+    cx.timer.every(250, cx => {
+      if (!window()?.visible) return;
+      if (shared("chat.launch")) this.consumeChatLaunch(cx);
+      if (shared("chat.focusAgent")) this.focusChatAgent(cx);
+      if (shared("chat.closeAgent")) this.closeChatAgent(cx);
+      if (shared("chat.pinAgent")) this.pinChatAgent(cx);
     });
 
     cx.timer.every(900, cx => {
@@ -1554,7 +1565,7 @@ export default class Chat extends View {
       title: `${thread.title || "Chat"} ${failed ? "failed" : "finished"}`,
       body: line ? (line.length > 300 ? `${line.slice(0, 299)}…` : line) : undefined,
       level: failed ? "error" : "info",
-      action: { name: "chat.focusAgent" },
+      action: { name: "sheet-tabs.focus_chat_agent" },
     });
   }
 

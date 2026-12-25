@@ -5,7 +5,16 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, shared, setShared } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, shared, setShared, layout } from "herdr";
+
+function isChatViewShown() {
+  try {
+    const find = (n) => !n || typeof n !== "object" ? null : (n.id === "work-mode" ? n : (n.children ?? []).reduce((a, c) => a || find(c), null));
+    const node = typeof layout === "function" ? find(layout()) : null;
+    if (node) return node.active === "chat";
+  } catch {}
+  return typeof shared !== "function" || shared("work.mode") !== "main";
+}
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -181,7 +190,7 @@ export default class Menu extends View {
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else if (it[1] === "chat.pinAgent") {
       if (typeof setShared === "function") setShared("chat.pinAgent", it[2]);
-      run(it[1]);
+      if (isChatViewShown()) run(it[1]);
     } else run(it[1], it[2]);
   }
 

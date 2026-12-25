@@ -281,3 +281,13 @@ test("a chat tab with a live runner pane keeps the provider icon and thread titl
   walk(tab, el => { if (!claudeIcon && STATES.get(el)!.calls?.["ctor:image"]?.[0] === "icons/claude.svg") claudeIcon = el; });
   expect(claudeIcon).toBeDefined();
 });
+
+test("sheet-tabs.focus_chat_agent selects chat in work-mode before dispatching chat.focusAgent", () => {
+  const h = harness({ activeMode: "main", chatAgents: [chatAgent()] });
+  h.view.handleCommand("focus_chat_agent", h.cx);
+  expect(h.calls).toEqual([
+    ["layout.select", { stack: "work-mode", child: "chat" }],
+    ["chat.focusAgent"],
+  ]);
+  expect(h.sharedStore.get("work.mode")).toBe("chat");
+});

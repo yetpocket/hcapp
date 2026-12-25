@@ -1,6 +1,6 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
+import { agents, terminals, panes, focused, spaces, machines, home, hc, run, shared, setShared, setAgentOrder, window, layout, layoutOptions, openOverlay } from "herdr";
 import { EXTERNAL_AGENT_KEY, discoverAllExternalAgents, externalAgentIcon, externalAgentsRefreshToken, filterExternalAgents, stopExternalAgent } from "./external-agents.js";
 
 function charWidth(ch) {
@@ -245,6 +245,14 @@ const chatAgentsList = () => {
   const list = shared("chat.agents");
   return Array.isArray(list) ? list.filter(a => a && a.chat && a.threadId) : [];
 };
+const isChatViewShown = () => {
+  try {
+    const find = (n) => !n || typeof n !== "object" ? null : (n.id === "work-mode" ? n : (n.children ?? []).reduce((a, c) => a || find(c), null));
+    const node = typeof layout === "function" ? find(layout()) : null;
+    if (node) return node.active === "chat";
+  } catch {}
+  return shared("work.mode") !== "main";
+};
 const ensureTerminalView = () => {
   run("layout.select", { stack: "work-mode", child: "main" });
   if (typeof setShared === "function") setShared("work.mode", "main");
@@ -366,7 +374,9 @@ export class AgentList {
         at: Date.now(),
       });
     }
-    run("chat.closeAgent");
+    // `<mod>.<command>` only reaches shown mod copies; when Chat is hidden behind Terminal,
+    // `shared("chat.closeAgent")` delivers the close to Chat's timer without a failed-command toast.
+    if (isChatViewShown()) run("chat.closeAgent");
     cx?.notify();
   }
 

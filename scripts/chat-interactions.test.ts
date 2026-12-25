@@ -403,7 +403,7 @@ test("launching chat streams a turn, publishes the sidebar agent, and focus/clos
   expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("done");
   expect((h.sharedStore.get("chat.agents") as any[])[0].focused).toBe(false);
   expect(h.notifications).toHaveLength(1);
-  expect(h.notifications[0]).toMatchObject({ title: "Fix the bug finished", action: { name: "chat.focusAgent" } });
+  expect(h.notifications[0]).toMatchObject({ title: "Fix the bug finished", action: { name: "sheet-tabs.focus_chat_agent" } });
 
   h.sharedStore.set("chat.focusAgent", { threadId: thread.id, tabId: "t2", spaceId: "s1", at: 1 });
   h.pushCommand("focusAgent");
@@ -450,7 +450,7 @@ test("a finished turn says so with its reply, and the toast opens the conversati
     title: "Fix the bug finished",
     body: "Tests pass; nothing else changed.",
     level: "info",
-    action: { name: "chat.focusAgent" },
+    action: { name: "sheet-tabs.focus_chat_agent" },
   });
   expect(h.chat.lastFinishedThreadId).toBe(thread.id);
   expect((h.sharedStore.get("chat.agents") as any[])[0].status).toBe("done");
@@ -1309,4 +1309,17 @@ test("pinning a chat agent syncs herdr.pinned to its hc terminal", async () => {
   h.pushCommand("pinAgent");
   await h.tick();
   expect(h.hcCalls).toContainEqual(["label", "hc-t1", "herdr.pinned="]);
+});
+
+test("mounting chat with a pending chat.launch consumes it immediately in init without duplicating on command", async () => {
+  const launchRunner = { ...launch, id: "launch-init", createTab: true, existingSpaceId: "s1", prompt: "Boot me" };
+  const h = harness({ simulateRun: true, initialShared: { "chat.launch": launchRunner } });
+  // No pushCommand("launch") needed: init() consumes chat.launch on first mount.
+  await h.settle(40);
+  expect(h.calls.filter(c => c[0] === "tab.new")).toHaveLength(1);
+  expect(h.chat.threads[0]?.title).toBe("Boot me");
+  // A follow-up `chat.launch` command is idempotent.
+  h.pushCommand("launch");
+  await h.settle(10);
+  expect(h.calls.filter(c => c[0] === "tab.new")).toHaveLength(1);
 });

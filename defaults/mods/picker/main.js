@@ -6,7 +6,16 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, panes, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+import { agents, panes, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared, layout } from "herdr";
+
+function isChatViewShown() {
+  try {
+    const find = (n) => !n || typeof n !== "object" ? null : (n.id === "work-mode" ? n : (n.children ?? []).reduce((a, c) => a || find(c), null));
+    const node = typeof layout === "function" ? find(layout()) : null;
+    if (node) return node.active === "chat";
+  } catch {}
+  return typeof shared !== "function" || shared("work.mode") !== "main";
+}
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 const cleanTitle = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -365,7 +374,7 @@ export default class Picker extends View {
                 tabId: sel.chatAgent.tab,
                 at: Date.now(),
               });
-              run("chat.closeAgent");
+              if (isChatViewShown()) run("chat.closeAgent");
             } else run("tab.close", { id: sel.ctx.id });
           }
         } else return;

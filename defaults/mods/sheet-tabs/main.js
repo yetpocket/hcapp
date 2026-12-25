@@ -140,6 +140,11 @@ export default class Tabs extends View {
       run("layout.select", { stack: "work-mode", child: "chat" });
       setShared("work.mode", "chat");
       run("chat.focus");
+    } else if (cmd === "focus_chat_agent") {
+      if (hasExt) setShared("external.preview", null);
+      run("layout.select", { stack: "work-mode", child: "chat" });
+      setShared("work.mode", "chat");
+      run("chat.focusAgent");
     } else if (cmd === "mode_terminal") {
       if (hasExt) setShared("external.preview", null);
       run("layout.select", { stack: "work-mode", child: "main" });
