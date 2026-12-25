@@ -257,8 +257,11 @@ sessions still run through the structured protocols (Claude Code's
 stream-json control protocol via `claude -p --input-format stream-json
 --output-format stream-json`, or Codex's `codex app-server` JSON-RPC) over a
 FIFO bridge and a per-run log file; chat does not require typing into the
-terminal. Chat opened on an ordinary terminal tab falls back to a direct
-bridge child process (not in that tab's terminal). Replies, thinking, tool calls,
+terminal. Chat opened on an ordinary terminal tab (or after a runner terminal
+ends) launches a detached `hc run --bg` runner terminal on that tab's machine
+(labeled `herdr.chat=1` and `herdr.chat.run=<dir>`), so every chat provider
+process runs inside `hc` rather than as a direct `herdr-app` child or tmux
+session. Replies, thinking, tool calls,
 plans, todos, context usage and errors render as structured, selectable text.
 Approvals, questions, plan approval and permission requests appear as prompt
 cards in chat (options, question forms, feedback); Enter sends immediately,
@@ -275,15 +278,14 @@ model/effort/permission pickers, `@` files, `$` skills, `/` commands (including
 artifact export. The runner stays alive when a provider exits, reports the
 exited session's error cleanly (no Python traceback), and starts a fresh
 provider turn on the next send, resuming the thread's session id when one
-exists. A runner killed with its tab leaves the thread; the next send falls
-back to a direct bridge. The bridge resolves the provider CLI
+exists. A runner killed with its tab leaves the thread; the next send starts a
+fresh `hc` runner terminal. The bridge resolves the provider CLI
 through the app's PATH, the login shell's PATH (including interactive nvm
 credentials), and node's usual bin folders, so remote and launcher-started
-chats find `claude`/`codex` too. Remote chat tabs start the same runner as their terminal on the remote
-machine, and the mod long-polls its log file (since `hc exec` buffers remote
-output until the command exits); long turns no longer depend on tmux or the
-10-minute exec cap. Ordinary terminal tabs on a remote machine still use the
-direct bridge with tmux fallback and a clear timeout error. The chat agent's
+chats find `claude`/`codex` too. Remote chat sessions run the same runner inside
+an `hc` terminal on the remote machine, and the mod long-polls its log file
+(since `hc exec` buffers remote output until the command exits); long turns
+never depend on tmux or the 10-minute exec cap. The chat agent's
 core terminal appears once in the Agents sidebar as its chat row (a small
 terminal button opens the session terminal); the sidebar hides the duplicate
 herdr-core agent row for chat-runner terminals. A turn that ends

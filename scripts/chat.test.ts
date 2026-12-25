@@ -3,7 +3,12 @@ import { readFile } from "node:fs/promises";
 
 const providersSrc = (await readFile(new URL("../defaults/mods/chat/providers.js", import.meta.url), "utf8"))
   .replace(/^export /gm, "");
-const providers = new Function(`${providersSrc}\nreturn { createTurnState, applyCodexAppServerNotification, computeDiffSummary };`)() as any;
+const providers = new Function(`${providersSrc}\nreturn { createTurnState, applyStreamLine, applyCodexAppServerNotification, computeDiffSummary, estimateContextLimit, usageContextTokens, extractClaudeModelContextWindow };`)() as any;
+
+const commandsSrc = (await readFile(new URL("../defaults/mods/chat/commands.js", import.meta.url), "utf8"))
+  .replace(/^import .*;\n/gm, "")
+  .replace(/^export /gm, "");
+const commands = new Function("estimateContextLimit", `${commandsSrc}\nreturn { computeContextMeter, formatTokenCount };`)(providers.estimateContextLimit) as any;
 
 const sessionSrc = (await readFile(new URL("../defaults/mods/chat/session.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "")
@@ -120,4 +125,94 @@ test("chat mod files avoid browser-only globals missing from QuickJS", async () 
     const src = await readFile(new URL(`../defaults/mods/chat/${file}`, import.meta.url), "utf8");
     expect(src, file).not.toMatch(/\bTextEncoder\b|\bTextDecoder\b|\bbtoa\b|\batob\b|\bstructuredClone\b/);
   }
+});
+
+test("Claude context window uses per-request usage + modelUsage.contextWindow instead of cumulative result.usage", () => {
+  const state = providers.createTurnState();
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "system", subtype: "init", session_id: "s1", model: "cjadk/deepseek-v4.1-flash-1214",
+  }));
+  // Streaming message_start gives immediate context occupancy.
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "stream_event",
+    parent_tool_use_id: null,
+    event: {
+      type: "message_start",
+      message: {
+        id: "m1", model: "deepseek-v4-1-flash-1214-261214",
+        usage: { input_tokens: 106, cache_read_input_tokens: 425216, cache_creation_input_tokens: 0, output_tokens: 1 },
+      },
+    },
+  }));
+  expect(providers.usageContextTokens(state.usage)).toBe(425322);
+
+  // Subagent messages must NOT corrupt main context usage, model, or assistant text.
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "assistant",
+    parent_tool_use_id: "toolu_subagent_1",
+    message: {
+      id: "m_sub", model: "claude-haiku-4-5",
+      content: [{ type: "text", text: "Subagent internal text" }],
+      usage: { input_tokens: 4000, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0, output_tokens: 50 },
+    },
+  }));
+  expect(providers.usageContextTokens(state.usage)).toBe(425322);
+  expect(state.text).toBe("");
+
+  // Synthetic error / zero usage must NOT wipe valid context usage.
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "assistant",
+    parent_tool_use_id: null,
+    message: {
+      id: "m_syn", model: "<synthetic>",
+      content: [],
+      usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 },
+    },
+  }));
+  expect(providers.usageContextTokens(state.usage)).toBe(425322);
+
+  // Multi-step result.usage is cumulative (36.8M); state.usage MUST keep the 425K per-request occupancy
+  // while taking modelUsage's authoritative contextWindow (936K).
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "result",
+    subtype: "success",
+    num_turns: 45,
+    usage: { input_tokens: 143285, cache_read_input_tokens: 36860288, cache_creation_input_tokens: 0, output_tokens: 125918 },
+    modelUsage: {
+      "cjadk/deepseek-v4.1-flash-1214": {
+        inputTokens: 143285, cacheReadInputTokens: 36860288, contextWindow: 936000,
+      },
+    },
+    result: "All done.",
+  }));
+  expect(providers.usageContextTokens(state.usage)).toBe(425322);
+  expect(state.usage.maxContextTokens).toBe(936000);
+  expect(state.usage.explicitMaxContextTokens).toBe(936000);
+
+  const meter = commands.computeContextMeter(state.usage, "cjadk/deepseek-v4.1-flash-1214", { configuredMaxContext: 200000 });
+  expect(meter).toMatchObject({ used: 425322, max: 936000, percent: 45, label: "425K / 936K" });
+});
+
+test("computeContextMeter prioritizes provider-reported contextWindow over global env maxContextTokens", () => {
+  // E.g. model is actually 200K while ~/.claude/settings.json sets CLAUDE_CODE_MAX_CONTEXT_TOKENS=936000.
+  const meter = commands.computeContextMeter(
+    { input_tokens: 50000, cache_read_input_tokens: 50000, maxContextTokens: 200000 },
+    "claude-sonnet-4-6",
+    { configuredMaxContext: 936000 },
+  );
+  expect(meter).toMatchObject({ used: 100000, max: 200000, percent: 50, label: "100K / 200K" });
+});
+
+test("Claude streaming separates text before and after a tool call with a paragraph break", () => {
+  const state = providers.createTurnState();
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Let me check." } },
+  }));
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "stream_event", event: { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "t1", name: "Read", input: { file_path: "a.js" } } },
+  }));
+  providers.applyStreamLine("claude", state, JSON.stringify({
+    type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Found it!" } },
+  }));
+  expect(state.text).toBe("Let me check.\n\nFound it!");
 });

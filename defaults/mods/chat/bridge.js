@@ -52,7 +52,9 @@ def spawn_tagged(tid, target, args=(), name=None):
         if tid:
             _TLS.thread_id = tid
         target(*args)
-    threading.Thread(target=run, name=name, daemon=True).start()
+    t = threading.Thread(target=run, name=name, daemon=True)
+    t.start()
+    return t
 
 class TerminalOutput:
     """Log writer, human-readable terminal trace and OSC 7501 status for a tab runner."""
@@ -184,12 +186,14 @@ class TerminalOutput:
         name = cmd.get("cmd")
         if name in ("user", "steer"):
             self.set_state(tid, "working")
+            self.publish_status()
             label = "you" if name == "user" else "you (steer)"
             self.line("▶", label + ": " + self.clean(cmd.get("text") or "", 240))
         elif name == "interrupt":
             self.line("■", "interrupt requested")
         elif name == "compact":
             self.set_state(tid, "working")
+            self.publish_status()
             self.line("↺", "compact requested")
 
     def react(self, tid, obj):
@@ -472,12 +476,13 @@ class ClaudeBridge:
         self.cwd = cwd or os.getcwd()
         self.model = model or ""
         self.effort = effort or ""
-        self.permission_mode = permission_mode or "default"
+        self.permission_mode = permission_mode or ""
         self.resume_id = resume_id or ""
         self.cmd_queue = cmd_queue
         self.stop_event = stop_event
         self.proc = None
         self.write_lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.pending = {}
         self.pending_lock = threading.Lock()
         self.session_id = self.resume_id
@@ -488,6 +493,25 @@ class ClaudeBridge:
         self.turn_id = ""
         self.turn_active = False
         self.suppress_turn = False
+        self.interrupt_req_id = None
+        self.client_stopped = False
+        self.turn_done_event = threading.Event()
+        self.turn_done_event.set()
+
+    def cancel_pending_prompts(self):
+        with self.pending_lock:
+            items = list(self.pending.items())
+            self.pending.clear()
+        for prompt_id, entry in items:
+            try:
+                self.control_response(entry["request_id"], {
+                    "behavior": "deny",
+                    "message": "Interrupted by user.",
+                    "interrupt": True,
+                })
+            except Exception:
+                pass
+            emit({"t": "resolved", "id": prompt_id})
 
     def send(self, obj):
         with self.write_lock:
@@ -642,31 +666,59 @@ class ClaudeBridge:
                     self.emitted_session_id = sid
                     emit({"t": "session", "sessionId": sid})
                 if typ == "control_request":
-                    if not self.suppress_turn:
+                    with self.state_lock:
+                        suppressed = self.suppress_turn
+                    if not suppressed:
                         self.handle_control_request(msg)
+                    else:
+                        req_id = msg.get("request_id")
+                        if req_id:
+                            self.control_response(req_id, {
+                                "behavior": "deny",
+                                "message": "Interrupted by user.",
+                                "interrupt": True,
+                            })
                     continue
                 if typ == "control_response":
+                    resp = msg.get("response") or {}
+                    req_id = resp.get("request_id")
+                    with self.state_lock:
+                        if req_id and req_id == self.interrupt_req_id and not self.turn_active:
+                            self.turn_done_event.set()
                     continue
-                if self.suppress_turn:
-                    # A steered turn's partial output and its interrupted result
-                    # belong to the previous message in the thread; drop them
-                    # until the interruption boundary so the new turn starts clean.
-                    if typ == "result":
-                        self.suppress_turn = False
-                        self.interrupted = False
-                        self.turn_output = False
-                    continue
-                if claude_message_output(msg):
-                    self.turn_output = True
+                with self.state_lock:
+                    suppressed = self.suppress_turn
+                    if suppressed:
+                        # A steered turn's partial output and its interrupted result
+                        # belong to the previous message in the thread; drop them
+                        # until the interruption boundary so the new turn starts clean.
+                        if typ == "result":
+                            self.suppress_turn = False
+                            self.interrupted = False
+                            self.turn_output = False
+                            self.turn_active = False
+                            self.turn_done_event.set()
+                        continue
+                    if claude_message_output(msg):
+                        self.turn_output = True
+                    cur_turn_id = self.turn_id
                 agent_event = {"t": "agent", "provider": "claude", "msg": msg}
-                if self.turn_id:
-                    agent_event["turnId"] = self.turn_id
+                if cur_turn_id:
+                    agent_event["turnId"] = cur_turn_id
                 emit(agent_event)
                 if typ == "result":
+                    with self.state_lock:
+                        was_interrupted = self.interrupted
+                        had_output = self.turn_output
+                        res_turn_id = self.turn_id
+                        self.turn_output = False
+                        self.interrupted = False
+                        self.turn_active = False
+                        self.turn_done_event.set()
                     failed = bool(msg.get("is_error")) or msg.get("subtype") in ("error_during_execution", "error_max_turns")
                     status = "failed" if failed else "completed"
                     error = None
-                    if self.interrupted:
+                    if was_interrupted:
                         status = "interrupted"
                         failed = False
                     elif failed:
@@ -677,7 +729,7 @@ class ClaudeBridge:
                             error = msg.get("result").strip()
                         else:
                             error = "Provider returned error (%s)" % (msg.get("subtype") or "error")
-                    elif not self.turn_output:
+                    elif not had_output:
                         # A success result with nothing said: never leave the turn
                         # blank. Name what the provider reported, and any stderr.
                         status = "failed"
@@ -687,15 +739,14 @@ class ClaudeBridge:
                         )
                         tail = "\n".join(self.stderr_tail[-3:]).strip()
                         error = detail + ("\n" + tail if tail else " (no provider output on stderr)")
-                    self.turn_output = False
-                    self.interrupted = False
-                    self.turn_active = False
                     turn_event = {"t": "turn", "status": status, "error": error}
-                    if self.turn_id:
-                        turn_event["turnId"] = self.turn_id
+                    if res_turn_id:
+                        turn_event["turnId"] = res_turn_id
                     emit(turn_event)
         except Exception as exc:
             emit({"t": "error", "message": str(exc)})
+        finally:
+            self.turn_done_event.set()
 
     def send_user(self, cmd):
         blocks = build_claude_content(cmd.get("text"), cmd.get("attachments"))
@@ -711,26 +762,55 @@ class ClaudeBridge:
     def handle_command(self, cmd):
         name = cmd.get("cmd")
         if name == "user":
-            self.turn_id = str(cmd.get("turnId") or self.turn_id or "")
-            self.turn_active = True
-            self.turn_output = False
+            with self.state_lock:
+                self.turn_id = str(cmd.get("turnId") or self.turn_id or "")
+                self.turn_active = True
+                self.turn_output = False
+                self.interrupted = False
+                self.suppress_turn = False
+                self.turn_done_event.clear()
+                tid = self.turn_id
+            ev = {"t": "turn", "status": "started"}
+            if tid:
+                ev["turnId"] = tid
+            emit(ev)
             self.send_user(cmd)
             return True
         if name == "steer":
-            self.turn_id = str(cmd.get("turnId") or "")
-            if self.turn_active:
-                # Claude Code queues input sent mid-turn; interrupt first so the
-                # new message steers the running turn immediately. Its partial
-                # output and interrupted result are suppressed above.
-                self.interrupted = True
-                self.suppress_turn = True
-                self.control_request({"subtype": "interrupt"})
-            self.turn_active = True
-            self.turn_output = False
+            self.cancel_pending_prompts()
+            with self.state_lock:
+                was_active = self.turn_active
+                if was_active:
+                    # Claude Code queues input sent mid-turn; interrupt first and
+                    # wait for the interruption boundary so the new message never
+                    # merges into the interrupted turn or has its result swallowed.
+                    self.interrupted = True
+                    self.suppress_turn = True
+                    self.turn_done_event.clear()
+            if was_active:
+                req_id = self.control_request({"subtype": "interrupt"})
+                with self.state_lock:
+                    self.interrupt_req_id = req_id
+                self.turn_done_event.wait(timeout=3.0)
+            with self.state_lock:
+                self.suppress_turn = False
+                self.interrupted = False
+                self.interrupt_req_id = None
+                self.turn_id = str(cmd.get("turnId") or "")
+                self.turn_active = True
+                self.turn_output = False
+                self.turn_done_event.clear()
+                tid = self.turn_id
+            ev = {"t": "turn", "status": "started"}
+            if tid:
+                ev["turnId"] = tid
+            emit(ev)
             self.send_user(cmd)
             return True
         if name == "interrupt":
-            self.interrupted = True
+            self.cancel_pending_prompts()
+            with self.state_lock:
+                self.interrupted = True
             self.control_request({"subtype": "interrupt"})
             return True
         if name == "set_model":
@@ -746,6 +826,18 @@ class ClaudeBridge:
                 self.control_request({"subtype": "set_permission_mode", "mode": mode})
             return True
         if name == "compact":
+            with self.state_lock:
+                self.turn_id = str(cmd.get("turnId") or self.turn_id or "")
+                self.turn_active = True
+                self.turn_output = True
+                self.interrupted = False
+                self.suppress_turn = False
+                self.turn_done_event.clear()
+                tid = self.turn_id
+            ev = {"t": "turn", "status": "started"}
+            if tid:
+                ev["turnId"] = tid
+            emit(ev)
             message = {
                 "type": "user",
                 "message": {"role": "user", "content": [{"type": "text", "text": "/compact"}]},
@@ -827,6 +919,8 @@ class ClaudeBridge:
                 })
             return True
         if name == "stop":
+            self.client_stopped = True
+            self.cancel_pending_prompts()
             return False
         return True
 
@@ -845,8 +939,8 @@ class ClaudeBridge:
         except Exception as exc:
             emit({"t": "fatal", "message": start_failure("claude", exc)})
             return 1
-        spawn_tagged(self.chat_thread_id, self.stdout_loop)
-        spawn_tagged(self.chat_thread_id, self.stderr_loop)
+        out_t = spawn_tagged(self.chat_thread_id, self.stdout_loop)
+        err_t = spawn_tagged(self.chat_thread_id, self.stderr_loop)
         while True:
             try:
                 cmd = self.cmd_queue.get(timeout=0.05)
@@ -868,8 +962,16 @@ class ClaudeBridge:
             except Exception:
                 pass
             code = self.proc.poll() if self.proc else 1
+        for t in (out_t, err_t):
+            try:
+                t.join(timeout=2.0)
+            except Exception:
+                pass
         tail = "\n".join(self.stderr_tail[-8:]).strip()
-        emit({"t": "exit", "code": code if isinstance(code, int) else 1, "stderr": tail})
+        exit_ev = {"t": "exit", "code": code if isinstance(code, int) else 1, "stderr": tail}
+        if self.client_stopped:
+            exit_ev["stopped"] = True
+        emit(exit_ev)
         return code if isinstance(code, int) else 1
 
 def codex_permissions(mode):
@@ -929,6 +1031,17 @@ class CodexBridge:
         self.current_turn_id = ""
         self.client_turn_id = ""
         self.stderr_tail = []
+        self.client_stopped = False
+
+    def cancel_pending_prompts(self):
+        with self.prompt_lock:
+            items = list(self.pending_prompts.items())
+            self.pending_prompts.clear()
+        for prompt_id, entry in items:
+            entry["result"] = {"decision": "cancel", "answers": {}}
+            entry["error"] = None
+            entry["event"].set()
+            emit({"t": "resolved", "id": prompt_id})
 
     def send(self, obj):
         with self.write_lock:
@@ -1289,6 +1402,7 @@ class CodexBridge:
             self.start_turn(cmd, inputs)
             return True
         if name == "interrupt":
+            self.cancel_pending_prompts()
             if self.thread_id and self.current_turn_id:
                 try:
                     self.request("turn/interrupt", {"threadId": self.thread_id, "turnId": self.current_turn_id})
@@ -1321,6 +1435,8 @@ class CodexBridge:
             self.permission_mode = str(cmd.get("mode") or self.permission_mode)
             return True
         if name == "stop":
+            self.client_stopped = True
+            self.cancel_pending_prompts()
             return False
         return True
 
@@ -1338,8 +1454,8 @@ class CodexBridge:
         except Exception as exc:
             emit({"t": "fatal", "message": start_failure("codex", exc)})
             return 1
-        spawn_tagged(self.chat_thread_id, self.stdout_loop)
-        spawn_tagged(self.chat_thread_id, self.stderr_loop)
+        out_t = spawn_tagged(self.chat_thread_id, self.stdout_loop)
+        err_t = spawn_tagged(self.chat_thread_id, self.stderr_loop)
         try:
             self.request("initialize", {
                 "clientInfo": {"name": "herdr-app", "title": "Herdr", "version": "0.1.0"},
@@ -1370,8 +1486,16 @@ class CodexBridge:
             except Exception:
                 pass
             code = self.proc.poll() if self.proc else 1
+        for t in (out_t, err_t):
+            try:
+                t.join(timeout=2.0)
+            except Exception:
+                pass
         tail = "\n".join(self.stderr_tail[-8:]).strip()
-        emit({"t": "exit", "code": code if isinstance(code, int) else 1, "stderr": tail})
+        exit_ev = {"t": "exit", "code": code if isinstance(code, int) else 1, "stderr": tail}
+        if self.client_stopped:
+            exit_ev["stopped"] = True
+        emit(exit_ev)
         return code if isinstance(code, int) else 1
 
 class Runner:
@@ -1383,7 +1507,7 @@ class Runner:
         self.defaults = {
             "model": model or "",
             "effort": effort or "",
-            "permissionMode": permission_mode or "default",
+            "permissionMode": permission_mode or "",
             "resumeId": resume_id or "",
         }
         self.cmd_queue = cmd_queue
@@ -1413,7 +1537,9 @@ class Runner:
                 if "effort" in cmd and cmd.get("effort") is not None:
                     c["effort"] = str(cmd.get("effort") or "")
                 if "permissionMode" in cmd and cmd.get("permissionMode") is not None:
-                    c["permissionMode"] = str(cmd.get("permissionMode") or "default")
+                    c["permissionMode"] = str(cmd.get("permissionMode") or "")
+                elif cmd.get("cmd") == "set_permission_mode" and cmd.get("mode") is not None:
+                    c["permissionMode"] = str(cmd.get("mode") or "")
                 if "resumeId" in cmd and cmd.get("resumeId") is not None:
                     c["resumeId"] = str(cmd.get("resumeId") or "")
                 if "provider" in cmd and cmd.get("provider") is not None:
@@ -1453,7 +1579,7 @@ class Runner:
             self.cwd,
             cfg.get("model") or "",
             cfg.get("effort") or "",
-            cfg.get("permissionMode") or "default",
+            cfg.get("permissionMode") or "",
             cfg.get("resumeId") or "",
             q,
             threading.Event(),
@@ -1463,7 +1589,8 @@ class Runner:
         with self.lock:
             self.threads[tid] = entry
         for cmd in cmds:
-            q.put(cmd)
+            if cmd.get("cmd") != "start":
+                q.put(cmd)
 
         def run_bridge():
             _TLS.thread_id = tid
@@ -1548,6 +1675,16 @@ class Runner:
                         entry = None
                 if entry is None:
                     emit({"t": "resolved", "id": cmd.get("id"), "threadId": tid})
+                continue
+            if name == "start":
+                self.update_cfg(tid, cmd)
+                with self.lock:
+                    entry = self.threads.get(tid)
+                    if entry is not None and entry.get("stopping"):
+                        entry.setdefault("pending", []).append(cmd)
+                        entry = "pending"
+                if entry is None:
+                    self.start_bridge(tid, [cmd])
                 continue
             if name in ("user", "steer", "compact"):
                 try:
@@ -1698,11 +1835,26 @@ export function bridgeArgs({ provider, cwd, model, effort, permissionMode, resum
     String(cwd || ""),
     String(model || ""),
     String(effort || ""),
-    String(permissionMode || "default"),
+    String(permissionMode ?? ""),
     String(resumeId || ""),
   ];
   if (fifoPath || logPath) args.push(String(fifoPath || ""), String(logPath || ""));
   return args;
+}
+
+// Runs a runner argv inside the machine's login/interactive shell (matching
+// `src/remote_shell.rs`) so PATH, nvm, proxy and ANTHROPIC_* env vars load
+// cleanly on both local and remote `hc run` terminals, then `exec`s into python3.
+export function loginShellArgv(argv) {
+  const script = [
+    "shell=${SHELL:-/bin/sh}",
+    'case "${shell##*/}" in',
+    "  fish) exec \"$shell\" -lic 'exec $argv[2..]' \"$shell\" \"$@\" ;;",
+    "  sh|bash|zsh|dash|ksh) exec \"$shell\" -lic 'exec \"$@\"' \"$shell\" \"$@\" ;;",
+    '  *) exec "$@" ;;',
+    "esac",
+  ].join("\n");
+  return ["sh", "-c", script, "sh", ...argv];
 }
 
 // Follows a runner log file on this machine (local tabs): prints complete new

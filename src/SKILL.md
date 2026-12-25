@@ -137,13 +137,15 @@ instead of requiring the terminal.
 A chat-created tab's terminal runs the long-lived chat runner: it owns the
 provider bridges for the tab's threads, prints a readable live trace (prompts,
 tool calls, stderr, retries, exits), reports working/blocked/idle over OSC 7501
-and carries `herdr.chat=1` labels, so herdr-core and Persona see the chat
-agent as a terminal agent and the Terminal toggle shows what the provider is
-doing. The chat mod tails the runner's JSONL log; providers restart inside the
-runner after exit. Remote chat tabs run the same runner as their terminal on
-the remote machine (no tmux needed; the mod long-polls the log since `hc exec`
-buffers output). Chat opened on an ordinary terminal tab still uses a direct
-bridge child process instead of that tab's terminal.
+and carries `herdr.chat=1` / `herdr.chat.run=<dir>` labels, so herdr-core and
+Persona see the chat agent as a terminal agent and the Terminal toggle shows
+what the provider is doing. The chat mod tails the runner's JSONL log; providers
+restart inside the runner after exit. Remote chat tabs run the same runner as
+their terminal on the remote machine (no tmux needed; the mod long-polls the log
+since `hc exec` buffers output). Chat opened on an ordinary terminal tab (or
+after a runner terminal ends) launches a detached `hc run --bg` runner terminal
+on that tab's machine so every chat provider process runs under `hc` rather than
+as a direct `herdr-app` child.
 Chat sessions also appear in the Agents sidebar (published as `chat.agents`)
 with terminal-aligned status, Needs you entries and right-click Pin/Unpin;
 clicking one selects its tab and switches to Chat, its terminal button opens

@@ -713,8 +713,9 @@ export class AgentList {
     if (this.persist) this.restorePins(all);
     const chatList = this.chatAgents();
     const chatTerminals = new Set(chatList.map(a => a.terminal).filter(Boolean));
+    const chatTabs = new Set(chatList.map(a => a.tab).filter(Boolean));
     const rawList = [
-      ...agents().filter(agent => !chatTerminals.has(agent.address)).map(agent => {
+      ...agents().filter(agent => !chatTerminals.has(agent.address) && !(agent.labels?.["herdr.chat"] === "1" && chatTabs.has(agent.tab))).map(agent => {
         const request = this.pendingPins.get(agent.address);
         if (!request?.visible) return agent;
         if (request.accepted && agent.pinned === request.pinned) {
@@ -758,7 +759,7 @@ export class AgentList {
         return [{ terminal: k, status, lines: [...lead, last ? "└" : "├"] }, ...tree(k.address, [...lead, last ? "" : "│"])];
       });
     };
-    const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
+    const helpers = new Map(list.map(a => [a.address, tree(a.chat && a.terminal ? a.terminal : a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
     const status = a => [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
       .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
@@ -781,7 +782,7 @@ export class AgentList {
     const external = filterExternal(this.externalAgents, all, rawList);
 
     const ordered = [...pinned, ...rest];
-    setAgentOrder(ordered.map(({ agent }) => agent.address));
+    setAgentOrder(ordered.map(({ agent }) => (agent.chat && agent.terminal ? agent.terminal : agent.address)));
 
     // Unified "Needs you" queue across managed agents, unpaned helpers, and external agents.
     const needsYou = [];

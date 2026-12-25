@@ -637,6 +637,29 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
+  selectSpaceMode(w) {
+    const activeTab = (w.tabs ?? []).find(t => t.active) ?? (w.tabs ?? [])[0] ?? null;
+    const chatList = shared("chat.agents");
+    const chatAgent = activeTab && Array.isArray(chatList)
+      ? chatList.find(a => a && a.chat && a.tab === activeTab.id)
+      : null;
+    if (chatAgent) {
+      setShared("chat.focusAgent", {
+        threadId: chatAgent.threadId,
+        scopeKey: chatAgent.scopeKey,
+        tabId: chatAgent.tab,
+        spaceId: chatAgent.space,
+        at: Date.now(),
+      });
+      run("layout.select", { stack: "work-mode", child: "chat" });
+      setShared("work.mode", "chat");
+      run("chat.focusAgent");
+    } else if (shared("work.mode") === "chat") {
+      run("layout.select", { stack: "work-mode", child: "main" });
+      setShared("work.mode", "main");
+    }
+  }
+
   focusSpaceTab(tab) {
     const a = tab.chat;
     if (shared("external.preview")) setShared("external.preview", null);
@@ -756,6 +779,7 @@ export class SpaceList {
         } else if (from === w.id) {
           if (shared("external.preview")) { setShared("external.preview", null); run("layout.select", { stack: "work-mode", child: "main" }); }
           run("space.select", { id: w.id });
+          this.selectSpaceMode(w);
           // A click on a space with busy tabs folds or unfolds them, as the app does.
           if (busyCount > 0) this.toggleTabs(w.id);
         }
@@ -822,7 +846,7 @@ export class SpaceList {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => { if (shared("external.preview")) { setShared("external.preview", null); run("layout.select", { stack: "work-mode", child: "main" }); } run("space.select", { id: w.id }); })
+      .on_click(() => { if (shared("external.preview")) { setShared("external.preview", null); run("layout.select", { stack: "work-mode", child: "main" }); } run("space.select", { id: w.id }); this.selectSpaceMode(w); })
       .on_mouse_down("right", () => this.menu(w))
       .tooltip(w.name)
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.

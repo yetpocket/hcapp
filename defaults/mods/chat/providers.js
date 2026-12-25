@@ -502,15 +502,68 @@ export function buildTurnInvocation({
   };
 }
 
+export function usageContextTokens(usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  const explicit = Number(usage.totalContextTokens);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  return (
+    (Number(usage.inputTokens ?? usage.input_tokens ?? 0) || 0) +
+    (Number(usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? 0) || 0) +
+    (Number(usage.cacheWriteTokens ?? usage.cache_creation_input_tokens ?? 0) || 0)
+  );
+}
+
+export function extractClaudeModelContextWindow(modelUsage, preferredModels = []) {
+  if (!modelUsage || typeof modelUsage !== "object") return null;
+  const entries = Object.entries(modelUsage).filter(([, info]) => info && typeof info === "object");
+  if (!entries.length) return null;
+  const cwOf = (info) => {
+    const n = Number(info?.contextWindow ?? info?.context_window ?? 0);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+  };
+  for (const name of preferredModels) {
+    if (!name) continue;
+    const hit = modelUsage[name];
+    const cw = cwOf(hit);
+    if (cw) return cw;
+    const lower = String(name).toLowerCase();
+    for (const [key, info] of entries) {
+      const k = key.toLowerCase();
+      const canonical = String(info.canonicalModel ?? "").toLowerCase();
+      if (k === lower || canonical === lower || k.endsWith(`/${lower}`) || canonical.endsWith(`/${lower}`)) {
+        const matched = cwOf(info);
+        if (matched) return matched;
+      }
+    }
+  }
+  let best = null;
+  let bestTokens = -1;
+  for (const [, info] of entries) {
+    const cw = cwOf(info);
+    if (!cw) continue;
+    const tokens =
+      (Number(info.inputTokens ?? 0) || 0) +
+      (Number(info.cacheReadInputTokens ?? 0) || 0) +
+      (Number(info.cacheCreationInputTokens ?? 0) || 0);
+    if (tokens > bestTokens) {
+      bestTokens = tokens;
+      best = cw;
+    }
+  }
+  return best;
+}
+
 export function createTurnState() {
   return {
     sessionId: null,
     model: null,
+    configuredModel: null,
     text: "",
     work: [],
     error: null,
     retry: null,
     usage: null,
+    maxContextTokens: null,
     durationMs: null,
     costUsd: null,
     slashCommands: [],
@@ -518,6 +571,8 @@ export function createTurnState() {
     proposedPlan: null,
     todos: [],
     _sawStreamText: false,
+    _sawMessageUsage: false,
+    _needTextSep: false,
     _activeThinkingId: null,
     _toolById: new Map(),
     _codexTextById: new Map(),
@@ -694,11 +749,26 @@ export function formatRetryStatus(retry, compact = false) {
   return text;
 }
 
+function recordClaudeRequestUsage(state, rawUsage) {
+  if (!rawUsage || typeof rawUsage !== "object") return false;
+  if (usageContextTokens(rawUsage) <= 0) return false;
+  const maxCtx = state.maxContextTokens ?? state.usage?.maxContextTokens ?? null;
+  const explicitMax = state.usage?.explicitMaxContextTokens ?? maxCtx;
+  state.usage = {
+    ...rawUsage,
+    ...(maxCtx ? { maxContextTokens: maxCtx } : {}),
+    ...(explicitMax ? { explicitMaxContextTokens: explicitMax } : {}),
+  };
+  state._sawMessageUsage = true;
+  return true;
+}
+
 function applyClaudeEvent(state, ev) {
   if (!ev || typeof ev !== "object") return false;
   if (typeof ev.session_id === "string" && ev.session_id) {
     state.sessionId = ev.session_id;
   }
+  const isSubagent = Boolean(ev.parent_tool_use_id);
 
   if (ev.type === "system") {
     if (ev.subtype === "api_error" || ev.subtype === "api_retry") {
@@ -714,14 +784,34 @@ function applyClaudeEvent(state, ev) {
         return true;
       }
     }
-    if (typeof ev.model === "string" && ev.model) state.model = ev.model;
+    if (typeof ev.model === "string" && ev.model) {
+      state.model = ev.model;
+      if (ev.subtype === "init" || !state.configuredModel) state.configuredModel = ev.model;
+    }
     if (Array.isArray(ev.slash_commands)) state.slashCommands = ev.slash_commands;
     if (Array.isArray(ev.skills)) state.skills = ev.skills;
     return true;
   }
 
   if (ev.type === "stream_event" && ev.event && typeof ev.event === "object") {
+    if (isSubagent) return false;
     const inner = ev.event;
+    if (inner.type === "message_start" && inner.message && typeof inner.message === "object") {
+      if (inner.message.model !== "<synthetic>" && inner.message.usage) {
+        return recordClaudeRequestUsage(state, inner.message.usage);
+      }
+      return false;
+    }
+    if (inner.type === "message_delta" && inner.usage && typeof inner.usage === "object") {
+      if (usageContextTokens(inner.usage) > 0) {
+        return recordClaudeRequestUsage(state, { ...(state.usage ?? {}), ...inner.usage });
+      }
+      if (state.usage && typeof inner.usage.output_tokens === "number") {
+        state.usage = { ...state.usage, output_tokens: inner.usage.output_tokens };
+        return true;
+      }
+      return false;
+    }
     if (inner.type === "content_block_start" && inner.content_block) {
       const block = inner.content_block;
       if (block.type === "thinking") {
@@ -731,6 +821,7 @@ function applyClaudeEvent(state, ev) {
         return false;
       }
       if (block.type === "tool_use") {
+        if (state.text) state._needTextSep = true;
         const id = block.id || `tool-${inner.index ?? state.work.length}`;
         upsertWorkItem(state, id, {
           kind: "tool",
@@ -745,6 +836,10 @@ function applyClaudeEvent(state, ev) {
     if (inner.type === "content_block_delta" && inner.delta) {
       const d = inner.delta;
       if (d.type === "text_delta" && typeof d.text === "string") {
+        if (state._needTextSep && state.text) {
+          state.text += state.text.endsWith("\n\n") ? "" : state.text.endsWith("\n") ? "\n" : "\n\n";
+          state._needTextSep = false;
+        }
         state._sawStreamText = true;
         state.text += d.text;
         return true;
@@ -767,6 +862,7 @@ function applyClaudeEvent(state, ev) {
   }
 
   if (ev.type === "assistant" && ev.message && typeof ev.message === "object") {
+    if (isSubagent) return false;
     if (ev.isApiErrorMessage || ev.is_api_error_message) {
       const errContent = Array.isArray(ev.message.content) ? ev.message.content : [];
       const errText = errContent
@@ -780,7 +876,8 @@ function applyClaudeEvent(state, ev) {
         return true;
       }
     }
-    if (typeof ev.message.model === "string" && ev.message.model && ev.message.model !== "<synthetic>") {
+    const synthetic = ev.message.model === "<synthetic>";
+    if (typeof ev.message.model === "string" && ev.message.model && !synthetic) {
       state.model = ev.message.model;
     }
     const content = Array.isArray(ev.message.content) ? ev.message.content : [];
@@ -801,6 +898,7 @@ function applyClaudeEvent(state, ev) {
           });
         }
       } else if (block.type === "tool_use") {
+        if (state.text) state._needTextSep = true;
         const id = block.id || `tool-msg-${i}`;
         upsertWorkItem(state, id, {
           kind: "tool",
@@ -816,8 +914,8 @@ function applyClaudeEvent(state, ev) {
         }
       }
     }
-    if (ev.message.usage && typeof ev.message.usage === "object") {
-      state.usage = ev.message.usage;
+    if (!synthetic && ev.message.usage && typeof ev.message.usage === "object") {
+      recordClaudeRequestUsage(state, ev.message.usage);
     }
     if (fullText.length) {
       const joined = fullText.join("");
@@ -829,6 +927,7 @@ function applyClaudeEvent(state, ev) {
       } else if (displayJoined.length > state.text.length || plan) {
         state.text = displayJoined;
       }
+      if (state.text) state._needTextSep = true;
     }
     state._sawStreamText = false;
     state.retry = null;
@@ -854,7 +953,18 @@ function applyClaudeEvent(state, ev) {
     state.retry = null;
     if (typeof ev.duration_ms === "number") state.durationMs = ev.duration_ms;
     if (typeof ev.total_cost_usd === "number") state.costUsd = ev.total_cost_usd;
-    if (ev.usage && typeof ev.usage === "object") state.usage = ev.usage;
+    // `result.usage` is cumulative across all tool-use API calls in the turn,
+    // so never overwrite per-request context usage captured from `assistant` /
+    // `message_start`. Still extract the authoritative `contextWindow` from
+    // `result.modelUsage`.
+    const reportedCw = extractClaudeModelContextWindow(ev.modelUsage, [state.configuredModel, state.model]);
+    if (reportedCw) state.maxContextTokens = reportedCw;
+    if (!state._sawMessageUsage && (ev.num_turns == null || ev.num_turns <= 1) && ev.usage && typeof ev.usage === "object") {
+      recordClaudeRequestUsage(state, ev.usage);
+    }
+    if (reportedCw && state.usage) {
+      state.usage = { ...state.usage, maxContextTokens: reportedCw, explicitMaxContextTokens: reportedCw };
+    }
     for (const w of state.work) {
       if (w.status === "running") w.status = "done";
     }

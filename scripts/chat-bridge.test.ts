@@ -4,7 +4,7 @@ import { globSync } from "node:fs";
 import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BRIDGE_SCRIPT, REMOTE_WAIT_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT, utf8ByteLength } from "../defaults/mods/chat/bridge.js";
+import { BRIDGE_SCRIPT, REMOTE_WAIT_SCRIPT, encodeFifoCommand, FIFO_WRITE_SCRIPT, loginShellArgv, utf8ByteLength } from "../defaults/mods/chat/bridge.js";
 
 const FIFO_WRITER = FIFO_WRITE_SCRIPT;
 
@@ -352,7 +352,8 @@ for line in sys.stdin:
     if (ev.t === "ready") send(fifo, { cmd: "user", text: "hi", attachments: [] });
     if (ev.t === "turn" && ev.status === "failed") send(fifo, { cmd: "stop" });
   });
-  const turn = events.find(e => e.t === "turn");
+  const turn = events.find(e => e.t === "turn" && e.status === "failed");
+  expect(turn).toBeDefined();
   expect(turn.status).toBe("failed");
   expect(turn.error).toContain("Provider returned no reply");
   expect(turn.error).toContain("subtype=success");
@@ -427,3 +428,184 @@ for line in sys.stdin:
   expect(starts[1]).toContain("--resume sess-term");
   proc.kill();
 }, 15000);
+
+test("Claude bridge survives multiple rapid steers without getting stuck suppressing the final reply", async () => {
+  const bin = await fakeBin("claude", `#!/usr/bin/env python3
+import sys, json, threading, time
+lock = threading.Lock()
+def out(o):
+    with lock:
+        sys.stdout.write(json.dumps(o)+"\\n"); sys.stdout.flush()
+state = {"stop": threading.Event(), "worker": None}
+def respond_text(text, stop):
+    for i in range(4):
+        time.sleep(0.06)
+        if stop.is_set():
+            out({"type":"result","subtype":"error_during_execution","is_error":True,"session_id":"sess-multi","result":""})
+            return
+        out({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text[:1]}}})
+    out({"type":"assistant","session_id":"sess-multi","message":{"id":"m-"+text,"model":"claude-test","content":[{"type":"text","text":"Reply:"+text}]}})
+    out({"type":"result","subtype":"success","session_id":"sess-multi","result":"Reply:"+text,"num_turns":1,"duration_ms":10})
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    typ = msg.get("type")
+    if typ == "control_request" and (msg.get("request") or {}).get("subtype") == "interrupt":
+        state["stop"].set()
+        if state["worker"] is not None:
+            state["worker"].join(timeout=2)
+            state["worker"] = None
+        out({"type":"control_response","response":{"subtype":"success","request_id":msg.get("request_id"),"response":{}}})
+        continue
+    if typ == "user":
+        text = msg["message"]["content"][0]["text"]
+        ev = threading.Event()
+        state["stop"] = ev
+        t = threading.Thread(target=respond_text, args=(text, ev), daemon=True)
+        state["worker"] = t
+        t.start()
+`);
+  let step = 0;
+  const events = await runBridge("claude", bin, (ev, fifo) => {
+    if (ev.t === "ready" && step === 0) {
+      step = 1;
+      send(fifo, { cmd: "user", turnId: "t1", text: "first", attachments: [] });
+    } else if (ev.t === "agent" && ev.turnId === "t1" && step === 1) {
+      step = 2;
+      send(fifo, { cmd: "steer", turnId: "t2", text: "second", attachments: [] });
+      send(fifo, { cmd: "steer", turnId: "t3", text: "third", attachments: [] });
+      send(fifo, { cmd: "steer", turnId: "t4", text: "final", attachments: [] });
+    } else if (ev.t === "turn" && ev.status === "completed" && ev.turnId === "t4") {
+      send(fifo, { cmd: "stop" });
+    }
+  });
+  const completed = events.filter(e => e.t === "turn" && e.status === "completed");
+  expect(completed.some(e => e.turnId === "t4")).toBe(true);
+  expect(events.some(e => e.t === "agent" && e.turnId === "t4" && e.msg?.type === "assistant" && e.msg.message.content[0].text === "Reply:final")).toBe(true);
+}, 15000);
+
+test("Claude bridge cancels pending prompts on interrupt/steer and omits --permission-mode when empty", async () => {
+  const argsFile = join(await mkdtemp(join(tmpdir(), "herdr-chat-perm-")), "args.txt");
+  const bin = await fakeBin("claude", `#!/usr/bin/env python3
+import sys, json, os
+open(os.environ["FAKE_ARGS"], "w").write(" ".join(sys.argv[1:]))
+def out(o):
+    sys.stdout.write(json.dumps(o)+"\\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    typ = msg.get("type")
+    if typ == "user":
+        text = msg["message"]["content"][0]["text"]
+        if text == "ask":
+            out({"type":"control_request","request_id":"req-99","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}})
+        else:
+            out({"type":"assistant","session_id":"sess-p","message":{"id":"m2","model":"claude-test","content":[{"type":"text","text":"After steer"}]}})
+            out({"type":"result","subtype":"success","session_id":"sess-p","result":"After steer","num_turns":1,"duration_ms":5})
+    elif typ == "control_response":
+        resp = (msg.get("response") or {}).get("response") or {}
+        if resp.get("behavior") == "deny" and resp.get("interrupt"):
+            out({"type":"result","subtype":"error_during_execution","is_error":True,"session_id":"sess-p","result":""})
+`);
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_ARGS: argsFile };
+  const proc = Bun.spawn(["python3", "-u", "-c", BRIDGE_SCRIPT, "claude", bin, "", "", "", ""], {
+    stdin: "pipe", stdout: "pipe", stderr: "pipe", env,
+  });
+  const events: any[] = [];
+  let fifo = "";
+  let steered = false;
+  const reader = proc.stdout.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const ev = JSON.parse(line);
+      events.push(ev);
+      if (ev.t === "ready") {
+        fifo = ev.fifo;
+        send(fifo, { cmd: "user", turnId: "t1", text: "ask", attachments: [] });
+      } else if (ev.t === "prompt" && !steered) {
+        steered = true;
+        send(fifo, { cmd: "steer", turnId: "t2", text: "continue", attachments: [] });
+      } else if (ev.t === "turn" && ev.status === "completed" && ev.turnId === "t2") {
+        send(fifo, { cmd: "stop" });
+      } else if (ev.t === "exit") {
+        proc.kill();
+        break;
+      }
+    }
+    if (events.some(e => e.t === "exit")) break;
+  }
+  proc.kill();
+  expect(events.some(e => e.t === "resolved" && e.id === "p-req-99")).toBe(true);
+  expect(events.some(e => e.t === "turn" && e.status === "completed" && e.turnId === "t2")).toBe(true);
+  const cliArgs = await readFile(argsFile, "utf8");
+  expect(cliArgs).not.toContain("--permission-mode");
+  expect(cliArgs).not.toContain("--dangerously-skip-permissions");
+}, 15000);
+
+test("runner supports eager start, preserves set_permission_mode across restarts, and tags client-stopped exits", async () => {
+  const argsFile = join(await mkdtemp(join(tmpdir(), "herdr-chat-runner-")), "args.txt");
+  const bin = await fakeBin("claude", `#!/usr/bin/env python3
+import sys, json, os
+open(os.environ["FAKE_ARGS"], "a").write(" ".join(sys.argv[1:]) + "\\n")
+out = lambda o: (sys.stdout.write(json.dumps(o) + "\\n"), sys.stdout.flush())
+out({"type":"system","subtype":"init","session_id":"sess-eager","model":"claude-test"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    if msg.get("type") == "user":
+        out({"type":"assistant","session_id":"sess-eager","message":{"id":"m1","model":"claude-test","content":[{"type":"text","text":"OK"}]}})
+        out({"type":"result","subtype":"success","session_id":"sess-eager","result":"OK","duration_ms":5})
+`);
+  const dir = await mkdtemp(join(tmpdir(), "herdr-chat-eager-"));
+  const fifo = join(dir, "in.fifo");
+  const log = join(dir, "events.log");
+  const proc = Bun.spawn(["python3", "-u", "-c", BRIDGE_SCRIPT, "claude", bin, "", "", "acceptEdits", "", fifo, log], {
+    stdout: "pipe", stderr: "pipe", env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_ARGS: argsFile },
+  });
+  const logText = async () => readFile(log, "utf8").catch(() => "");
+  const waitFor = async (fn: () => Promise<boolean>, ms = 8000) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (await fn()) return;
+      await new Promise(r => setTimeout(r, 40));
+    }
+    throw new Error("timed out; log=" + await logText());
+  };
+  await waitFor(async () => (await logText()).includes('"ready"'));
+  send(fifo, { cmd: "start", threadId: "th-1" });
+  await waitFor(async () => (await logText()).includes('"sess-eager"'));
+  send(fifo, { cmd: "set_permission_mode", threadId: "th-1", mode: "plan" });
+  send(fifo, { cmd: "stop", threadId: "th-1" });
+  await waitFor(async () => (await logText()).includes('"stopped": true') || (await logText()).includes('"stopped":true'));
+  send(fifo, { cmd: "user", threadId: "th-1", turnId: "t1", text: "go", attachments: [] });
+  await waitFor(async () => (await logText()).includes('"completed"'));
+  const starts = (await readFile(argsFile, "utf8")).trim().split("\n");
+  expect(starts.length).toBeGreaterThanOrEqual(2);
+  expect(starts[1]).toContain("--permission-mode plan");
+  expect(starts[1]).toContain("--resume sess-eager");
+  proc.kill();
+}, 15000);
+
+test("loginShellArgv preserves empty string arguments and spaces across shells", () => {
+  const argv = loginShellArgv(["python3", "-c", "import json,sys; print(json.dumps(sys.argv[1:]))", "claude", "/tmp/my dir", "", "max", "", "/tmp/in.fifo"]);
+  const r = Bun.spawnSync(argv, { env: { ...process.env, SHELL: "/bin/sh" } });
+  expect(r.exitCode).toBe(0);
+  const lastLine = r.stdout.toString().trim().split(/\r?\n/).pop()!;
+  expect(JSON.parse(lastLine)).toEqual(["claude", "/tmp/my dir", "", "max", "", "/tmp/in.fifo"]);
+});

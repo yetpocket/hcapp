@@ -238,3 +238,46 @@ test("Needs you jump moves between blocked chat and terminal agents and switches
   expect(h.calls).toContainEqual(["pane.focus", { pane: "p1" }]);
   expect(h.sharedStore.get("work.mode")).toBe("main");
 });
+
+test("keyboard tab switching automatically aligns work-mode with chat vs terminal tabs", () => {
+  const h = harness({ activeMode: "chat", chatAgents: [chatAgent()] });
+  h.view.render(h.cx);
+  h.calls.length = 0;
+
+  // Switch active tab from chat tab t2 to terminal tab t1 (e.g. via Cmd+1 / tab.prev).
+  h.spaces[0].tabs[0].active = true;
+  h.spaces[0].tabs[1].active = false;
+  h.view.render(h.cx);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
+  expect(h.sharedStore.get("work.mode")).toBe("main");
+
+  // Switch back to chat tab t2.
+  h.calls.length = 0;
+  h.layout.children[1].active = "main";
+  h.spaces[0].tabs[0].active = false;
+  h.spaces[0].tabs[1].active = true;
+  h.view.render(h.cx);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+  expect(h.sharedStore.get("work.mode")).toBe("chat");
+});
+
+test("a chat tab with a live runner pane keeps the provider icon and thread title instead of python/herdr chat", () => {
+  const h = harness({
+    spaces: [{
+      id: "s1", name: "hcapp", folder: "/repo", machine: null, active: true,
+      tabs: [{ id: "t2", name: "2", named: false, settled: false, active: true }],
+    }],
+    panes: [{
+      pane: "p2", tab: "t2", terminal: "t3f", title: "herdr chat hcapp",
+      program: { key: "python", name: "Python", icon: "icons/python.svg", tint: true, agent: false },
+    }],
+    chatAgents: [chatAgent({ title: "Fix auth", terminal: "t3f" })],
+  });
+  const tree = h.view.render(h.cx);
+  const tab = findById(tree, "tab-t2");
+  expect(textOf(tab)).toContain("Fix auth");
+  expect(textOf(tab)).not.toContain("herdr chat");
+  let claudeIcon: any = null;
+  walk(tab, el => { if (!claudeIcon && STATES.get(el)!.calls?.["ctor:image"]?.[0] === "icons/claude.svg") claudeIcon = el; });
+  expect(claudeIcon).toBeDefined();
+});

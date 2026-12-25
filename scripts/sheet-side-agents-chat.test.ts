@@ -40,9 +40,10 @@ function findById(node: unknown, id: string): any {
   return found;
 }
 
-function harness({ chatAgents = [] as any[], terminalAgents = [] as any[] } = {}) {
+function harness({ chatAgents = [] as any[], terminalAgents = [] as any[], allTerminals = [] as any[] } = {}) {
   const calls: unknown[][] = [];
   const overlays: unknown[] = [];
+  const agentOrders: string[][] = [];
   const sharedStore = new Map<string, unknown>([["chat.agents", chatAgents]]);
   const storage = new Map<string, string>();
   const spaces = [{
@@ -56,7 +57,7 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[] } = {}
   const values = {
     div: element, svg: element, image: element, h_flex: element, v_flex: element,
     agents: () => terminalAgents,
-    terminals: () => [],
+    terminals: () => allTerminals,
     panes: () => panes,
     focused: () => ({ pane: "p1", terminal: "term1" }),
     spaces: () => spaces,
@@ -66,7 +67,7 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[] } = {}
     run: (...args: unknown[]) => calls.push(args),
     shared: (k: string) => sharedStore.get(k) ?? null,
     setShared: (k: string, v: unknown) => sharedStore.set(k, v),
-    setAgentOrder: () => {},
+    setAgentOrder: (order: string[]) => agentOrders.push(order),
     window: () => ({ visible: true }),
     layoutOptions: () => ({}),
     openOverlay: (opts: unknown) => overlays.push(opts),
@@ -84,7 +85,7 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[] } = {}
   };
   const AgentList = new Function(...Object.keys(values), `${source}\nreturn AgentList;`)(...Object.values(values));
   const list = new AgentList({ timer: { every() {}, after() {} }, spawn() {}, notify() {} }, false);
-  return { list, calls, sharedStore, overlays };
+  return { list, calls, sharedStore, overlays, agentOrders };
 }
 
 const theme = new Proxy({}, { get: () => "#ffffff" });
@@ -233,4 +234,17 @@ test("a chat runner terminal is shown once as its chat row and can open its term
   expect(h.calls).toContainEqual(["space.select", { id: "s1" }]);
   expect(h.calls).toContainEqual(["tab.select", { id: "t2" }]);
   expect(h.calls).toContainEqual(["agent.focus", { terminal: "term1" }]);
+});
+
+test("sub-agents spawned by a chat terminal nest under its row and setAgentOrder uses the hc terminal address", () => {
+  const h = harness({
+    chatAgents: [chatAgent({ terminal: "t3f" })],
+    allTerminals: [
+      { address: "t3f", state: "live", status: "working", labels: { "herdr.chat": "1" } },
+      { address: "t3f-child", parent: "t3f", name: "worker", state: "live", status: "working", program: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false } },
+    ],
+  });
+  const { main } = h.list.splitRows(theme, false, null, 268);
+  expect(findById(main, "helper-chat:thread1-t3f-child")).not.toBeNull();
+  expect(h.agentOrders.at(-1)).toEqual(["t3f"]);
 });

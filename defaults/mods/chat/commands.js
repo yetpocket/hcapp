@@ -227,8 +227,8 @@ export function computeContextMeter(usage, model, { configuredMaxContext = null 
   const configured = Number(configuredMaxContext ?? 0);
   const recorded = Number(usage.maxContextTokens ?? 0);
   let max = (Number.isFinite(explicit) && explicit > 0 ? explicit : 0)
-    || (Number.isFinite(configured) && configured > 0 ? configured : 0)
     || (Number.isFinite(recorded) && recorded > 0 ? recorded : 0)
+    || (Number.isFinite(configured) && configured > 0 ? configured : 0)
     || estimateContextLimit(model);
   // If actual token usage exceeds an inferred default window (e.g. a gateway
   // model running with 1M context), never clamp to a falsely small 128K/200K cap.

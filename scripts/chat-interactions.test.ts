@@ -130,6 +130,8 @@ function harness(options: {
   let fifoFailure: ((path: string, command: any) => { code: number; stdout: string; stderr: string } | null) | null = null;
   let notifyCount = 0;
 
+  let hcSeq = 0;
+  let hcOverride: ((args: string[]) => any) | null = null;
   const values: Record<string, any> = {
     View: class {},
     div: element, svg: element, image: element, h_flex: element, v_flex: element,
@@ -143,7 +145,42 @@ function harness(options: {
     spaces: () => state.spaces,
     panes: () => state.panes,
     terminals: () => state.terminals,
-    hc: async (args: string[]) => { hcCalls.push(args); return { code: 0, stdout: "", stderr: "" }; },
+    hc: async (args: string[]) => {
+      hcCalls.push(args);
+      const forced = hcOverride?.(args);
+      if (forced != null) return forced;
+      if (args[0] === "run") {
+        const onIdx = args.indexOf("--on");
+        const machine = onIdx >= 0 ? args[onIdx + 1] : null;
+        const labels: Record<string, string> = {};
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === "--label" && args[i + 1]) {
+            const eq = args[i + 1].indexOf("=");
+            if (eq > 0) labels[args[i + 1].slice(0, eq)] = args[i + 1].slice(eq + 1);
+          }
+        }
+        const address = `${machine ? `${machine}/` : ""}hc-t${++hcSeq}`;
+        state.terminals.push({ address, state: "live", labels });
+        return { code: 0, stdout: JSON.stringify({ address }), stderr: "" };
+      }
+      if (args[0] === "label" && args[1]) {
+        const term = state.terminals.find((t: any) => t.address === args[1]);
+        if (term) {
+          term.labels = term.labels ?? {};
+          for (const kv of args.slice(2)) {
+            const eq = kv.indexOf("=");
+            if (eq > 0) term.labels[kv.slice(0, eq)] = kv.slice(eq + 1);
+          }
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "kill" && args[1]) {
+        const term = state.terminals.find((t: any) => t.address === args[1]);
+        if (term) term.state = "finished";
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
     agents: () => options.terminalAgents ?? [],
     focused: () => state.focused,
     home: () => homeDir,
@@ -238,7 +275,7 @@ function harness(options: {
     notify: (n: any) => notifications.push(n),
   };
 
-  const providers = new Function(`${sources.providers}\nreturn { DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath, parseCodexToml, buildCatalog, findModelInfo, createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError, computeDiffSummary, estimateContextLimit, claudeRetryInfo, formatRetryStatus };`)();
+  const providers = new Function(`${sources.providers}\nreturn { DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath, parseCodexToml, buildCatalog, findModelInfo, usageContextTokens, extractClaudeModelContextWindow, createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError, computeDiffSummary, estimateContextLimit, claudeRetryInfo, formatRetryStatus };`)();
   const commands = new Function("estimateContextLimit", `${sources.commands}\nreturn { BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems, buildPromptHistoryStep, findTimelineMatches, proposedPlanTitle, collapsedPlanPreview, formatTokenCount, computeContextMeter };`)(providers.estimateContextLimit);
   const scroll = new Function(`${sources.scroll}\nreturn { timelineScrollStep };`)();
   const minimap = new Function(`${sources.minimap}\nreturn { TIMELINE_MINIMAP_MIN_ITEMS, deriveMinimapItems, buildMinimapMarks, minimapBarWidth, estimateCurrentMinimapIndex, minimapPreviewOffsetPx };`)();
@@ -249,7 +286,7 @@ function harness(options: {
     setItem: (k: string, v: string) => { storageData.set(k, v); },
     removeItem: (k: string) => { storageData.delete(k); },
   });
-  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, encodeFifoCommand, encodeUtf8Hex, utf8ByteLength, TAIL_SCRIPT, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, shellQuote };`)();
+  const bridge = new Function(`${sources.bridge}\nreturn { BRIDGE_SCRIPT, FIFO_WRITE_SCRIPT, bridgeArgv, bridgeArgs, loginShellArgv, encodeFifoCommand, encodeUtf8Hex, utf8ByteLength, TAIL_SCRIPT, REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS, remotePaths, remoteLaunchCommand, shellQuote };`)();
   const session = new Function("exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary", `${sources.session}\nreturn { buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted, recordFolderTrusted, promptDecision, answersForPrompt, CLAUDE_TRUST_REMOTE_SCRIPT, CODEX_TRUST_REMOTE_SCRIPT };`)(values.exec, values.readTextFile, values.writeTextFile, bridge.FIFO_WRITE_SCRIPT, bridge.encodeFifoCommand, providers.computeDiffSummary);
 
   const mainValues = {
@@ -301,6 +338,7 @@ function harness(options: {
     streamStops, tasks, errors, streams, stream, pushStreamEvent, pushBridge, pushCommand,
     runAfterTimers, runEveryTimers, tick, settle, cxNotify: () => notifyCount,
     failFifo(fn: typeof fifoFailure) { fifoFailure = fn; },
+    overrideHc(fn: typeof hcOverride) { hcOverride = fn; },
     render: () => chat.render(cx),
     get lastStream() { return [...streams.values()].at(-1); },
   };
@@ -534,14 +572,14 @@ test("a cleaned-up FIFO ends the session without a Python traceback and the next
   expect(lastAssistant.error).toBe("Failed to start claude: not found");
   expect(lastAssistant.error).not.toContain("Traceback");
   expect(h.chat.sessions.size).toBe(0);
-  // The next send starts a brand new bridge session.
+  // The next send reuses the runner and starts a brand new provider session.
   h.failFifo(() => null);
   h.chat.draft = "Again";
   h.chat.input.set_value("Again");
   h.chat.sendCurrent(h.cx);
   await h.tick();
   expect(h.chat.sessions.size).toBe(1);
-  expect(h.streams.size).toBe(2);
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "user", text: "Again" });
 });
 
 test("an untrusted folder blocks on the trust prompt, records trust, and then sends the pending prompt", async () => {
@@ -592,7 +630,7 @@ test("stopping a running turn sends interrupt and Esc stops a stuck turn", async
   expect(h.chat.isThreadRunning(thread)).toBe(true);
   h.chat.stopThread(thread.id, h.cx);
   await h.tick();
-  expect(h.fifoWrites.at(-1)?.command).toEqual({ cmd: "interrupt" });
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "interrupt", threadId: thread.id });
   // While stopping, a second stop does not send another interrupt.
   h.chat.stopThread(thread.id, h.cx);
   await h.tick();
@@ -700,27 +738,24 @@ test("changing model or permission restarts an idle Claude session so the next t
   const thread = h.chat.threads[0];
   expect(h.chat.sessions.size).toBe(1);
 
-  // Claude takes effort at launch: an idle change stops the old bridge.
+  // Claude takes effort at launch: an idle change stops the old bridge inside the hc runner.
   h.chat.selectModel("claude", thread.model, "max", h.cx);
   await h.tick();
   expect(thread.effort).toBe("max");
   expect(h.chat.sessions.size).toBe(0);
-  expect(h.streamStops).toContain(s.id);
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "stop", threadId: thread.id });
 
   h.chat.draft = "Next";
   h.chat.input.set_value("Next");
   h.chat.sendCurrent(h.cx);
   await h.tick();
-  const nextStream = h.lastStream!;
-  expect(nextStream.args).toContain("max");
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "user", text: "Next", effort: "max", threadId: thread.id });
 
   // A running Claude session receives permission changes via set_permission_mode.
-  h.pushBridge(nextStream, { t: "ready", fifo: "/tmp/fifo2" });
-  await h.tick();
-  h.pushBridge(nextStream, { t: "turn", status: "started" });
+  h.pushBridge(s, { t: "turn", status: "started", threadId: thread.id });
   h.chat.selectPermissionMode("plan", h.cx);
   await h.tick();
-  expect(h.fifoWrites.at(-1)?.command).toEqual({ cmd: "set_permission_mode", mode: "plan" });
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "set_permission_mode", mode: "plan", threadId: thread.id });
 });
 
 
@@ -866,79 +901,70 @@ function remoteLaunchHarness(execOverride?: (cmd: string, args: string[], opts: 
   return Object.assign(h, { pushLog, pushLine });
 }
 
-test("remote chat sessions run in tmux and follow the log through long-poll exec calls", async () => {
+test("remote chat sessions run inside hc terminals on the remote machine and follow the log through long-poll exec calls", async () => {
   const h = remoteLaunchHarness();
   h.pushCommand("launch");
   await h.settle();
 
-  // The bridge was copied to the remote machine and started under tmux.
+  // The runner script was copied to the remote machine and launched via `hc run --on devbox` (never tmux or local bridge).
   expect(h.execCalls.some(([cmd, args, opts]) => cmd === "python3" && (args as string[])[0] === "-c" && (args as string[])[1] === REMOTE_APPEND_SCRIPT && (opts as any).on === "devbox")).toBe(true);
-  const launched = h.execCalls.find(([cmd, args]) => cmd === "tmux" && (args as string[])[0] === "new-session");
-  expect(launched).toBeDefined();
-  const tmuxArgs = launched![1] as string[];
-  expect(tmuxArgs.slice(0, 3)).toEqual(["new-session", "-d", "-s"]);
-  expect(tmuxArgs[3]).toMatch(/^herdr-chat-/);
-  const launchCmd = tmuxArgs[4];
-  expect(launchCmd).toContain("run.sh");
-  expect(launchCmd).toContain("bridge.py");
+  expect(h.execCalls.some(([cmd]) => cmd === "tmux")).toBe(false);
+  const hcRun = h.hcCalls.find(a => a[0] === "run" && a.includes("--on") && a.includes("devbox"));
+  expect(hcRun).toBeDefined();
+  expect(hcRun).toContain("--bg");
+  expect(hcRun).toContain("--keep");
+  expect(hcRun).toContain("herdr.chat=1");
 
-  // `hc exec` buffers output, so the mod long-polls the log file instead of streaming `tail -f`.
+  // `hc exec` buffers output, so the mod long-polls the runner's events.log file.
   const waitCalls = () => h.execCalls.filter(([cmd, args]) => cmd === "python3" && (args as string[])[1] === REMOTE_WAIT_SCRIPT);
   expect(waitCalls().length).toBeGreaterThanOrEqual(1);
   const firstWait = waitCalls()[0];
-  expect((firstWait[1] as string[])[2]).toMatch(/^\/tmp\/herdr-chat-.*\/out\.log$/);
+  expect((firstWait[1] as string[])[2]).toMatch(/^\/tmp\/herdr-chat-.*\/events\.log$/);
   expect((firstWait[1] as string[])[3]).toBe("0");
   expect((firstWait[2] as any).on).toBe("devbox");
   const logPath = (firstWait[1] as string[])[2];
+  const thread = h.chat.threads[0];
+  expect(thread.chatTerminal).toBe("devbox/hc-t1");
 
   // Two lines returned in one chunk are both processed, and the next offset advances by UTF-8 bytes.
   const readyLine = JSON.stringify({ t: "ready", fifo: "/tmp/herdr-chat-remote/in.fifo" });
-  const startedLine = JSON.stringify({ t: "turn", status: "started" });
+  const startedLine = JSON.stringify({ t: "turn", status: "started", threadId: thread.id });
   h.pushLog([readyLine, startedLine]);
   await h.settle();
-  expect(h.fifoWrites.at(-1)).toMatchObject({ path: "/tmp/herdr-chat-remote/in.fifo", command: { cmd: "user", text: "Review the MR" } });
+  expect(h.fifoWrites.at(-1)).toMatchObject({ path: "/tmp/herdr-chat-remote/in.fifo", command: { cmd: "user", text: "Review the MR", threadId: thread.id } });
   const afterTwo = waitCalls().at(-1)!;
   expect((afterTwo[1] as string[])[2]).toBe(logPath);
   expect((afterTwo[1] as string[])[3]).toBe(String(Buffer.byteLength(`${readyLine}\n${startedLine}\n`, "utf8")));
 
   // Multibyte reply text advances the byte offset exactly.
-  const replyLine = JSON.stringify({ ...claudeAssistant("Remote reply 你好"), turnId: h.fifoWrites.at(-1)!.command.turnId });
-  const doneLine = JSON.stringify({ t: "turn", status: "completed", turnId: h.fifoWrites.at(-1)!.command.turnId });
+  const replyLine = JSON.stringify({ ...claudeAssistant("Remote reply 你好"), turnId: h.fifoWrites.at(-1)!.command.turnId, threadId: thread.id });
+  const doneLine = JSON.stringify({ t: "turn", status: "completed", turnId: h.fifoWrites.at(-1)!.command.turnId, threadId: thread.id });
   h.pushLog([replyLine, doneLine]);
   await h.settle();
-  const thread = h.chat.threads[0];
   expect(thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "Remote reply 你好", streaming: false });
   const afterReply = waitCalls().at(-1)!;
   expect((afterReply[1] as string[])[3]).toBe(String(Buffer.byteLength(`${readyLine}\n${startedLine}\n${replyLine}\n${doneLine}\n`, "utf8")));
 
-  // Bridge exit ends the session and tears down the tmux session.
-  h.pushLine({ t: "exit", code: 0, stderr: "" });
+  // Closing the chat agent kills its detached remote hc runner terminal.
+  h.sharedStore.set("chat.closeAgent", { threadId: thread.id, tabId: "t2", spaceId: "s1", at: 2 });
+  h.pushCommand("closeAgent");
   await h.settle();
   expect(h.chat.sessions.size).toBe(0);
-  expect(h.execCalls.some(([cmd, args, opts]) => cmd === "tmux" && (args as string[])[0] === "kill-session" && (opts as any).on === "devbox")).toBe(true);
-  expect(h.execCalls.some(([cmd, args, opts]) => cmd === "sh" && /rm -rf '?\/tmp\/herdr-chat-/.test((args as string[])[1] ?? "") && (opts as any).on === "devbox")).toBe(true);
+  expect(h.hcCalls).toContainEqual(["kill", "devbox/hc-t1"]);
 });
 
-test("a remote machine without tmux falls back to the direct stream and reports the exec timeout clearly", async () => {
-  const h = remoteLaunchHarness((cmd, args) => {
-    if (cmd === "sh" && (args as string[]).includes("command -v tmux >/dev/null 2>&1")) return { code: 1, stdout: "", stderr: "" };
+test("a failed hc run reports the error on the turn without falling back to a direct herdr-app bridge", async () => {
+  const h = remoteLaunchHarness();
+  h.overrideHc((args) => {
+    if (args[0] === "run") return { code: 1, stdout: "", stderr: "machine devbox is unreachable" };
     return null;
   });
   h.pushCommand("launch");
   await h.settle();
-  const s = h.lastStream!;
-  expect(s.cmd).toBe("python3");
-  expect(s.opts.on).toBe("devbox");
-
-  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
-  h.pushBridge(s, { t: "turn", status: "started" });
-  await h.settle();
-  h.pushStreamEvent(s, { kind: "stderr", line: "[hc] timed out after 600000 ms: ended" });
-  h.pushStreamEvent(s, { kind: "exit", code: 124 });
-  await h.settle();
+  expect(h.streams.size).toBe(0);
   const thread = h.chat.threads[0];
-  expect(thread.messages.at(-1).error).toContain("Remote chat session timed out on devbox");
-  expect(thread.messages.at(-1).error).toContain("Install tmux");
+  expect(thread.messages.at(-1).error).toContain("machine devbox is unreachable");
+  expect(h.chat.sessions.size).toBe(0);
 });
 
 test("approving trust for a remote folder records it on the remote machine, not in a local config", async () => {
@@ -1138,4 +1164,149 @@ test("a chat launch creates a runner-backed tab, follows its log, and keeps the 
   expect(h.chat.sessions.get(thread.id).transport).toBe(h.chat.transports.get(thread.chatTerminal));
   expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "user", text: "Again", threadId: thread.id });
   expect(h.streams.size).toBe(1);
+});
+
+test("empty-prompt runner launch avoids duplicate threads, labels herdr.chat.run, and pre-warms the provider under hc", async () => {
+  const launchEmpty = { ...launch, id: "launch-empty", createTab: true, existingSpaceId: "s1", prompt: "" };
+  const h = harness({ simulateRun: true, initialShared: { "chat.launch": launchEmpty } });
+  h.pushCommand("launch");
+  // Simulate render() running mid-launch after tab.new adds the new tab.
+  await h.tick();
+  h.render();
+  await h.settle(40);
+
+  const tabId = h.chat.threads[0].tabId;
+  const tabThreads = h.chat.threads.filter((t: any) => t.tabId === tabId);
+  expect(tabThreads).toHaveLength(1);
+  const thread = tabThreads[0];
+  expect(thread.chatTerminal).toBe(`term-${tabId}`);
+  expect(h.hcCalls.some(a => a[0] === "label" && a.includes("herdr.chat=1") && a.some(s => s.startsWith("herdr.chat.run=")))).toBe(true);
+
+  const tail = h.lastStream!;
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "ready", fifo: thread.chatFifo }) });
+  await h.tick();
+  expect(h.fifoWrites.at(-1)?.command).toMatchObject({ cmd: "start", threadId: thread.id, provider: "claude" });
+  expect(h.chat.isThreadRunning(thread)).toBe(false);
+});
+
+test("reattaching a runner after app restart waits for log offset before flushing commands", async () => {
+  let resolveSize!: (v: any) => void;
+  const h = harness({
+    terminals: [{ address: "t9", state: "live", labels: { "herdr.tab": "t2", "herdr.space": "s1", "herdr.chat": "1", "herdr.chat.run": "/tmp/run-9" } }],
+    execOverride: (cmd, args) => {
+      if (cmd === "python3" && args[0] === "-c" && String(args[1]).includes("os.path.getsize")) {
+        return new Promise(res => { resolveSize = res; });
+      }
+      return null;
+    },
+  });
+  h.chat.draft = "After restart";
+  h.chat.input.set_value("After restart");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  // Discovered live herdr.chat=1 terminal from labels, did NOT launch a second hc terminal,
+  // and held the FIFO write until os.path.getsize resolved.
+  expect(h.hcCalls.some(a => a[0] === "run")).toBe(false);
+  expect(h.chat.threads[0].chatTerminal).toBe("t9");
+  expect(h.fifoWrites).toHaveLength(0);
+
+  resolveSize({ code: 0, stdout: "512\n", stderr: "" });
+  await h.settle();
+  expect(h.fifoWrites).toHaveLength(1);
+  expect(h.fifoWrites[0].command).toMatchObject({ cmd: "user", text: "After restart" });
+  expect(h.lastStream?.args).toContain("512");
+});
+
+test("a late client-stopped exit from an old bridge does not abort a replacement session", async () => {
+  const launchRunner = { ...launch, id: "launch-stop", createTab: true, existingSpaceId: "s1", prompt: "First" };
+  const h = harness({ simulateRun: true, initialShared: { "chat.launch": launchRunner } });
+  h.pushCommand("launch");
+  await h.settle(40);
+  const thread = h.chat.threads[0];
+  const tail = h.lastStream!;
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "ready", fifo: thread.chatFifo }) });
+  await h.tick();
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ ...claudeAssistant("Done 1"), threadId: thread.id }) });
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "turn", status: "completed", threadId: thread.id }) });
+  await h.tick();
+
+  // Idle effort change sends stop to old bridge; user immediately sends Next before old bridge's exit arrives.
+  h.chat.selectModel("claude", thread.model, "max", h.cx);
+  h.chat.draft = "Second";
+  h.chat.input.set_value("Second");
+  h.chat.sendCurrent(h.cx);
+  await h.tick();
+  const nextTurnId = thread.messages.at(-1).id;
+  // Old bridge's late stopped exit arrives while the new session is active.
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "exit", code: 0, stopped: true, threadId: thread.id }) });
+  await h.tick();
+  expect(h.chat.sessions.has(thread.id)).toBe(true);
+  expect(thread.messages.at(-1).error).toBeNull();
+
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ ...claudeAssistant("Done 2"), turnId: nextTurnId, threadId: thread.id }) });
+  h.pushStreamEvent(tail, { kind: "stdout", line: JSON.stringify({ t: "turn", status: "completed", turnId: nextTurnId, threadId: thread.id }) });
+  await h.tick();
+  expect(thread.messages.at(-1)).toMatchObject({ text: "Done 2", streaming: false, error: null });
+});
+
+test("context window pill shows accurate per-request percentage, survives zero-usage errors, and resets on /clear", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch } });
+  h.pushCommand("launch");
+  await h.tick();
+  const thread = h.chat.threads[0];
+  const s = h.lastStream!;
+  h.pushBridge(s, { t: "ready", fifo: "/tmp/fifo" });
+  await h.tick();
+  const turnId = thread.messages.at(-1).id;
+  h.pushBridge(s, { t: "agent", turnId, threadId: thread.id, msg: { type: "system", subtype: "init", model: "cjadk/deepseek-v4.1-flash-1214" } });
+  h.pushBridge(s, {
+    t: "agent", turnId, threadId: thread.id,
+    msg: {
+      type: "assistant", parent_tool_use_id: null,
+      message: {
+        id: "m1", model: "deepseek-v4-1-flash-1214-261214",
+        content: [{ type: "text", text: "Answer" }],
+        usage: { input_tokens: 1000, cache_read_input_tokens: 467000, cache_creation_input_tokens: 0, output_tokens: 50 },
+      },
+    },
+  });
+  h.pushBridge(s, {
+    t: "agent", turnId, threadId: thread.id,
+    msg: {
+      type: "result", subtype: "success", num_turns: 20,
+      usage: { input_tokens: 90000, cache_read_input_tokens: 15000000, cache_creation_input_tokens: 0, output_tokens: 4000 },
+      modelUsage: { "cjadk/deepseek-v4.1-flash-1214": { contextWindow: 936000, inputTokens: 90000, cacheReadInputTokens: 15000000 } },
+      result: "Answer",
+    },
+  });
+  h.pushBridge(s, { t: "turn", status: "completed", turnId, threadId: thread.id });
+  await h.tick();
+
+  let tree = h.render();
+  const pill = findById(tree, "chat-context-pill");
+  expect(pill).not.toBeNull();
+  expect(textOf(pill)).toContain("50%");
+
+  // /clear resets context meter and todos.
+  h.chat.runBuiltinCommand("clear", h.cx);
+  tree = h.render();
+  expect(findById(tree, "chat-context-pill")).toBeNull();
+  expect(thread.usage).toBeNull();
+  expect(thread.todos).toEqual([]);
+});
+
+test("pinning a chat agent syncs herdr.pinned to its hc terminal", async () => {
+  const h = harness({ initialShared: { "chat.launch": launch } });
+  h.pushCommand("launch");
+  await h.tick();
+  const thread = h.chat.threads[0];
+  expect(thread.chatTerminal).toBe("hc-t1");
+  h.sharedStore.set("chat.pinAgent", { threadId: thread.id, pinned: true });
+  h.pushCommand("pinAgent");
+  await h.tick();
+  expect(h.hcCalls).toContainEqual(["label", "hc-t1", "herdr.pinned=1"]);
+  h.sharedStore.set("chat.pinAgent", { threadId: thread.id, pinned: false });
+  h.pushCommand("pinAgent");
+  await h.tick();
+  expect(h.hcCalls).toContainEqual(["label", "hc-t1", "herdr.pinned="]);
 });

@@ -321,6 +321,7 @@ export default class Tabs extends View {
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
       ? Math.max(0, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 0;
+    const prevSelected = this.selected;
     if (selected !== this.selected || active !== this.selectedIndex) {
       this.selected = selected;
       this.selectedIndex = active;
@@ -342,6 +343,17 @@ export default class Tabs extends View {
     const workModeNode = findNode(root, "work-mode");
     const hasWorkMode = Boolean(workModeNode) && !hasExt;
     const workMode = hasExt ? "external-preview" : (workModeNode?.active ?? "main");
+    if (!hasExt && hasWorkMode && prevSelected !== undefined && selected && selected !== prevSelected) {
+      const selectedHasChat = chatByTab.has(selected) || allPanes.some(p => p.tab === selected && p.labels?.["herdr.chat"] === "1");
+      if (selectedHasChat && workMode !== "chat") {
+        run("layout.select", { stack: "work-mode", child: "chat" });
+        setShared("work.mode", "chat");
+        run("chat.focus");
+      } else if (!selectedHasChat && workMode === "chat") {
+        run("layout.select", { stack: "work-mode", child: "main" });
+        setShared("work.mode", "main");
+      }
+    }
     const inChat = hasWorkMode && workMode === "chat";
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
     const needsYou = liveNeedsYou();
@@ -388,9 +400,10 @@ export default class Tabs extends View {
     const item = (c, i) => {
       const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
       const chatAgent = chatByTab.get(c.id);
-      const program = lead?.program ?? chatAgent?.program;
-      const name = chatAgent && !lead
-        ? (c.named && c.name ? c.name : chatAgent.title || "Chat")
+      const leadProgram = lead?.program && !lead.program.shell && lead.program.key !== "python" ? lead.program : null;
+      const program = leadProgram ?? chatAgent?.program ?? lead?.program;
+      const name = chatAgent
+        ? (c.named && c.name ? c.name : chatAgent.title || label(c, lead))
         : label(c, lead);
       const isActive = c.active && !hasExt;
       const programSheet = isActive && sheetColor;
