@@ -24,6 +24,7 @@ const element = () => new Element();
 const commands: unknown[][] = [];
 let testSpaces: any[] = [];
 let closed = 0;
+let testWorkMode = "chat";
 const sharedData = new Map<string, unknown>();
 const values: Record<string, any> = {
   View: class {}, div: element, svg: element, v_flex: element, h_flex: element,
@@ -32,7 +33,18 @@ const values: Record<string, any> = {
   settings: () => ({ zoom: 1.2 }), props: () => ({}),
   shared: (k: string) => sharedData.has(k) ? sharedData.get(k) : null,
   setShared: (k: string, v: unknown) => { sharedData.set(k, v); },
-  closeOverlay() { closed++; }, openOverlay() {}, run(...args: unknown[]) { commands.push(args); }, hc() {},
+  layout: () => ({ id: "root", children: [{ id: "work-mode", active: testWorkMode }] }),
+  closeOverlay() { closed++; }, openOverlay() {},
+  run(...args: unknown[]) {
+    const [name, raw] = args as [string, any];
+    if (name === "layout.select" && raw?.stack === "work-mode" && typeof raw?.child === "string") {
+      testWorkMode = raw.child;
+    } else if (typeof name === "string" && name.startsWith("chat.") && testWorkMode !== "chat") {
+      throw new Error(`unknown command "${name}": chat mod is hidden (work-mode=${testWorkMode})`);
+    }
+    commands.push(args);
+  },
+  hc() {},
 };
 const Picker = new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class Picker", "return class Picker"))(...Object.values(values));
 const cx = { notify() {}, stop_propagation() {}, timer: { after() {} }, focus_handle() {}, spawn() {} };
@@ -40,6 +52,7 @@ function picker(machines = 12) {
   testSpaces = [];
   sharedData.clear();
   closed = 0;
+  testWorkMode = "chat";
   const view = new Picker();
   view.init({}, cx);
   view.machines = Array.from({ length: machines }, (_, i) => `machine-${i}`);
@@ -341,6 +354,15 @@ test("picker ctrl+d closes a chat thread instead of only closing its tab", () =>
   expect(closed).toBe(1);
   expect(commands).toContainEqual(["chat.closeAgent"]);
   expect(commands).not.toContainEqual(["tab.close", { id: "chat-tab" }]);
+  expect(sharedData.get("chat.closeAgent")).toMatchObject({ threadId: "thread1" });
+
+  // While Terminal view is active, ctrl+d writes shared("chat.closeAgent") without calling `run("chat.closeAgent")`.
+  testWorkMode = "main";
+  commands.length = 0;
+  sharedData.delete("chat.closeAgent");
+  tree = view.render();
+  tree.calls.on_key_down[0]({ key: "d", modifiers: { control: true } }, cx);
+  expect(commands).not.toContainEqual(["chat.closeAgent"]);
   expect(sharedData.get("chat.closeAgent")).toMatchObject({ threadId: "thread1" });
 });
 

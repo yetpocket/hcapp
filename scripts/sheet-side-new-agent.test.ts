@@ -76,6 +76,7 @@ function harness({
     spawn(fn: (cx: unknown) => Promise<void>) { tasks.push(fn(cx)); },
     timer: { every() {}, after(_ms: number, fn: (cx: unknown) => void) { fn(cx); } },
   };
+  let activeWorkMode = "main"; // Matches defaults/layouts/main.json startup state.
   const values = {
     div: element, svg: element, image: element, h_flex: element, v_flex: element,
     Scrollbar: { horizontal: () => element(), vertical: () => element(), new: () => element() },
@@ -99,7 +100,15 @@ function harness({
     props: () => ({ overlay: "ov-agent", dialog: "new-agent", ...options }),
     readTextFile: async (path: string) => path.endsWith("settings.json") && path.includes(".claude") ? claudeSettings : null,
     recentSpaces: () => [],
-    run: (...args: unknown[]) => calls.push(args),
+    run: (...args: unknown[]) => {
+      const [name, raw] = args as [string, any];
+      if (name === "layout.select" && raw?.stack === "work-mode" && typeof raw?.child === "string") {
+        activeWorkMode = raw.child;
+      } else if (typeof name === "string" && name.startsWith("chat.") && activeWorkMode !== "chat") {
+        throw new Error(`unknown command "${name}": chat mod is hidden (work-mode=${activeWorkMode})`);
+      }
+      calls.push(args);
+    },
     settings: () => ({}),
     shared: (k: string) => sharedStore.has(k) ? sharedStore.get(k) : null,
     setShared: (k: string, v: unknown) => { sharedStore.set(k, v); },

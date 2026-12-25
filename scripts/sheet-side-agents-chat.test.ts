@@ -55,6 +55,7 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[], allTe
     ],
   }];
   const panes = [{ pane: "p1", tab: "t1", cwd: "/repo", terminal: "term1", program: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, agent: true }, focused: true }];
+  let activeWorkMode = workMode ?? "chat";
   const values = {
     div: element, svg: element, image: element, h_flex: element, v_flex: element,
     agents: () => terminalAgents,
@@ -65,12 +66,20 @@ function harness({ chatAgents = [] as any[], terminalAgents = [] as any[], allTe
     machines: () => [{ name: null, layout: "ready" }],
     home: () => "/Users/dev",
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
-    run: (...args: unknown[]) => calls.push(args),
+    run: (...args: unknown[]) => {
+      const [name, raw] = args as [string, any];
+      if (name === "layout.select" && raw?.stack === "work-mode" && typeof raw?.child === "string") {
+        activeWorkMode = raw.child;
+      } else if (typeof name === "string" && name.startsWith("chat.") && activeWorkMode !== "chat") {
+        throw new Error(`unknown command "${name}": chat mod is hidden (work-mode=${activeWorkMode})`);
+      }
+      calls.push(args);
+    },
     shared: (k: string) => sharedStore.get(k) ?? null,
     setShared: (k: string, v: unknown) => sharedStore.set(k, v),
     setAgentOrder: (order: string[]) => agentOrders.push(order),
     window: () => ({ visible: true }),
-    layout: () => ({ id: "root", children: [{ id: "work-mode", active: workMode ?? "chat" }] }),
+    layout: () => ({ id: "root", children: [{ id: "work-mode", active: activeWorkMode }] }),
     layoutOptions: () => ({}),
     openOverlay: (opts: unknown) => overlays.push(opts),
     EXTERNAL_AGENT_KEY: "external.preview",

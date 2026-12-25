@@ -34,13 +34,23 @@ function textOf(node: unknown): string {
   return nodes.map(textOf).join("\u0000");
 }
 
-function harness({ bindings = [] as { keys: string; action: string }[], tab = "pane", target = { pane: "p1", terminal: "t1", id: "s1", space: "s1" }, pinned = false, chatAgents = [] as any[] } = {}) {
+function harness({ bindings = [] as { keys: string; action: string }[], tab = "pane", target = { pane: "p1", terminal: "t1", id: "s1", space: "s1" }, pinned = false, chatAgents = [] as any[], workMode = "chat" } = {}) {
   const calls: unknown[][] = [];
   const overlays: unknown[] = [];
-  const sharedStore = new Map<string, unknown>([["chat.agents", chatAgents]]);
+  const sharedStore = new Map<string, unknown>([["chat.agents", chatAgents], ["work.mode", workMode]]);
+  let activeWorkMode = workMode;
   const values = {
     View: class {}, div: element, svg: element, v_flex: element, h_flex: element,
-    run: (...args: unknown[]) => calls.push(args), props: () => ({ tab, target, overlay: "o1" }),
+    run: (...args: unknown[]) => {
+      const [name, raw] = args as [string, any];
+      if (name === "layout.select" && raw?.stack === "work-mode" && typeof raw?.child === "string") {
+        activeWorkMode = raw.child;
+      } else if (typeof name === "string" && name.startsWith("chat.") && activeWorkMode !== "chat") {
+        throw new Error(`unknown command "${name}": chat mod is hidden (work-mode=${activeWorkMode})`);
+      }
+      calls.push(args);
+    },
+    props: () => ({ tab, target, overlay: "o1" }),
     closeOverlay() {}, openOverlay: (...args: unknown[]) => overlays.push(args),
     theme: () => ({ selected: "selected", hover: "hover", popover: "popover", foreground: "fg", muted: "muted", dim: "dim", border: "border" }),
     keys: () => bindings.map((b) => ({ section: "global", ...b })), window: () => ({ platform: "linux" }),
@@ -48,6 +58,7 @@ function harness({ bindings = [] as { keys: string; action: string }[], tab = "p
     exec: async () => ({ code: 128, stdout: "", stderr: "" }), place: () => null,
     shared: (k: string) => sharedStore.has(k) ? sharedStore.get(k) : null,
     setShared: (k: string, v: unknown) => { sharedStore.set(k, v); },
+    layout: () => ({ id: "root", children: [{ id: "work-mode", active: activeWorkMode }] }),
   };
   const Menu = new Function(...Object.keys(values), `${source}\nreturn Menu;`)(...Object.values(values));
   const menu = new Menu();
@@ -112,4 +123,15 @@ test("a chat agent's menu toggles its pin through the chat mod", () => {
   expect(textOf(pinned.menu.render())).toContain("Unpin");
   pinned.menu.choose(0, { notify() {} });
   expect(pinned.sharedStore.get("chat.pinAgent")).toEqual({ threadId: "thread1", pinned: false });
+
+  // While Terminal view is active, pinning writes shared("chat.pinAgent") without issuing `run("chat.pinAgent")`.
+  const hidden = harness({
+    tab: "agent",
+    target: { chat: true, threadId: "thread1", address: "chat:thread1" },
+    chatAgents: [agent],
+    workMode: "main",
+  });
+  hidden.menu.choose(0, { notify() {} });
+  expect(hidden.calls).toEqual([]);
+  expect(hidden.sharedStore.get("chat.pinAgent")).toEqual({ threadId: "thread1", pinned: true });
 });

@@ -80,7 +80,15 @@ function harness(options: { activeMode?: string; spaces?: any[]; terminalAgents?
     terminals: () => [],
     focused: () => ({ pane: "p1", terminal: "term1" }),
     checking: () => false,
-    run: (...args: unknown[]) => calls.push(args),
+    run: (...args: unknown[]) => {
+      const [name, raw] = args as [string, any];
+      if (name === "layout.select" && raw?.stack === "work-mode" && typeof raw?.child === "string") {
+        layout.children[1].active = raw.child;
+      } else if (typeof name === "string" && name.startsWith("chat.") && layout.children[1].active !== "chat") {
+        throw new Error(`unknown command "${name}": chat mod is hidden (work-mode=${layout.children[1].active})`);
+      }
+      calls.push(args);
+    },
     openOverlay: (o: unknown) => overlays.push(o),
     theme: () => new Proxy({}, { get: () => "#808080" }),
     window: () => ({ platform: "macos", titlebar: "none", buttons: true, maximized: false, fullscreen: false }),
