@@ -189,7 +189,6 @@ test("starting in an existing space opens tab.new and records the recent setup",
   const h = harness({
     spaces: [{ id: "s1", name: "herdr-app", folder: "/Users/dev/codes/herdr-app", machine: null, active: true, tabs: [] }],
     claudeSettings: JSON.stringify({ model: "cjadk/gemini-4-neon", modelPicker: { options: [{ model: "cjadk/gemini-4-neon", label: "cjadk/gemini 4 neon" }] } }),
-    initialShared: { "new-agent.ui-mode": "terminal" },
   });
   await h.settled();
   h.dialog.prompt = "Fix sidebar spacing";
@@ -199,15 +198,19 @@ test("starting in an existing space opens tab.new and records the recent setup",
   await h.settled();
 
   expect(h.closed).toEqual(["ov-agent"]);
-  expect(h.calls).toEqual([[
-    "tab.new",
-    {
-      space: "s1",
-      folder: "/Users/dev/codes/herdr-app",
-      argv: ["claude", "--model", "cjadk/gemini-4-neon", "--dangerously-skip-permissions"],
-      task: "Fix sidebar spacing",
-    },
-  ]]);
+  expect(h.calls).toEqual([
+    [
+      "tab.new",
+      {
+        space: "s1",
+        folder: "/Users/dev/codes/herdr-app",
+        argv: ["claude", "--model", "cjadk/gemini-4-neon", "--dangerously-skip-permissions"],
+        task: "Fix sidebar spacing",
+      },
+    ],
+    ["layout.select", { stack: "work-mode", child: "chat" }],
+    ["chat.focus"],
+  ]);
   const saved = JSON.parse(h.storage.get("new-agent.recents") ?? "[]");
   expect(saved.length).toBe(1);
   expect(saved[0].cwd).toBe("/Users/dev/codes/herdr-app");
@@ -218,7 +221,6 @@ test("starting on remote devbox in a new folder calls space.new and resolves rem
   const h = harness({
     options: { machine: "devbox" },
     machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
-    initialShared: { "new-agent.ui-mode": "terminal" },
     execImpl: async (_cmd, _args, opts) => {
       expect(opts?.on).toBe("devbox");
       return { code: 0, stdout: "/home/tiger\0exact\0/home/tiger\0codes\0", stderr: "" };
@@ -231,15 +233,19 @@ test("starting on remote devbox in a new folder calls space.new and resolves rem
   h.dialog.start(h.cx);
   await h.settled();
 
-  expect(h.calls).toEqual([[
-    "space.new",
-    {
-      machine: "devbox",
-      folder: "/data00/codes/hctui",
-      argv: ["claude"],
-      task: "Review PR",
-    },
-  ]]);
+  expect(h.calls).toEqual([
+    [
+      "space.new",
+      {
+        machine: "devbox",
+        folder: "/data00/codes/hctui",
+        argv: ["claude"],
+        task: "Review PR",
+      },
+    ],
+    ["layout.select", { stack: "work-mode", child: "chat" }],
+    ["chat.focus"],
+  ]);
 });
 
 test("reopening NewAgentDialog restores the last selected permission mode", async () => {
@@ -469,7 +475,6 @@ test("changing mode while a remote launch is pending records the mode that was l
   const h = harness({
     options: { machine: "devbox" },
     machines: [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }],
-    initialShared: { "new-agent.ui-mode": "terminal" },
     execImpl: async (_cmd, args, _opts) => {
       if (args[2] === "dirs") return { code: 0, stdout: "/home/tiger\0exact\0/home/tiger\0codes\0", stderr: "" };
       printfCalls++;
@@ -488,28 +493,35 @@ test("changing mode while a remote launch is pending records the mode that was l
   release();
   await h.settled();
 
-  expect(h.calls).toEqual([[
-    "space.new",
-    { machine: "devbox", folder: "/home/tiger/codes", argv: ["claude", "--permission-mode", "plan"] },
-  ]]);
+  expect(h.calls).toEqual([
+    [
+      "space.new",
+      { machine: "devbox", folder: "/home/tiger/codes", argv: ["claude", "--permission-mode", "plan"] },
+    ],
+    ["layout.select", { stack: "work-mode", child: "chat" }],
+    ["chat.focus"],
+  ]);
   const saved = JSON.parse(h.storage.get("new-agent.recents") ?? "[]");
   expect(saved[0].mode).toBe("plan");
 });
 
 
-test("chat mode is the default and launches a structured chat thread", async () => {
+test("new agent opens Claude/Codex in Chat view by default without a dialog Chat/Terminal toggle", async () => {
+  const theme = new Proxy({}, { get: () => "#ffffff" });
   const h = harness({
     spaces: [{ id: "s1", name: "herdr-app", folder: "/Users/dev/codes/herdr-app", machine: null, active: true, tabs: [] }],
   });
   await h.settled();
-  expect(h.dialog.uiMode).toBe("chat");
+  const tree = h.dialog.render(theme);
+  expect(findById(tree, "na-ui-mode")).toBeNull();
+  expect(findById(tree, "na-ui-chat")).toBeNull();
+  expect(findById(tree, "na-ui-terminal")).toBeNull();
+
   h.dialog.prompt = "Fix spacing";
   h.dialog.attachments = ["/tmp/a.png"];
   h.dialog.start(h.cx);
   await h.settled();
   expect(h.closed).toEqual(["ov-agent"]);
-  // Chat mode launches the exact same native interactive Claude TUI in hc as Terminal mode,
-  // then selects `work-mode -> chat` and records `chat.preferNextTab`.
   expect(h.calls).toEqual([
     ["tab.new", { space: "s1", folder: "/Users/dev/codes/herdr-app", argv: ["claude"], task: "Fix spacing\n\n/tmp/a.png" }],
     ["layout.select", { stack: "work-mode", child: "chat" }],
@@ -522,18 +534,24 @@ test("chat mode is the default and launches a structured chat thread", async () 
   });
 });
 
-test("the New Agent dialog switches between Chat and Terminal modes", async () => {
-  const theme = new Proxy({}, { get: () => "#ffffff" });
-  const h = harness();
+test("non-Claude/Codex agents launch directly into Terminal view", async () => {
+  const h = harness({
+    spaces: [{ id: "s1", name: "herdr-app", folder: "/Users/dev/codes/herdr-app", machine: null, active: true, tabs: [] }],
+    agents: [
+      { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, run: ["claude"], installed: true },
+      { key: "pi", name: "Pi", icon: "icons/pi.svg", tint: true, run: ["pi"], installed: true },
+    ],
+    initialShared: { "work.mode": "chat" },
+  });
   await h.settled();
-  const tree = h.dialog.render(theme);
-  const terminalBtn = findById(tree, "na-ui-terminal");
-  expect(terminalBtn).not.toBeNull();
-  terminalBtn!.clicks[0]({}, h.cx);
-  expect(h.dialog.uiMode).toBe("terminal");
-  expect(h.sharedStore.get("new-agent.ui-mode")).toBe("terminal");
-  const tree2 = h.dialog.render(theme);
-  findById(tree2, "na-ui-chat")!.clicks[0]({}, h.cx);
-  expect(h.dialog.uiMode).toBe("chat");
-  expect(h.sharedStore.get("new-agent.ui-mode")).toBe("chat");
+  h.dialog.agentKey = "pi";
+  h.dialog.prompt = "Hello";
+  h.dialog.start(h.cx);
+  await h.settled();
+  expect(h.calls).toEqual([
+    ["tab.new", { space: "s1", folder: "/Users/dev/codes/herdr-app", argv: ["pi"], task: "Hello" }],
+    ["layout.select", { stack: "work-mode", child: "main" }],
+  ]);
+  expect(h.sharedStore.get("work.mode")).toBe("main");
+  expect(h.sharedStore.get("chat.preferNextTab")).toBeUndefined();
 });

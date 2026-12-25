@@ -189,13 +189,13 @@ the terminal surface, with Files and Changes beside the panes when open.
 agents and their helpers. Clicking `+` opens a folder picker dialog to choose
 the new space's machine and path (with directory browsing on local and remote
 machines, plus the system picker locally), and the sidebar's New Agent button
-opens the New Agent dialog (Chat or Terminal mode, Chat by default; first message, engine/model/effort, recent setups,
+opens the New Agent dialog (first message, engine/model/effort, recent setups,
 computer switcher, directory breadcrumbs/browser/recent folders, permission mode
 and optional worktree). When the model list overflows, scrolling over it
 moves only that list. Clicking the Spaces or Agents heading collapses that
 section independently to its header (so the other takes the remaining sidebar,
 or both stay collapsed).
-New Agent's Chat mode launches the exact same native interactive Claude Code or Codex TUI inside an `hc` terminal tab as Terminal mode (`tab.new` / `space.new` with the chosen engine, model, effort, permission mode and optional first message), remembers that tab's preferred view as Chat (`work.tabModes`), and switches `work-mode` to `chat`. Because every Chat agent runs as a genuine native TUI process in `hc`, `hc ls`, `hc attach`, Persona, Agents sidebar, Spaces working tabs, Tab bar, Picker, Needs you, Pin/Unpin, sub-agents and restarts all work natively with zero duplicate rows. Clicking the Chat/Terminal toggle in the tab bar switches any tab between its structured Chat view and its live interactive TUI.
+New Agent launches the native interactive Claude Code or Codex TUI inside an `hc` terminal tab (`tab.new` / `space.new` with the chosen engine, model, effort, permission mode and optional first message), opens Claude/Codex tabs in Chat view by default (`work.tabModes`, switching `work-mode` to `chat`; users can switch to Terminal view anytime from the top-right toggle), and opens other agents directly in Terminal view. Because every Chat agent runs as a genuine native TUI process in `hc`, `hc ls`, `hc attach`, Persona, Agents sidebar, Spaces working tabs, Tab bar, Picker, Needs you, Pin/Unpin, sub-agents and restarts all work natively with zero duplicate rows.
 External terminal agents found outside Herdr appear under `终端 Agent`; clicking
 an external row previews its read-only conversation in `external-preview`, and
 its × stops the CLI process directly.

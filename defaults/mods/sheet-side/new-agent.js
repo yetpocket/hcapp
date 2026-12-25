@@ -15,7 +15,6 @@ const DRAFT_KEY = "new-agent.draft";
 const LAST_MODE_KEY = "new-agent.mode";
 const LAST_MODEL_KEY = "new-agent.model";
 const LAST_EFFORT_KEY = "new-agent.effort";
-const UI_MODE_KEY = "new-agent.ui-mode";
 const MAX_RECENTS = 20;
 const MAX_RECENT_CARDS = 5;
 const RECENT_CARD_WIDTH = 172;
@@ -225,7 +224,6 @@ export class NewAgentDialog {
     this.agentKey = "";
     this.model = "";
     this.mode = this.loadLastMode();
-    this.uiMode = this.loadUiMode();
     this.effort = "";
     this._modelTouched = false;
     this._effortTouched = false;
@@ -338,17 +336,6 @@ export class NewAgentDialog {
       if (text) localStorage.setItem(DRAFT_KEY, text);
       else localStorage.removeItem(DRAFT_KEY);
     } catch {}
-  }
-
-  loadUiMode() {
-    if (checking()) return "chat";
-    const saved = shared(UI_MODE_KEY);
-    return saved === "terminal" ? "terminal" : "chat";
-  }
-
-  saveUiMode(mode) {
-    if (checking()) return;
-    setShared(UI_MODE_KEY, mode === "terminal" ? "terminal" : "chat");
   }
 
   loadLastMode() {
@@ -806,16 +793,6 @@ export class NewAgentDialog {
         if (isClaudeAgent(agent)) this.saveLastEffort(launchedEffort, on, agent.key);
         this.saveDraft("");
 
-        if (this.uiMode === "chat") {
-          const provider = isCodexAgent(agent) ? "codex" : isClaudeAgent(agent) ? "claude" : null;
-          if (!provider) {
-            this.launching = false;
-            this.error = "Chat 模式仅支持 Claude Code 或 Codex";
-            cx.notify();
-            return;
-          }
-        }
-
         const ps = panes();
         const existingSpace = !launchedWorktree && targetFolder
           ? spaces().find(s => (s.machine ?? null) === on && normalizePath(place(s, ps) || s.folder) === normalizePath(targetFolder))
@@ -824,10 +801,10 @@ export class NewAgentDialog {
         const overlay = props()?.overlay;
         if (overlay) closeOverlay(overlay);
 
-        const wantChat = this.uiMode === "chat";
+        // Claude Code and Codex open in Chat view by default (users can toggle to Terminal
+        // in the top-right tab bar anytime); other agents open directly in Terminal view.
+        const wantChat = isClaudeAgent(agent) || isCodexAgent(agent);
         if (wantChat) {
-          // Chat runs the exact same native interactive Claude/Codex TUI in hc as Terminal mode;
-          // remember this new tab prefers the Chat view and switch work-mode to chat.
           setShared("chat.preferNextTab", {
             spaceId: existingSpace?.id ?? null,
             machine: on ?? null,
@@ -1010,23 +987,10 @@ export class NewAgentDialog {
       // Header
       .child(h_flex().flex_none().px(18).pt(16).pb(10).items_center().justify_between()
         .child(div().text_size(15).font_semibold().child("新建 Agent"))
-        .child(h_flex().gap(8).items_center()
-          .child(h_flex().id("na-ui-mode").h(30).p(2).gap(2).items_center().rounded(8)
-            .bg(t.raised).border_1().border_color(t.border)
-            .children([["chat", "Chat", "mods/chat/chat.svg"], ["terminal", "Terminal", "mods/chat/terminal.svg"]].map(([id, label, icon]) => {
-              const active = this.uiMode === id;
-              return h_flex().id(`na-ui-${id}`).h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer()
-                .text_size(12)
-                .when(active, el => el.bg(t.background).font_medium().text_color(t.foreground))
-                .when(!active, el => el.text_color(t.muted).hover(s => s.text_color(t.foreground)))
-                .on_click((_e, cx) => { this.uiMode = id; this.saveUiMode(id); this.error = null; cx.notify(); })
-                .child(svg(icon).size(13))
-                .child(label);
-            })))
-          .child(h_flex().id("na-close").size(26).items_center().justify_center().rounded(6)
-            .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-            .on_click(() => closeOverlay(props()?.overlay))
-            .child(svg("mods/workspace-chrome/x.svg").size(14)))))
+        .child(h_flex().id("na-close").size(26).items_center().justify_center().rounded(6)
+          .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .on_click(() => closeOverlay(props()?.overlay))
+          .child(svg("mods/workspace-chrome/x.svg").size(14))))
       // Scrollable body
       .child(v_flex().id("na-body").flex_1().min_h(0).px(18).pb(12).gap(14)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.bodyScroll)
@@ -1288,6 +1252,6 @@ export class NewAgentDialog {
           .child(this.error || `${this.folderText || "选择目录"} · ${this.machine ?? "This computer"}`))
         .child(h_flex().flex_none().gap(8).items_center()
           .child(footerButton("na-cancel", "取消", false, false, () => closeOverlay(props()?.overlay)))
-          .child(footerButton("na-start", this.launching ? "启动中…" : (this.uiMode === "chat" ? "启动 Chat" : "启动"), true, this.launching || !(this.folderText ?? "").trim(), (_e, cx) => this.start(cx)))));
+          .child(footerButton("na-start", this.launching ? "启动中…" : "启动", true, this.launching || !(this.folderText ?? "").trim(), (_e, cx) => this.start(cx)))));
   }
 }
