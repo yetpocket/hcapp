@@ -127,36 +127,20 @@ transcript preview (`external-preview`) with a Takeover button that safely
 stops the external CLI process and resumes the session in a new Herdr terminal
 tab.
 The tab bar has a Chat/Terminal toggle (`sheet-tabs.mode_chat` /
-`sheet-tabs.mode_terminal` palette commands too): selecting a chat thread or
-chat tab switches the workspace to Chat (`chat`), selecting a terminal tab
-switches it to Terminal (`main`), and the toggle switches an active chat tab
-to its runner terminal view. Chat is a structured session for Claude Code and
-Codex driven through the stream-json control protocol or `codex app-server`
-JSON-RPC; it shows approvals, questions, plans and a trust folder card in chat
-instead of requiring the terminal.
-A chat-created tab's terminal runs the long-lived chat runner: it owns the
-provider bridges for the tab's threads, prints a readable live trace (prompts,
-tool calls, stderr, retries, exits), reports working/blocked/idle over OSC 7501
-and carries `herdr.chat=1` / `herdr.chat.run=<dir>` labels, so herdr-core and
-Persona see the chat agent as a terminal agent and the Terminal toggle shows
-what the provider is doing. The chat mod tails the runner's JSONL log; providers
-restart inside the runner after exit. Remote chat tabs run the same runner as
-their terminal on the remote machine (no tmux needed; the mod long-polls the log
-since `hc exec` buffers output). Chat opened on an ordinary terminal tab (or
-after a runner terminal ends) launches a detached `hc run --bg` runner terminal
-on that tab's machine so every chat provider process runs under `hc` rather than
-as a direct `herdr-app` child.
-Chat sessions also appear in the Agents sidebar (published as `chat.agents`)
-with terminal-aligned status, Needs you entries and right-click Pin/Unpin;
-clicking one selects its tab and switches to Chat, its terminal button opens
-the runner terminal view, and its × ends the chat thread. A chat runner
-terminal's herdr-core agent row is hidden in the sidebar so it appears once. Working chat tabs nest under their space in the Spaces sidebar just
-like terminal agent tabs, and clicking either a nested tab or a top tab
-switches the workspace to Chat or Terminal to match that tab. The Picker lists
-chat tabs with their status and filters, opens them in Chat, and closes the
-chat thread on Ctrl/Cmd+D; closing a chat tab anywhere ends its bridge session.
-If the last tab is closed while Chat is shown, the newest conversation stays
-open in the workspace and moves to the next tab that opens.
+`sheet-tabs.mode_terminal` palette commands too): every agent tab runs the real
+native interactive Claude Code or Codex TUI inside herdr-core (`hc`) — identical
+to Terminal mode, so `hc ls`, `hc attach`, Persona and other Herdr clients see
+and interact with the actual TUI process. Chat is a structured view layered over
+the tab's live `hc` terminal: it discovers the agent's native JSONL transcript
+from its live process tree (`~/.claude/sessions/<pid>.json` →
+`~/.claude/projects/.../<sessionId>.jsonl`, or Codex rollout `.jsonl`) on local
+and remote machines, renders structured replies, thinking, tool calls, diffs,
+todos and context usage, sends prompts via `hc send`, interrupts via
+`hc interrupt`, and parses live TUI approval/question/plan/trust prompts from
+`terminalRows` / `hc read` to answer them via `hc keys`. Each tab remembers its
+preferred Chat/Terminal view in `work.tabModes`, and Agents sidebar, Spaces,
+Tab bar, Picker, Needs you, Pin/Unpin, sub-agents and restarts all work natively
+through `hc`.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

@@ -814,32 +814,6 @@ export class NewAgentDialog {
             cx.notify();
             return;
           }
-          const ps = panes();
-          const existingSpace = !launchedWorktree && targetFolder
-            ? spaces().find(s => (s.machine ?? null) === on && normalizePath(place(s, ps) || s.folder) === normalizePath(targetFolder))
-            : null;
-          const overlay = props()?.overlay;
-          if (overlay) closeOverlay(overlay);
-          setShared("chat.launch", {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            createTab: true,
-            existingSpaceId: existingSpace?.id ?? null,
-            provider,
-            machine: on ?? null,
-            cwd: targetFolder || recordedFolder || "",
-            model: launchedModel,
-            effort: launchedEffort,
-            permissionMode: launchedMode,
-            prompt: String(this.prompt ?? "").trim(),
-            attachments: [...this.attachments],
-            at: Date.now(),
-          });
-          // Ensure the chat stack child is mounted and shown before sending `chat.launch`:
-          // `<mod>.<command>` only reaches shown mod copies.
-          run("layout.select", { stack: "work-mode", child: "chat" });
-          setShared("work.mode", "chat");
-          run("chat.launch");
-          return;
         }
 
         const ps = panes();
@@ -849,6 +823,17 @@ export class NewAgentDialog {
 
         const overlay = props()?.overlay;
         if (overlay) closeOverlay(overlay);
+
+        const wantChat = this.uiMode === "chat";
+        if (wantChat) {
+          // Chat runs the exact same native interactive Claude/Codex TUI in hc as Terminal mode;
+          // remember this new tab prefers the Chat view and switch work-mode to chat.
+          setShared("chat.preferNextTab", {
+            spaceId: existingSpace?.id ?? null,
+            machine: on ?? null,
+            at: Date.now(),
+          });
+        }
 
         if (existingSpace) {
           run("tab.new", {
@@ -864,6 +849,15 @@ export class NewAgentDialog {
             argv,
             ...(task ? { task } : {}),
           });
+        }
+
+        if (wantChat) {
+          run("layout.select", { stack: "work-mode", child: "chat" });
+          setShared("work.mode", "chat");
+          run("chat.focus");
+        } else if (shared("work.mode") === "chat") {
+          run("layout.select", { stack: "work-mode", child: "main" });
+          setShared("work.mode", "main");
         }
       } catch (e) {
         this.launching = false;

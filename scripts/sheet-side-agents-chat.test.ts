@@ -268,3 +268,20 @@ test("closing a chat agent while Terminal view is active writes shared closeAgen
   expect(sharedStore.get("chat.closeAgent")).toMatchObject({ threadId: "thread1" });
   expect(calls).not.toContainEqual(["chat.closeAgent"]);
 });
+
+test("clicking a native hc agent whose tab prefers Chat opens Chat view and focuses its pane", () => {
+  const terminal = {
+    address: "term1", pane: "p1", space: "s1", space_name: "hcapp", tab: "t1", tab_index: 0, tab_name: "Claude",
+    status: "working", since: Date.now(), app: "claude-code",
+    program: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, agent: true },
+    title: "Claude", pane_name: null, seq: 1, pinned: false, focused: false, labels: {},
+  };
+  const { list, calls, sharedStore } = harness({ terminalAgents: [terminal], workMode: "main" });
+  sharedStore.set("work.tabModes", { t1: "chat" });
+  const { main } = list.splitRows(theme, false, null, 268);
+  const row = findById(main, "agent-term1");
+  STATES.get(row)!.clicks[0]({}, { notify() {}, stop_propagation() {} });
+  expect(calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+  expect(calls).toContainEqual(["pane.focus", { pane: "p1" }]);
+  expect(calls).toContainEqual(["chat.focus"]);
+});

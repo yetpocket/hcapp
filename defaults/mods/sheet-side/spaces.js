@@ -643,17 +643,20 @@ export class SpaceList {
     const chatAgent = activeTab && Array.isArray(chatList)
       ? chatList.find(a => a && a.chat && a.tab === activeTab.id)
       : null;
-    if (chatAgent) {
-      setShared("chat.focusAgent", {
-        threadId: chatAgent.threadId,
-        scopeKey: chatAgent.scopeKey,
-        tabId: chatAgent.tab,
-        spaceId: chatAgent.space,
-        at: Date.now(),
-      });
+    const preferChat = Boolean(chatAgent || (activeTab && shared("work.tabModes")?.[activeTab.id] === "chat"));
+    if (preferChat) {
+      if (chatAgent) {
+        setShared("chat.focusAgent", {
+          threadId: chatAgent.threadId,
+          scopeKey: chatAgent.scopeKey,
+          tabId: chatAgent.tab,
+          spaceId: chatAgent.space,
+          at: Date.now(),
+        });
+      }
       run("layout.select", { stack: "work-mode", child: "chat" });
       setShared("work.mode", "chat");
-      run("chat.focusAgent");
+      run(chatAgent ? "chat.focusAgent" : "chat.focus");
     } else if (shared("work.mode") === "chat") {
       run("layout.select", { stack: "work-mode", child: "main" });
       setShared("work.mode", "main");
@@ -663,19 +666,22 @@ export class SpaceList {
   focusSpaceTab(tab) {
     const a = tab.chat;
     if (shared("external.preview")) setShared("external.preview", null);
-    if (a) {
-      setShared("chat.focusAgent", {
-        threadId: a.threadId,
-        scopeKey: a.scopeKey,
-        tabId: a.tab,
-        spaceId: a.space,
-        at: Date.now(),
-      });
-      if (a.space && spaces().some(s => s.id === a.space)) run("space.select", { id: a.space });
+    const preferChat = Boolean(a || shared("work.tabModes")?.[tab.id] === "chat");
+    if (preferChat) {
+      if (a) {
+        setShared("chat.focusAgent", {
+          threadId: a.threadId,
+          scopeKey: a.scopeKey,
+          tabId: a.tab,
+          spaceId: a.space,
+          at: Date.now(),
+        });
+        if (a.space && spaces().some(s => s.id === a.space)) run("space.select", { id: a.space });
+      }
       run("tab.select", { id: tab.id });
       run("layout.select", { stack: "work-mode", child: "chat" });
       setShared("work.mode", "chat");
-      run("chat.focusAgent");
+      run(a ? "chat.focusAgent" : "chat.focus");
       return;
     }
     run("layout.select", { stack: "work-mode", child: "main" });

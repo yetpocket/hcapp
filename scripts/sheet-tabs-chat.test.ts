@@ -290,12 +290,42 @@ test("a chat tab with a live runner pane keeps the provider icon and thread titl
   expect(claudeIcon).toBeDefined();
 });
 
-test("sheet-tabs.focus_chat_agent selects chat in work-mode before dispatching chat.focusAgent", () => {
+test("sheet-tabs.focus_chat_agent selects chat in work-mode before dispatching chat.focus", () => {
   const h = harness({ activeMode: "main", chatAgents: [chatAgent()] });
   h.view.handleCommand("focus_chat_agent", h.cx);
   expect(h.calls).toEqual([
     ["layout.select", { stack: "work-mode", child: "chat" }],
-    ["chat.focusAgent"],
+    ["chat.focus"],
   ]);
   expect(h.sharedStore.get("work.mode")).toBe("chat");
+});
+
+test("sheet-tabs remembers per-tab Chat/Terminal preference and binds chat.preferNextTab on new tabs", () => {
+  const h = harness({ activeMode: "main" });
+  h.view.render(h.cx);
+  h.calls.length = 0;
+
+  // Launching a new Chat tab sets chat.preferNextTab; when t3 becomes active, sheet-tabs remembers t3 as chat.
+  h.sharedStore.set("chat.preferNextTab", { spaceId: "s1", machine: null, at: Date.now() });
+  h.spaces[0].tabs.push({ id: "t3", name: "Claude Code", named: false, settled: false, active: true });
+  h.spaces[0].tabs[1].active = false;
+  h.view.render(h.cx);
+  expect((h.sharedStore.get("work.tabModes") as Record<string, string>)["t3"]).toBe("chat");
+  expect(h.sharedStore.get("chat.preferNextTab")).toBeNull();
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
+
+  // Switching to terminal tab t1 returns to main; switching back to t3 returns to chat.
+  h.calls.length = 0;
+  h.layout.children[1].active = "chat";
+  h.spaces[0].tabs[0].active = true;
+  h.spaces[0].tabs[2].active = false;
+  h.view.render(h.cx);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "main" }]);
+
+  h.calls.length = 0;
+  h.layout.children[1].active = "main";
+  h.spaces[0].tabs[0].active = false;
+  h.spaces[0].tabs[2].active = true;
+  h.view.render(h.cx);
+  expect(h.calls).toContainEqual(["layout.select", { stack: "work-mode", child: "chat" }]);
 });

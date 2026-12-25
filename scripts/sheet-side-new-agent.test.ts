@@ -508,19 +508,17 @@ test("chat mode is the default and launches a structured chat thread", async () 
   h.dialog.start(h.cx);
   await h.settled();
   expect(h.closed).toEqual(["ov-agent"]);
-  // Select the chat stack child first so the chat mod is mounted and shown before `chat.launch` runs.
+  // Chat mode launches the exact same native interactive Claude TUI in hc as Terminal mode,
+  // then selects `work-mode -> chat` and records `chat.preferNextTab`.
   expect(h.calls).toEqual([
+    ["tab.new", { space: "s1", folder: "/Users/dev/codes/herdr-app", argv: ["claude"], task: "Fix spacing\n\n/tmp/a.png" }],
     ["layout.select", { stack: "work-mode", child: "chat" }],
-    ["chat.launch"],
+    ["chat.focus"],
   ]);
-  expect(h.sharedStore.get("chat.launch")).toMatchObject({
-    createTab: true,
-    existingSpaceId: "s1",
-    provider: "claude",
-    cwd: "/Users/dev/codes/herdr-app",
+  expect(h.sharedStore.get("work.mode")).toBe("chat");
+  expect(h.sharedStore.get("chat.preferNextTab")).toMatchObject({
+    spaceId: "s1",
     machine: null,
-    prompt: "Fix spacing",
-    attachments: ["/tmp/a.png"],
   });
 });
 

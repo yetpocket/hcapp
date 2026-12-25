@@ -219,8 +219,13 @@ export default class Picker extends View {
         setShared("work.mode", "chat");
         run("chat.focusAgent");
       } else {
+        const preferChat = shared("work.tabModes")?.[r.ctx.id] === "chat";
         run("tab.select", { id: r.ctx.id });
-        if (shared("work.mode") === "chat") {
+        if (preferChat) {
+          run("layout.select", { stack: "work-mode", child: "chat" });
+          setShared("work.mode", "chat");
+          run("chat.focus");
+        } else if (shared("work.mode") === "chat") {
           run("layout.select", { stack: "work-mode", child: "main" });
           setShared("work.mode", "main");
         }

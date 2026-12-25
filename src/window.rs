@@ -10696,78 +10696,50 @@ export default class Probe extends View { render() { return div().child("probe")
         cx.run_until_parked();
 
         // 1. On startup (`work-mode: "main"`), `chat` is neither loaded nor shown:
-        //    calling `chat.launch` directly MUST fail with the exact host error.
+        //    calling `chat.focus` directly MUST fail with the exact host error.
         view.update_in(cx, |this, window, cx| {
             assert!(this.copies.get("chat").is_none(), "inactive stack child `chat` starts unloaded");
             assert!(this.copies.get("tabs").and_then(|c| c.root.as_ref()).is_some(), "shipped sheet-tabs loaded cleanly");
-            let err = this.run_as("chat.launch", json!({}), false, window, cx);
+            let err = this.run_as("chat.focus", json!({}), false, window, cx);
             assert!(err["error"].as_str().is_some_and(|s| s.contains("unknown command")), "expected hidden-mod error, got {err}");
         });
 
-        // 2. Selecting `work-mode -> chat` first (what `new-agent.js` now does) mounts
-        //    the real shipped `chat` mod cleanly and makes `chat.launch` succeed with
-        //    zero error overlays.
-        crate::mods::set_shared("chat.launch".into(), json!({
-            "id": "headless-launch-1",
-            "createTab": false,
-            "provider": "claude",
-            "cwd": "/tmp",
-            "prompt": "",
-            "attachments": [],
-        }));
+        // 2. Selecting `work-mode -> chat` first (what `new-agent.js` and `sheet-tabs` do)
+        //    mounts the real shipped native-TUI `chat` mod cleanly and makes `chat.focus`
+        //    succeed with zero error overlays.
         view.update_in(cx, |this, window, cx| {
             let sel = this.run_as("layout.select", json!({ "stack": "work-mode", "child": "chat" }), false, window, cx);
             assert!(sel.get("error").is_none(), "layout.select failed: {sel}");
             assert!(this.copies.get("chat").and_then(|c| c.root.as_ref()).is_some(), "shipped chat mod must mount without QuickJS errors");
-            let res = this.run_as("chat.launch", json!({}), false, window, cx);
-            assert_eq!(res, json!({ "ok": true }), "chat.launch after layout.select must succeed: {res}");
+            let res = this.run_as("chat.focus", json!({}), false, window, cx);
+            assert_eq!(res, json!({ "ok": true }), "chat.focus after layout.select must succeed: {res}");
         });
         cx.run_until_parked();
         view.update_in(cx, |this, _window, _cx| {
             assert!(this.overlays.is_empty(), "no error toast overlays should open: {:?}", this.overlays.iter().map(|o| &o.id).collect::<Vec<_>>());
-            assert_eq!(crate::mods::shared("chat.launch"), Some(json!(null)), "shipped chat mod must consume chat.launch");
         });
 
         // 3. Switch back to Terminal (`sheet-tabs.mode_terminal`): `chat` stays alive in
-        //    `copies` but leaves `SHOWN_COPIES`, so direct `chat.focusAgent` fails while
-        //    the notification toast action `sheet-tabs.focus_chat_agent` succeeds and
-        //    switches back to Chat cleanly with zero error overlays.
+        //    `copies` but leaves `SHOWN_COPIES`, so direct `chat.focus` fails while
+        //    `sheet-tabs.mode_chat` / `sheet-tabs.focus_chat_agent` switch back cleanly.
         view.update_in(cx, |this, window, cx| {
             let to_term = this.run_as("sheet-tabs.mode_terminal", json!({}), false, window, cx);
             assert_eq!(to_term, json!({ "ok": true }), "{to_term}");
         });
         cx.run_until_parked();
         view.update_in(cx, |this, window, cx| {
-            let direct = this.run_as("chat.focusAgent", json!({}), false, window, cx);
+            let direct = this.run_as("chat.focus", json!({}), false, window, cx);
             assert!(direct["error"].as_str().is_some_and(|s| s.contains("unknown command")), "hidden chat must reject direct command: {direct}");
-            let via_tabs = this.run_as("sheet-tabs.focus_chat_agent", json!({}), false, window, cx);
-            assert_eq!(via_tabs, json!({ "ok": true }), "toast action via sheet-tabs must succeed: {via_tabs}");
+            let via_tabs = this.run_as("sheet-tabs.mode_chat", json!({}), false, window, cx);
+            assert_eq!(via_tabs, json!({ "ok": true }), "sheet-tabs.mode_chat must succeed: {via_tabs}");
         });
         cx.run_until_parked();
         view.update_in(cx, |this, _window, _cx| {
-            assert!(this.overlays.is_empty(), "no error toast overlays after sheet-tabs.focus_chat_agent");
+            assert!(this.overlays.is_empty(), "no error toast overlays after sheet-tabs.mode_chat");
             assert_eq!(crate::mods::shared("work.mode"), Some(json!("chat")));
         });
 
-        // 4. While Chat is hidden behind Terminal (`work-mode: "main"`), background
-        //    shared-bus requests (`chat.pinAgent`, `chat.closeAgent`) are consumed by
-        //    the live hidden `chat` copy without needing `run("chat.*")` or error toasts.
-        view.update_in(cx, |this, window, cx| {
-            let to_term = this.run_as("sheet-tabs.mode_terminal", json!({}), false, window, cx);
-            assert_eq!(to_term, json!({ "ok": true }), "{to_term}");
-        });
-        cx.run_until_parked();
-        crate::mods::set_shared("chat.pinAgent".into(), json!({ "threadId": "missing-thread", "pinned": true }));
-        crate::mods::set_shared("chat.closeAgent".into(), json!({ "threadId": "missing-thread" }));
-        cx.executor().advance_clock(std::time::Duration::from_millis(300));
-        cx.run_until_parked();
-        view.update_in(cx, |this, _window, _cx| {
-            assert_eq!(crate::mods::shared("chat.pinAgent"), Some(json!(null)), "hidden chat must consume chat.pinAgent via shared bus");
-            assert_eq!(crate::mods::shared("chat.closeAgent"), Some(json!(null)), "hidden chat must consume chat.closeAgent via shared bus");
-            assert!(this.overlays.is_empty(), "no error toast overlays after background pin/close");
-        });
-
-        // 5. The real shipped `sheet-side` New Agent dialog mounts and renders cleanly.
+        // 4. The real shipped `sheet-side` New Agent dialog mounts and renders cleanly.
         view.update_in(cx, |this, window, cx| {
             this.open_overlay("new-agent-test".into(), json!({
                 "mod": "sheet-side",

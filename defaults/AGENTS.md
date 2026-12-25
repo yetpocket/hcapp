@@ -195,7 +195,7 @@ and optional worktree). When the model list overflows, scrolling over it
 moves only that list. Clicking the Spaces or Agents heading collapses that
 section independently to its header (so the other takes the remaining sidebar,
 or both stay collapsed).
-New Agent's Chat mode creates a tab for the chosen folder whose terminal runs the chat runner for that tab (the runner owns the provider bridge, emits OSC 7501 status for herdr-core/Persona and prints a readable session trace), switches to Chat, and starts a standalone chat thread there with the chosen engine, model, effort, permission mode and optional first message; Terminal mode keeps launching the agent in a terminal tab. The runner terminal carries the `herdr.chat=1` label (and `herdr.chat.thread=<thread id>`) so Persona recognizes chat-managed terminals. Chat threads publish to `chat.agents` and appear in the Agents sidebar like terminal agents (working/done/blocked/idle status, Needs you queue, click to focus their tab and switch to Chat, right-click Pin/Unpin, x to end the thread and close its tab). Working chat tabs also nest under their space in the Spaces sidebar, and clicking a nested or top tab switches the workspace to that tab's mode (Chat for chat threads, Terminal for terminal tabs); the tab bar shows the provider icon and live thread status. The Picker includes chat tabs with their thread status and filters, selects the thread and switches to Chat, and Ctrl/Cmd+D ends the chat thread the same way as its sidebar ×. Closing a chat tab from the tab bar, menu or a space ends its bridge session and removes its thread; if that was the last tab and Chat is on screen, the newest conversation stays open in the workspace and attaches to the next tab that opens.
+New Agent's Chat mode launches the exact same native interactive Claude Code or Codex TUI inside an `hc` terminal tab as Terminal mode (`tab.new` / `space.new` with the chosen engine, model, effort, permission mode and optional first message), remembers that tab's preferred view as Chat (`work.tabModes`), and switches `work-mode` to `chat`. Because every Chat agent runs as a genuine native TUI process in `hc`, `hc ls`, `hc attach`, Persona, Agents sidebar, Spaces working tabs, Tab bar, Picker, Needs you, Pin/Unpin, sub-agents and restarts all work natively with zero duplicate rows. Clicking the Chat/Terminal toggle in the tab bar switches any tab between its structured Chat view and its live interactive TUI.
 External terminal agents found outside Herdr appear under `终端 Agent`; clicking
 an external row previews its read-only conversation in `external-preview`, and
 its × stops the CLI process directly.
@@ -248,51 +248,25 @@ The Picker supports status filter chips (All, Needs you, Working, Done, This spa
 external CLI agent (Claude Code or Codex running outside herdr-core) with a
 bottom Takeover bar that safely stops the original CLI process and resumes the
 session inside a new Herdr terminal tab.
-`chat` is a structured chat view for Claude Code and Codex; its threads in a
-chat-created tab share one terminal-resident `bridge.js` runner (the tab's
-terminal, visible with the tab bar's Terminal toggle as a readable session
-trace: prompts, tool calls, stderr, retries, exits; status is reported over
-OSC 7501 and `herdr.chat` labels mark the terminal for Persona). Provider
-sessions still run through the structured protocols (Claude Code's
-stream-json control protocol via `claude -p --input-format stream-json
---output-format stream-json`, or Codex's `codex app-server` JSON-RPC) over a
-FIFO bridge and a per-run log file; chat does not require typing into the
-terminal. Chat opened on an ordinary terminal tab (or after a runner terminal
-ends) launches a detached `hc run --bg` runner terminal on that tab's machine
-(labeled `herdr.chat=1` and `herdr.chat.run=<dir>`), so every chat provider
-process runs inside `hc` rather than as a direct `herdr-app` child or tmux
-session. Replies, thinking, tool calls,
-plans, todos, context usage and errors render as structured, selectable text.
-Approvals, questions, plan approval and permission requests appear as prompt
-cards in chat (options, question forms, feedback); Enter sends immediately,
-Esc cancels prompts/stops, 1-9 picks options, `/compact` compacts, and prompts
-sent while a turn runs are submitted immediately to steer the running turn
-(Claude Code is interrupted and steered; Codex uses `turn/steer`). Before the
-first turn in an untrusted folder, chat asks "Trust this folder?" and records
-the answer in the thread machine's `~/.claude.json`
-(`projects[path].hasTrustDialogAccepted`) or `~/.codex/config.toml`
-(`[projects."path"] trust_level = "trusted"`) instead of opening the terminal
-trust dialog. Threads persist per tab with history,
-model/effort/permission pickers, `@` files, `$` skills, `/` commands (including
-`/fork`), attachments, find, minimap, fork/retry, plan saving, voice and
-artifact export. The runner stays alive when a provider exits, reports the
-exited session's error cleanly (no Python traceback), and starts a fresh
-provider turn on the next send, resuming the thread's session id when one
-exists. A runner killed with its tab leaves the thread; the next send starts a
-fresh `hc` runner terminal. The bridge resolves the provider CLI
-through the app's PATH, the login shell's PATH (including interactive nvm
-credentials), and node's usual bin folders, so remote and launcher-started
-chats find `claude`/`codex` too. Remote chat sessions run the same runner inside
-an `hc` terminal on the remote machine, and the mod long-polls its log file
-(since `hc exec` buffers remote output until the command exits); long turns
-never depend on tmux or the 10-minute exec cap. The chat agent's
-core terminal appears once in the Agents sidebar as its chat row (a small
-terminal button opens the session terminal); the sidebar hides the duplicate
-herdr-core agent row for chat-runner terminals. A turn that ends
-without any reply shows an explicit error naming the provider's result subtype
-and its stderr tail instead of a blank message. A turn that ends while you are
-not looking at that conversation marks the thread Done in the sidebar without
-posting a completion toast.
+`chat` is a structured chat view layered over the active tab's native `hc`
+terminal running interactive Claude Code or Codex TUI (never a hidden bridge or
+`-p stream-json` process). It discovers the live agent's native JSONL transcript
+from its process tree (`~/.claude/sessions/<pid>.json` →
+`~/.claude/projects/.../<sessionId>.jsonl`, or Codex rollout `.jsonl`) on both
+local and remote machines, and renders replies, thinking, tool calls, diffs,
+plans, todos, API retries, context usage and errors as structured, selectable
+text (ignoring subagent sidechains and honoring `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+and explicit model context windows). Prompts are sent directly into the live
+TUI via `hc send` (launching interactive `claude`/`codex` in the tab's shell
+when none is running, or opening a new `hc` space when no tab exists), turns
+interrupt via `hc interrupt`, and live TUI approvals, trust prompts,
+`AskUserQuestion` forms and `ExitPlanMode` cards are parsed from `terminalRows`
+/ `hc read` and answered via `hc keys` / `hc send` (1-9 picks options, Enter
+sends/steers, Esc cancels/stops). Model/effort/permission pickers, `@` files,
+`$` skills, `#` git refs, `/` commands, attachments, find, minimap, fork/retry,
+plan saving, voice and artifact export all work on top of the native `hc` TUI
+session, so switching to Terminal or attaching from Persona / another Herdr
+client shows the exact same interactive Claude/Codex TUI.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows

@@ -3,198 +3,90 @@ import { readFile } from "node:fs/promises";
 
 const providersSrc = (await readFile(new URL("../defaults/mods/chat/providers.js", import.meta.url), "utf8"))
   .replace(/^export /gm, "");
-const providers = new Function(`${providersSrc}\nreturn { createTurnState, applyStreamLine, applyCodexAppServerNotification, computeDiffSummary, estimateContextLimit, usageContextTokens, extractClaudeModelContextWindow };`)() as any;
+const providers = new Function(
+  `${providersSrc}\nreturn { isImagePath, categorizeToolName, computeDiffSummary, extractProposedPlan, estimateContextLimit, cleanProviderError, claudeRetryInfo, formatRetryStatus, createTurnState, applyStreamLine, applyCodexAppServerNotification, usageContextTokens, extractClaudeModelContextWindow };`,
+)() as any;
 
 const commandsSrc = (await readFile(new URL("../defaults/mods/chat/commands.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "")
   .replace(/^export /gm, "");
 const commands = new Function("estimateContextLimit", `${commandsSrc}\nreturn { computeContextMeter, formatTokenCount };`)(providers.estimateContextLimit) as any;
 
-const sessionSrc = (await readFile(new URL("../defaults/mods/chat/session.js", import.meta.url), "utf8"))
-  .replace(/^import .*;\n/gm, "")
+const syncSrc = (await readFile(new URL("../defaults/mods/chat/terminal-sync.js", import.meta.url), "utf8"))
+  .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
   .replace(/^export /gm, "");
-
-function loadSession(fs = new Map<string, string>()) {
-  const calls: any[] = [];
-  const exec = async (cmd: string, args: string[]) => {
-    calls.push([cmd, args]);
-    if (cmd === "git" && args[0] === "rev-parse") return { code: 0, stdout: "/repo\n", stderr: "" };
-    return { code: 0, stdout: "", stderr: "" };
-  };
-  const readTextFile = async (path: string) => fs.get(path) ?? null;
-  const writeTextFile = async (path: string, text: string, expected: string | null) => {
-    if ((fs.get(path) ?? null) !== expected) throw new Error("stale");
-    fs.set(path, text);
-    return null;
-  };
-  const api = new Function(
-    "exec", "readTextFile", "writeTextFile", "FIFO_WRITE_SCRIPT", "encodeFifoCommand", "computeDiffSummary",
-    `${sessionSrc}\nreturn { buildPromptFromBridge, buildTrustPrompt, isFolderTrusted, recordFolderTrusted, promptDecision, normalizeTrustPath, questionAnswerText, answersForPrompt };`,
-  )(exec, readTextFile, writeTextFile, "", (x: unknown) => JSON.stringify(x), providers.computeDiffSummary);
-  return { ...api, calls, fs };
-}
-
-test("buildPromptFromBridge maps approvals, questions, and plans to prompt cards", () => {
-  const s = loadSession();
-  const approval = s.buildPromptFromBridge({
-    id: "p-1",
-    prompt: { kind: "approval", requestId: "1", requestKind: "command", toolName: "Bash", detail: "echo hi", input: { command: "echo hi" }, suggestions: [] },
-  });
-  expect(approval.kind).toBe("approval");
-  expect(approval.requestKind).toBe("command");
-  expect(approval.options.map((o: any) => o.decision)).toEqual(["accept", "acceptForSession", "decline"]);
-  expect(s.promptDecision(approval, 1)).toBe("acceptForSession");
-
-  const question = s.buildPromptFromBridge({
-    id: "p-2",
-    prompt: { kind: "question", questions: [{ id: "q", header: "H", question: "Which?", options: [{ label: "A", description: "" }], multiSelect: false }] },
-  });
-  expect(question.kind).toBe("question");
-  expect(question.questions).toHaveLength(1);
-
-  const plan = s.buildPromptFromBridge({ id: "p-3", prompt: { kind: "plan", plan: "# Plan\n- step" } });
-  expect(plan.kind).toBe("plan-approval");
-  expect(plan.detail).toContain("# Plan");
-  expect(plan.options.map((o: any) => o.decision)).toEqual(["accept", "decline"]);
-});
-
-test("buildTrustPrompt asks in chat with trust and cancel choices", () => {
-  const s = loadSession();
-  const prompt = s.buildTrustPrompt({ id: "t1", provider: "claude", path: "/repo", cwd: "/repo" });
-  expect(prompt.kind).toBe("trust");
-  expect(prompt.options.map((o: any) => o.decision)).toEqual(["trust", "cancel"]);
-  expect(prompt.detail).toContain("/repo");
-});
-
-test("Claude trust is read and recorded in ~/.claude.json", async () => {
-  const fs = new Map<string, string>([["/home/.claude.json", JSON.stringify({ projects: { "/other": { hasTrustDialogAccepted: true } } })]]);
-  const s = loadSession(fs);
-  const before = await s.isFolderTrusted({ provider: "claude", cwd: "/repo", homeDir: "/home" });
-  expect(before).toMatchObject({ trusted: false, path: "/repo" });
-  const rec = await s.recordFolderTrusted({ provider: "claude", cwd: "/repo", homeDir: "/home" });
-  expect(rec.ok).toBe(true);
-  const after = await s.isFolderTrusted({ provider: "claude", cwd: "/repo", homeDir: "/home" });
-  expect(after.trusted).toBe(true);
-  const data = JSON.parse(fs.get("/home/.claude.json")!);
-  expect(data.projects["/repo"].hasTrustDialogAccepted).toBe(true);
-  expect(data.projects["/other"].hasTrustDialogAccepted).toBe(true);
-});
-
-test("Codex trust is read and recorded in config.toml", async () => {
-  const fs = new Map<string, string>([["/home/.codex/config.toml", 'model = "gpt-5"\n']]);
-  const s = loadSession(fs);
-  expect((await s.isFolderTrusted({ provider: "codex", cwd: "/repo", homeDir: "/home" })).trusted).toBe(false);
-  const rec = await s.recordFolderTrusted({ provider: "codex", cwd: "/repo", homeDir: "/home" });
-  expect(rec.ok).toBe(true);
-  expect(fs.get("/home/.codex/config.toml")).toContain('[projects."/repo"]\ntrust_level = "trusted"');
-  expect((await s.isFolderTrusted({ provider: "codex", cwd: "/repo", homeDir: "/home" })).trusted).toBe(true);
-});
-
-test("Codex app-server notifications build the same turn state as exec --json", () => {
-  const state = providers.createTurnState();
-  providers.applyCodexAppServerNotification(state, "item/agentMessage/delta", { itemId: "m1", delta: "Hello " });
-  providers.applyCodexAppServerNotification(state, "item/agentMessage/delta", { itemId: "m1", delta: "world" });
-  expect(state.text).toBe("Hello world");
-  providers.applyCodexAppServerNotification(state, "item/started", {
-    item: { id: "c1", type: "commandExecution", command: "echo hi", status: "inProgress" },
-  });
-  providers.applyCodexAppServerNotification(state, "item/completed", {
-    item: { id: "c1", type: "commandExecution", command: "echo hi", status: "completed", exitCode: 0, aggregatedOutput: "hi\n" },
-  });
-  const tool = state.work.find((w: any) => w.id === "c1");
-  expect(tool).toMatchObject({ toolCategory: "command", status: "done", output: "hi\n" });
-  providers.applyCodexAppServerNotification(state, "turn/plan/updated", {
-    plan: [{ step: "Read", status: "completed" }, { step: "Write", status: "inProgress" }],
-  });
-  expect(state.todos).toEqual([
-    { id: "step-1", content: "Read", status: "completed" },
-    { id: "step-2", content: "Write", status: "in_progress" },
-  ]);
-  providers.applyCodexAppServerNotification(state, "thread/tokenUsage/updated", {
-    tokenUsage: { last: { inputTokens: 10, cachedInputTokens: 5, outputTokens: 3, totalTokens: 18 }, modelContextWindow: 200000 },
-  });
-  expect(state.usage).toMatchObject({ totalContextTokens: 15, maxContextTokens: 200000 });
-  providers.applyCodexAppServerNotification(state, "item/completed", {
-    item: { id: "p1", type: "plan", text: "# Plan\nDo it" },
-  });
-  expect(state.proposedPlan.markdown).toContain("# Plan");
-});
+const sync = new Function(
+  "isImagePath", "categorizeToolName", "computeDiffSummary", "extractProposedPlan", "estimateContextLimit", "cleanProviderError", "claudeRetryInfo",
+  `${syncSrc}\nreturn { createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines, buildInteractiveLaunchCommand };`,
+)(
+  providers.isImagePath,
+  providers.categorizeToolName,
+  providers.computeDiffSummary,
+  providers.extractProposedPlan,
+  providers.estimateContextLimit,
+  providers.cleanProviderError,
+  providers.claudeRetryInfo,
+) as any;
 
 test("chat mod files avoid browser-only globals missing from QuickJS", async () => {
-  for (const file of ["bridge.js", "session.js", "main.js", "providers.js", "storage.js", "commands.js", "minimap.js", "scroll.js", "voice.js", "artifacts.js"]) {
+  for (const file of ["terminal-sync.js", "terminal-prompt.js", "main.js", "providers.js", "storage.js", "commands.js", "minimap.js", "scroll.js", "voice.js", "artifacts.js"]) {
     const src = await readFile(new URL(`../defaults/mods/chat/${file}`, import.meta.url), "utf8");
     expect(src, file).not.toMatch(/\bTextEncoder\b|\bTextDecoder\b|\bbtoa\b|\batob\b|\bstructuredClone\b/);
   }
 });
 
-test("Claude context window uses per-request usage + modelUsage.contextWindow instead of cumulative result.usage", () => {
-  const state = providers.createTurnState();
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "system", subtype: "init", session_id: "s1", model: "cjadk/deepseek-v4.1-flash-1214",
-  }));
-  // Streaming message_start gives immediate context occupancy.
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "stream_event",
-    parent_tool_use_id: null,
-    event: {
-      type: "message_start",
+test("Claude native transcript ignores subagent sidechains, preserves CLAUDE_CODE_MAX_CONTEXT_TOKENS, and tracks API retries", () => {
+  const state = sync.createTranscriptState("claude");
+  const lines = [
+    JSON.stringify({ type: "user", uuid: "u1", message: { role: "user", content: "Check context" } }),
+    JSON.stringify({
+      type: "assistant", uuid: "a1", parent_tool_use_id: null,
       message: {
         id: "m1", model: "deepseek-v4-1-flash-1214-261214",
-        usage: { input_tokens: 106, cache_read_input_tokens: 425216, cache_creation_input_tokens: 0, output_tokens: 1 },
+        content: [{ type: "text", text: "Working on it" }],
+        usage: { input_tokens: 106, cache_read_input_tokens: 467894, cache_creation_input_tokens: 0, output_tokens: 50 },
       },
-    },
-  }));
-  expect(providers.usageContextTokens(state.usage)).toBe(425322);
-
-  // Subagent messages must NOT corrupt main context usage, model, or assistant text.
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "assistant",
-    parent_tool_use_id: "toolu_subagent_1",
-    message: {
-      id: "m_sub", model: "claude-haiku-4-5",
-      content: [{ type: "text", text: "Subagent internal text" }],
-      usage: { input_tokens: 4000, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0, output_tokens: 50 },
-    },
-  }));
-  expect(providers.usageContextTokens(state.usage)).toBe(425322);
-  expect(state.text).toBe("");
-
-  // Synthetic error / zero usage must NOT wipe valid context usage.
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "assistant",
-    parent_tool_use_id: null,
-    message: {
-      id: "m_syn", model: "<synthetic>",
-      content: [],
-      usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 },
-    },
-  }));
-  expect(providers.usageContextTokens(state.usage)).toBe(425322);
-
-  // Multi-step result.usage is cumulative (36.8M); state.usage MUST keep the 425K per-request occupancy
-  // while taking modelUsage's authoritative contextWindow (936K).
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "result",
-    subtype: "success",
-    num_turns: 45,
-    usage: { input_tokens: 143285, cache_read_input_tokens: 36860288, cache_creation_input_tokens: 0, output_tokens: 125918 },
-    modelUsage: {
-      "cjadk/deepseek-v4.1-flash-1214": {
-        inputTokens: 143285, cacheReadInputTokens: 36860288, contextWindow: 936000,
+    }),
+    // Subagent / sidechain message with tiny context must NOT overwrite main usage or text.
+    JSON.stringify({
+      type: "assistant", uuid: "a-sub", isSidechain: true, parent_tool_use_id: "toolu_sub",
+      message: {
+        id: "m-sub", model: "claude-haiku-4-5",
+        content: [{ type: "text", text: "Subagent text" }],
+        usage: { input_tokens: 1000, cache_read_input_tokens: 500, cache_creation_input_tokens: 0, output_tokens: 10 },
       },
-    },
-    result: "All done.",
-  }));
-  expect(providers.usageContextTokens(state.usage)).toBe(425322);
-  expect(state.usage.maxContextTokens).toBe(936000);
-  expect(state.usage.explicitMaxContextTokens).toBe(936000);
+    }),
+    // Synthetic error message with 0 tokens must NOT wipe valid usage.
+    JSON.stringify({
+      type: "assistant", uuid: "a-syn",
+      message: { id: "m-syn", model: "<synthetic>", content: [], usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } },
+    }),
+    // API retry notice sets retry state.
+    JSON.stringify({
+      type: "system", subtype: "api_error", uuid: "sys-retry",
+      retryAttempt: 2, maxRetries: 10, retryInMs: 5000, error: { status: 429, message: "rate limited" },
+    }),
+  ].join("\n") + "\n";
 
-  const meter = commands.computeContextMeter(state.usage, "cjadk/deepseek-v4.1-flash-1214", { configuredMaxContext: 200000 });
-  expect(meter).toMatchObject({ used: 425322, max: 936000, percent: 45, label: "425K / 936K" });
+  sync.appendClaudeTranscriptLines(state, lines);
+  expect(state.messages).toHaveLength(2);
+  expect(state.messages[1].text).toBe("Working on it");
+  expect(state.usage.totalContextTokens).toBe(468000);
+  // maxContextTokens is NOT falsely filled with estimateContextLimit, so configuredMaxContext (936K) applies.
+  expect(state.usage.maxContextTokens).toBeUndefined();
+  const meter = commands.computeContextMeter(state.usage, "cjadk/deepseek-v4.1-flash-1214", { configuredMaxContext: 936000 });
+  expect(meter).toMatchObject({ used: 468000, max: 936000, percent: 50, label: "468K / 936K" });
+  expect(state.retry).toMatchObject({ attempt: 2, maxRetries: 10, status: 429 });
+
+  // Next real assistant reply clears retry state.
+  sync.appendClaudeTranscriptLines(state, JSON.stringify({
+    type: "assistant", uuid: "a2",
+    message: { id: "m2", model: "deepseek-v4-1-flash-1214-261214", content: [{ type: "text", text: "Recovered" }] },
+  }) + "\n");
+  expect(state.retry).toBeNull();
 });
 
 test("computeContextMeter prioritizes provider-reported contextWindow over global env maxContextTokens", () => {
-  // E.g. model is actually 200K while ~/.claude/settings.json sets CLAUDE_CODE_MAX_CONTEXT_TOKENS=936000.
   const meter = commands.computeContextMeter(
     { input_tokens: 50000, cache_read_input_tokens: 50000, maxContextTokens: 200000 },
     "claude-sonnet-4-6",
@@ -203,16 +95,19 @@ test("computeContextMeter prioritizes provider-reported contextWindow over globa
   expect(meter).toMatchObject({ used: 100000, max: 200000, percent: 50, label: "100K / 200K" });
 });
 
-test("Claude streaming separates text before and after a tool call with a paragraph break", () => {
-  const state = providers.createTurnState();
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Let me check." } },
-  }));
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "stream_event", event: { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "t1", name: "Read", input: { file_path: "a.js" } } },
-  }));
-  providers.applyStreamLine("claude", state, JSON.stringify({
-    type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Found it!" } },
-  }));
-  expect(state.text).toBe("Let me check.\n\nFound it!");
+test("Codex native transcript records model_context_window when present", () => {
+  const state = sync.createTranscriptState("codex");
+  sync.appendCodexTranscriptLines(state, JSON.stringify({
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      info: {
+        last_token_usage: { input_tokens: 40000, cached_input_tokens: 10000, output_tokens: 200, total_tokens: 50000 },
+        model_context_window: 272000,
+      },
+    },
+  }) + "\n");
+  expect(state.usage).toMatchObject({ totalContextTokens: 50000, explicitMaxContextTokens: 272000, maxContextTokens: 272000 });
+  const meter = commands.computeContextMeter(state.usage, "gpt-5.3-codex", { configuredMaxContext: 936000 });
+  expect(meter).toMatchObject({ used: 50000, max: 272000, percent: 18 });
 });

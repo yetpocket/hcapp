@@ -5,27 +5,27 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Scrollbar } from "gpui-base";
 import {
-  spaces, panes, agents, terminals, focused, home, appHome, checking, theme, settings, window, layout, run, exec,
+  spaces, panes, terminals, agents, focused, home, appHome, checking, theme, settings, window, layout, run, exec, hc,
   shared, setShared, openOverlay,
-  readTextFile, writeTextFile, knownAgents, pickFiles, pasteClipboard, stageImage,
-  streamStart, streamNext, streamStop, hc,
+  readTextFile, writeTextFile, terminalRows, knownAgents, pickFiles, pasteClipboard, stageImage,
+  streamStart, streamNext, streamStop,
   nextCommand, notify,
 } from "herdr";
 import {
   DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath,
-  parseCodexToml, buildCatalog, findModelInfo, usageContextTokens,
-  createTurnState, applyStreamLine, applyCodexAppServerNotification, classifyProviderError, cleanProviderError,
-  formatRetryStatus,
+  parseCodexToml, buildCatalog, findModelInfo, buildTurnInvocation,
+  createTurnState, applyStreamLine, finalizeTurnState, classifyProviderError, formatRetryStatus,
 } from "./providers.js";
 import {
-  BRIDGE_SCRIPT, bridgeArgv, bridgeArgs, loginShellArgv, encodeUtf8Hex, TAIL_SCRIPT, RUNNER_SYNC_SCRIPT,
-  REMOTE_APPEND_SCRIPT, REMOTE_RUNNER_SCRIPT, REMOTE_WAIT_SCRIPT, REMOTE_WRITE_CHARS,
-  remotePaths, remoteLaunchCommand, shellQuote, utf8ByteLength,
-} from "./bridge.js";
+  isFishShell, detectTerminalProvider, formatPromptForTerminal, terminalLaunchPermissionMode,
+  buildInteractiveLaunchCommand, createTranscriptState,
+  appendClaudeTranscriptLines, appendCodexTranscriptLines,
+  prependTranscriptLines, formatByteSize, SESSION_POLL_SCRIPT, SESSION_PAGE_SCRIPT,
+} from "./terminal-sync.js";
 import {
-  buildPromptFromBridge, buildTrustPrompt, writeFifoCommand, isFolderTrusted,
-  recordFolderTrusted, promptDecision, answersForPrompt,
-} from "./session.js";
+  rowsToPlainText, parseTerminalScreenPrompt, extractTerminalScreenError,
+  mergeTerminalPrompt, buildTerminalPromptResponseActions, lastMeaningfulTerminalLine,
+} from "./terminal-prompt.js";
 import {
   BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
   buildPromptHistoryStep, findTimelineMatches, proposedPlanTitle, collapsedPlanPreview,
@@ -58,8 +58,6 @@ function formatClock(ms) {
   h = h % 12 || 12;
   return `${h}:${m} ${ampm}`;
 }
-
-const SESSION_ENDED_MESSAGE = "Chat session ended unexpectedly.";
 
 function formatDuration(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
@@ -168,26 +166,13 @@ export default class Chat extends View {
     this.catalogLoadedFor = null;
     this.catalogSeq = 0;
     this.remoteHomes = new Map(); // machine -> remote $HOME
-    this.sessions = new Map(); // threadId -> structured provider bridge session
-    this.transports = new Map(); // runner terminal address -> shared log transport
-    this.freshRunnerThreads = new Set(); // threads whose runner was launched this app run
-    this.reattachedRunners = new Set(); // `${threadId}:${addr}` -> already synced after restart/reload
-    this.tabRunnerMeta = new Map(); // tabId -> runner terminal metadata (reused by new threads in the tab)
-    for (const t of this.threads) {
-      if (t && t.chatTerminal && (t.tabId || String(t.scopeKey || "").startsWith("tab:"))) {
-        const tabId = t.tabId || String(t.scopeKey).slice(4);
-        if (tabId && !this.tabRunnerMeta.has(tabId)) this.tabRunnerMeta.set(tabId, this.runnerMetaOf(t));
-      }
-    }
-    this.remoteTmux = new Map(); // machine -> tmux available (cached)
-    this.trustChecks = new Map(); // `${provider}:${machine}:${cwd}` -> { loading, trusted, path }
-    this.lastLaunchId = null;
-    this.lastFinishedThreadId = null;
-    this.chatAgentsSig = "";
-    this.carriedThreadId = null;
-    this.trustPrompts = new Map(); // threadId -> trust folder prompt
-    this.pendingTrustSends = new Map(); // threadId -> pending send waiting for trust
-    this.trustSeq = 0;
+    this.activeStreams = new Map(); // threadId -> streamId (fallback when no terminal)
+    this.termSync = new Map(); // terminalId -> live transcript & screen sync state
+    this.externalSync = new Map(); // externalAgent.key -> live transcript sync state
+    this.lastExternalKey = null;
+    this.externalScopeAnchor = null;
+    this.lastTermSignal = ""; // detects turn/status/terminal changes for immediate refresh
+    this.preloadingTranscript = false;
     this.expandedWork = new Set(); // messageId -> expanded
     this.expandedSteps = new Set(); // `${messageId}:${idx}` -> expanded
     this.expandedPlans = new Set(); // messageId -> expanded
@@ -219,7 +204,7 @@ export default class Chat extends View {
     this.findQuery = "";
     this.findActiveIdx = 0;
 
-    // Interactive agent prompt state (approvals, AskUserQuestion, ExitPlanMode, trust)
+    // Interactive terminal prompt state (approvals, AskUserQuestion, ExitPlanMode, CLI prompts)
     this.promptCollapsed = false;
     this.promptSending = false;
     this.promptQuestionIndex = 0;
@@ -272,6 +257,11 @@ export default class Chat extends View {
     // Rich markdown artifact source views.
     this.artifactSourceView = new Set(); // key -> show raw source
     this.mermaidPngCache = new Map(); // key -> staged preview path
+
+    // Embedded live terminal drawer (`chat-terminal` in main.json).
+    this.chatTerminalAutoOpened = false;
+    this.chatTerminalAutoKey = null;
+    this.dismissedRawPromptKeys = new Set();
 
     this.input = TextareaState.new({
       placeholder: "Ask anything. @ files, $ skills, / commands, # git",
@@ -382,12 +372,18 @@ export default class Chat extends View {
 
     if (checking()) return;
 
-    if (shared("chat.launch")) this.consumeChatLaunch(cx);
-    if (shared("chat.focusAgent")) this.focusChatAgent(cx);
-    if (shared("chat.closeAgent")) this.closeChatAgent(cx);
-    if (shared("chat.pinAgent")) this.pinChatAgent(cx);
-    this.reattachLiveRunners(cx);
-    this.publishChatAgents(cx);
+    // Prune any stale `chat.working` hints left over from an earlier session.
+    const existingHints = shared("chat.working");
+    if (existingHints && typeof existingHints === "object") {
+      const nowMs = Date.now();
+      const kept = {};
+      let pruned = false;
+      for (const [addr, ts] of Object.entries(existingHints)) {
+        if (typeof ts === "number" && Number.isFinite(ts) && nowMs - ts < 20000) kept[addr] = ts;
+        else pruned = true;
+      }
+      if (pruned) setShared("chat.working", kept);
+    }
 
     // Listen for focus commands from pane.go / keybindings.
     cx.spawn(async cx => {
@@ -400,57 +396,36 @@ export default class Chat extends View {
           this.startNewThread(cx);
         } else if (cmd === "find") {
           this.openFindBar(cx);
-        } else if (cmd === "launch") {
-          this.consumeChatLaunch(cx);
-        } else if (cmd === "focusAgent") {
-          this.focusChatAgent(cx);
-        } else if (cmd === "closeAgent") {
-          this.closeChatAgent(cx);
-        } else if (cmd === "pinAgent") {
-          this.pinChatAgent(cx);
         }
       }
     });
 
-    // Shared-state bus poll so background close/pin/focus requests from the
-    // sidebar, menu or picker apply promptly even when Chat is hidden behind Terminal.
-    cx.timer.every(250, cx => {
-      if (!window()?.visible) return;
-      if (shared("chat.launch")) this.consumeChatLaunch(cx);
-      if (shared("chat.focusAgent")) this.focusChatAgent(cx);
-      if (shared("chat.closeAgent")) this.closeChatAgent(cx);
-      if (shared("chat.pinAgent")) this.pinChatAgent(cx);
-    });
-
     cx.timer.every(900, cx => {
       if (!window()?.visible) return;
-      if (shared("chat.launch")) this.consumeChatLaunch(cx);
-      if (shared("chat.focusAgent")) this.focusChatAgent(cx);
-      if (shared("chat.closeAgent")) this.closeChatAgent(cx);
-      if (shared("chat.pinAgent")) this.pinChatAgent(cx);
-      this.checkTransports(cx);
-      this.reattachLiveRunners(cx);
-      this.publishChatAgents(cx);
       const ctx = this.currentContext();
-      const thread = this.activeThread(ctx);
-      // Keep the live elapsed working timer and voice recording clock ticking smoothly.
-      if (this.isThreadRunning(thread) || this.voiceActive) {
+      const ext = this.activeExternalAgent(ctx);
+      if (ext) {
+        this.pollExternalAgent(cx, ext, false);
+        return;
+      }
+      const sync = this.termSync.get(ctx.terminalId);
+      const termInfo = this.getTerminalInfo(ctx.terminalId);
+      this.pollActiveTerminal(cx);
+      if (!ctx.terminalId || sync?.hasLoaded || sync?.loadFailed) {
+        this.preloadAgentTranscript(cx, ctx.terminalId);
+      }
+      // Keep live elapsed working timer and voice recording clock ticking smoothly.
+      if (this.isTerminalBusy(ctx.terminalId, termInfo) || this.activeStreams.size > 0 || this.voiceActive) {
         cx.notify();
       }
     });
   }
 
   async close() {
-    for (const session of this.sessions.values()) {
-      if (session.transport) continue;
-      this.cleanupRemote(session.remote);
-      if (session.streamId) {
-        try { streamStop(session.streamId); } catch {}
-      }
+    for (const streamId of this.activeStreams.values()) {
+      streamStop(streamId);
     }
-    this.sessions.clear();
-    for (const transport of [...this.transports.values()]) this.stopTransport(transport);
-    this.transports.clear();
+    this.activeStreams.clear();
     if (this.voiceStreamId) {
       streamStop(this.voiceStreamId);
       this.voiceStreamId = null;
@@ -472,16 +447,23 @@ export default class Chat extends View {
     const tabPane = focusedPane?.cwd
       ? focusedPane
       : (activeTab ? allPanes.find(p => p.tab === activeTab.id && p.cwd) : null);
+    const terminalId = f?.terminal || focusedPane?.terminal || tabPane?.terminal || null;
     const spaceId = activeSpace?.id ?? "__global__";
-    const scopeKey = activeTab?.id ? `tab:${activeTab.id}` : `space:${spaceId}`;
+    const scopeKey = terminalId
+      ? `terminal:${terminalId}`
+      : activeTab?.id
+        ? `tab:${activeTab.id}`
+        : `space:${spaceId}`;
     const cwd = focusedPane?.cwd || tabPane?.cwd || f?.cwd || activeSpace?.folder || home() || "";
     const machine = activeSpace?.machine ?? null;
     const terminalName = (activeTab?.named && activeTab.name)
+      || focusedPane?.program?.name
       || (activeTab?.name && !/^\d+$/.test(activeTab.name) ? activeTab.name : null)
+      || terminalId
       || null;
     return {
       scopeKey,
-      terminalId: null,
+      terminalId,
       tabId: activeTab?.id ?? null,
       spaceId,
       spaceName: activeSpace?.name ?? "Workspace",
@@ -537,6 +519,8 @@ export default class Chat extends View {
       this.promptAnswers = {};
       this.promptLastId = null;
       this.dismissedScreenError = null;
+      // Restore where the reader left this tab (or start at the newest message
+      // on first visit / when they left it following the bottom).
       this.restoreScrollState(ctx.scopeKey);
       this.minimapHovered = false;
       this.minimapHoverIndex = null;
@@ -554,15 +538,14 @@ export default class Chat extends View {
     if (!thread) {
       thread = createThread({
         scopeKey: ctx.scopeKey,
-        terminalId: null,
+        terminalId: ctx.terminalId,
         spaceId: ctx.spaceId,
-        tabId: ctx.tabId,
         cwd: ctx.cwd,
         machine: ctx.machine,
-        prefs: this.rawPrefs(),
+        prefs: this.effectivePrefs(),
       });
-      this.applyTabRunnerMeta(thread);
-      if (!thread.chatTerminal) this.discoverTabRunner(thread);
+      const sync = this.termSync.get(ctx.terminalId);
+      if (sync?.hasLoaded) this.updateThreadFromTerminal(thread, sync);
       this.threads.unshift(thread);
       this.activeMap[ctx.scopeKey] = thread.id;
       if (!checking()) {
@@ -573,1359 +556,240 @@ export default class Chat extends View {
     return thread;
   }
 
-  // ---- Structured chat sessions ----
-
-  sessionFor(thread) {
-    return thread ? (this.sessions.get(thread.id) ?? null) : null;
+  getTerminalInfo(terminalId) {
+    if (!terminalId || typeof terminals !== "function") return null;
+    return terminals().find(t => t.address === terminalId) ?? null;
   }
 
-  activePrompt(thread) {
-    if (!thread) return null;
-    const session = this.sessionFor(thread);
-    if (session?.prompt) return session.prompt;
-    return this.trustPrompts.get(thread.id) ?? null;
+  // Chat knows a turn started before the agent reports `working`, so the
+  // sidebar's row can spin from the send instead of from the first report.
+  // Keyed by terminal address; cleared when the pending prompt resolves.
+  setWorkingHint(terminalId, on) {
+    if (!terminalId) return;
+    const hints = { ...(shared("chat.working") ?? {}) };
+    if (on) hints[terminalId] = Date.now();
+    else if (!(terminalId in hints)) return;
+    else delete hints[terminalId];
+    setShared("chat.working", hints);
   }
 
-  isThreadRunning(thread) {
-    if (!thread) return false;
-    const session = this.sessionFor(thread);
-    if (session?.running || session?.starting) return true;
-    const last = thread.messages?.[thread.messages.length - 1];
-    return Boolean(last && last.role === "assistant" && last.streaming);
-  }
-
-  ensureSession(thread, cx) {
-    const existing = this.sessionFor(thread);
-    if (existing) return existing;
-    const prefs = this.effectivePrefs();
-    const provider = thread.provider || prefs.provider;
-    const session = {
-      threadId: thread.id,
-      provider: provider === "codex" ? "codex" : "claude",
-      streamId: null,
-      fifoPath: "",
-      ready: false,
-      running: false,
-      starting: true,
-      stopping: false,
-      sessionId: thread.sessionId || null,
-      model: thread.model || "",
-      effort: thread.effort || prefs.effort || "",
-      permissionMode: thread.permissionMode ?? prefs.permissionMode ?? "",
-      pendingCommands: [],
-      prompt: null,
-      turnState: null,
-      assistantMsg: null,
-      turnId: null,
-      turnStartedAt: 0,
-      lastError: null,
-      lastStderr: "",
-      exitInfo: null,
-      staleTurnIds: new Set(),
-      restartOnIdle: false,
-      transport: null,
-      machine: thread.machine ?? null,
-      cwd: thread.cwd || this.currentContext().cwd || "",
-    };
-    if (!thread.chatTerminal) {
-      this.discoverTabRunner(thread);
-    }
-    if (thread.chatTerminal) {
-      const transport = this.ensureTransport(thread, cx);
-      if (transport) {
-        this.sessions.set(thread.id, session);
-        this.attachRunnerSession(session, thread, transport, cx);
-        return session;
-      }
-      // The old runner terminal is gone (core restarted, terminal exited): clear stale metadata and launch a fresh hc runner.
-      thread.chatTerminal = null;
-      thread.chatTerminalDetached = false;
-      thread.chatFifo = null;
-      thread.chatLog = null;
-      thread.chatRunDir = null;
-      thread.chatScript = null;
-    }
-    this.sessions.set(thread.id, session);
-    this.launchHcRunnerForSession(session, thread, cx);
-    return session;
-  }
-
-  // ---- Terminal-resident runner transport (hc-managed chat terminals) ----
-
-  runnerMetaOf(thread) {
-    if (!thread || !thread.chatTerminal) return null;
-    return {
-      chatTerminal: thread.chatTerminal,
-      chatTerminalDetached: Boolean(thread.chatTerminalDetached),
-      chatFifo: thread.chatFifo || "",
-      chatLog: thread.chatLog || "",
-      chatRunDir: thread.chatRunDir || "",
-      chatScript: thread.chatScript || "",
-      machine: thread.machine ?? null,
-      cwd: thread.cwd || "",
-    };
-  }
-
-  applyTabRunnerMeta(thread) {
-    const tabId = thread?.tabId || (typeof thread?.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-    const meta = tabId ? this.tabRunnerMeta.get(tabId) : null;
-    if (!meta || thread.chatTerminal) return;
-    thread.chatTerminal = meta.chatTerminal;
-    thread.chatTerminalDetached = Boolean(meta.chatTerminalDetached);
-    thread.chatFifo = meta.chatFifo;
-    thread.chatLog = meta.chatLog;
-    thread.chatRunDir = meta.chatRunDir;
-    thread.chatScript = meta.chatScript;
-  }
-
-  addressMatchesMachine(address, machine) {
-    const addr = String(address || "");
-    if (!addr) return false;
-    return machine ? addr.startsWith(`${machine}/`) : !addr.includes("/");
-  }
-
-  discoverTabRunner(thread) {
-    if (!thread || thread.chatTerminal) return false;
-    const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-    if (!tabId) return false;
-    const machine = thread.machine ?? null;
-    const localTab = this.stripMachineId(tabId, machine);
-    const localSpace = thread.spaceId ? this.stripMachineId(thread.spaceId, machine) : "";
-    const recs = (terminals() ?? []).filter(t => t && t.state === "live" && this.addressMatchesMachine(t.address, machine));
-    const found = recs.find(t => {
-      const labels = t.labels ?? {};
-      if (labels["herdr.chat"] !== "1" || !labels["herdr.chat.run"]) return false;
-      if (labels["herdr.chat.tab"] === tabId || labels["herdr.chat.tab"] === localTab) return true;
-      return labels["herdr.tab"] === localTab && (!localSpace || !labels["herdr.space"] || labels["herdr.space"] === localSpace);
-    }) ?? null;
-    if (!found) return false;
-    const runDir = String(found.labels["herdr.chat.run"] || "").replace(/\/+$/, "");
-    if (!runDir) return false;
-    thread.chatTerminal = found.address;
-    thread.chatTerminalDetached = !found.labels?.["herdr.tab"];
-    thread.chatRunDir = runDir;
-    thread.chatScript = `${runDir}/runner.py`;
-    thread.chatFifo = `${runDir}/in.fifo`;
-    thread.chatLog = `${runDir}/events.log`;
-    const meta = this.runnerMetaOf(thread);
-    if (meta) this.tabRunnerMeta.set(tabId, meta);
-    return true;
-  }
-
-  parseHcRunAddress(result) {
-    const out = String(result?.stdout ?? "").trim();
-    if (!out) return null;
-    try {
-      const parsed = JSON.parse(out);
-      const addr = parsed?.address ?? parsed?.terminal?.address ?? null;
-      if (typeof addr === "string" && addr.trim()) return addr.trim();
-    } catch {}
-    const match = out.match(/"address"\s*:\s*"([^"]+)"/);
-    return match ? match[1] : null;
-  }
-
-  async prepareRunnerFiles(machine, rawId) {
-    const safe = String(rawId || makeId("run")).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 36) || makeId("run");
-    const id = `${safe}-${Math.random().toString(36).slice(2, 6)}`;
-    const runDir = machine ? `/tmp/herdr-chat-${id}` : `${appHome()}/data/chat/runs/${id}`;
-    const script = `${runDir}/runner.py`;
-    const fifo = `${runDir}/in.fifo`;
-    const log = `${runDir}/events.log`;
-    if (machine) {
-      const mk = await exec("sh", ["-c", `mkdir -p ${shellQuote(runDir)} && : > ${shellQuote(log)}`], { on: machine, timeout: 10000 });
-      if (!mk || mk.code !== 0) throw new Error((mk?.stderr || mk?.stdout || "cannot prepare chat runner folder").trim());
-      await this.writeRunnerFile(machine, script, BRIDGE_SCRIPT);
-    } else {
-      await this.writeRunnerFile(null, script, BRIDGE_SCRIPT);
-      const existingLog = await readTextFile(log).catch(() => null);
-      await writeTextFile(log, "", existingLog);
-    }
-    return { id, runDir, script, fifo, log };
-  }
-
-  launchHcRunnerForSession(session, thread, cx) {
-    cx.spawn(async cx => {
-      try {
-        if (typeof hc !== "function") throw new Error("herdr-core (hc) is unavailable");
-        const machine = session.machine ?? null;
-        const cwd = session.cwd || "";
-        const { runDir, script, fifo, log } = await this.prepareRunnerFiles(machine, thread.id);
-        if (this.sessions.get(thread.id) !== session) return;
-        const runnerArgv = ["python3", "-u", script, ...bridgeArgs({
-          provider: session.provider,
-          cwd,
-          model: session.model,
-          effort: session.effort,
-          permissionMode: session.permissionMode,
-          resumeId: session.sessionId || "",
-          fifoPath: fifo,
-          logPath: log,
-        })];
-        const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-        const args = ["run", "--json", "--bg", "--keep", "--no-parent"];
-        if (machine) args.push("--on", machine);
-        if (cwd) args.push("--cwd", cwd);
-        args.push("--label", "herdr.chat=1");
-        args.push("--label", `herdr.chat.thread=${thread.id}`);
-        args.push("--label", `herdr.chat.run=${runDir}`);
-        if (tabId) args.push("--label", `herdr.chat.tab=${tabId}`);
-        args.push("--", ...loginShellArgv(runnerArgv));
-        const r = await hc(args);
-        const address = r && r.code === 0 ? this.parseHcRunAddress(r) : null;
-        if (!address) {
-          const detail = String(r?.stderr || r?.stdout || "").trim();
-          throw new Error(detail || "hc run did not return a terminal address");
-        }
-        if (this.sessions.get(thread.id) !== session) {
-          hc(["kill", address]).catch(() => {});
-          return;
-        }
-        thread.chatTerminal = address;
-        thread.chatTerminalDetached = true;
-        thread.chatFifo = fifo;
-        thread.chatLog = log;
-        thread.chatRunDir = runDir;
-        thread.chatScript = script;
-        this.freshRunnerThreads.add(thread.id);
-        const meta = this.runnerMetaOf(thread);
-        if (tabId && meta) this.tabRunnerMeta.set(tabId, meta);
-        const transport = this.ensureTransport(thread, cx, { assumeLive: true });
-        if (!transport) throw new Error("Could not attach to chat runner transport");
-        this.attachRunnerSession(session, thread, transport, cx);
-        this.persist();
-        this.publishChatAgents();
-        cx.notify();
-      } catch (err) {
-        if (this.sessions.get(thread.id) !== session) return;
-        session.lastError = String(err?.message ?? err ?? "Failed to start chat session in hc");
-        thread.bannerError = session.lastError;
-        this.handleSessionExit(session, thread, cx);
-      }
-    });
-  }
-
-  stripMachineId(id, machine) {
-    const text = String(id || "");
-    if (machine && text.startsWith(machine + "/")) return text.slice(machine.length + 1);
-    return text;
-  }
-
-  runnerTerminalLive(address) {
-    if (!address) return false;
-    return (terminals() ?? []).some(t => t && t.address === address && t.state === "live");
-  }
-
-  runnerTerminalBusy(address) {
-    if (!address) return false;
-    const rec = (terminals() ?? []).find(t => t && t.address === address && t.state === "live");
-    return Boolean(rec && (rec.status === "working" || rec.status === "blocked"));
-  }
-
-  // After an app restart or mod reload, reattach to any live `hc` chat runner
-  // that is still running a turn (or finished one while the app was closed) and
-  // replay its active turn from `events.log` before resuming live tailing.
-  reattachLiveRunners(cx) {
-    if (checking() || !cx) return;
-    const liveList = (terminals() ?? []).filter(t => t && t.state === "live" && t.address);
-    if (!liveList.length) return;
-    const liveByAddr = new Map(liveList.map(t => [t.address, t]));
-    const prefs = this.effectivePrefs();
-    let attached = false;
-    for (const thread of this.threads) {
-      if (!thread || this.sessions.has(thread.id)) continue;
-      if (!thread.chatTerminal) this.discoverTabRunner(thread);
-      const addr = thread.chatTerminal;
-      if (!addr || !thread.chatLog || !thread.chatFifo) continue;
-      const termRec = liveByAddr.get(addr);
-      if (!termRec) continue;
-      const key = `${thread.id}:${addr}`;
-      if (this.reattachedRunners.has(key)) continue;
-      const termBusy = termRec.status === "working" || termRec.status === "blocked";
-      const lastMsg = thread.messages?.[thread.messages.length - 1] ?? null;
-      const unfinishedMsg = Boolean(
-        lastMsg && lastMsg.role === "assistant" && (
-          lastMsg.inProgress
-          || (!lastMsg.text && !lastMsg.error && !lastMsg.proposedPlan && !lastMsg.durationMs)
-        )
-      );
-      if (!termBusy && !unfinishedMsg) continue;
-      this.reattachedRunners.add(key);
-      const provider = thread.provider || prefs.provider;
-      const assistantMsg = lastMsg?.role === "assistant" ? lastMsg : null;
-      if (assistantMsg && termBusy) {
-        assistantMsg.streaming = true;
-        assistantMsg.inProgress = true;
-      }
-      const session = {
-        threadId: thread.id,
-        provider: provider === "codex" ? "codex" : "claude",
-        streamId: null,
-        fifoPath: "",
-        ready: false,
-        running: Boolean(termBusy || unfinishedMsg),
-        starting: false,
-        stopping: false,
-        sessionId: thread.sessionId || null,
-        model: thread.model || "",
-        effort: thread.effort || prefs.effort || "",
-        permissionMode: thread.permissionMode ?? prefs.permissionMode ?? "",
-        pendingCommands: [],
-        prompt: null,
-        turnState: createTurnState(),
-        assistantMsg,
-        turnId: assistantMsg?.id ?? null,
-        turnStartedAt: assistantMsg?.at || Date.now(),
-        lastError: null,
-        lastStderr: "",
-        exitInfo: null,
-        staleTurnIds: new Set(),
-        restartOnIdle: false,
-        transport: null,
-        machine: thread.machine ?? null,
-        cwd: thread.cwd || "",
+  ensureTermSync(terminalId) {
+    let sync = this.termSync.get(terminalId);
+    if (!sync) {
+      sync = {
+        inFlight: false,
+        pid: null,
+        filePath: "",
+        byteOffset: 0,
+        startOffset: 0,
+        hasEarlier: false,
+        loadingEarlier: false,
+        lastEarlierAt: 0,
+        provider: null,
+        sessionId: null,
+        transcript: null,
+        hasLoaded: false,
+        loadFailed: false,
+        consecutiveErrors: 0,
+        sawSession: false,
+        screenPreview: "",
+        rawScreen: "",
+        screenPrompt: null,
+        activePrompt: null,
+        screenError: null,
+        pendingPrompt: null,
+        lastPollAt: 0,
       };
-      this.sessions.set(thread.id, session);
-      const transport = this.ensureTransport(thread, cx, {
-        replayThreadId: thread.id,
-        replayTurnId: session.turnId || "",
-      });
-      if (transport) {
-        this.attachRunnerSession(session, thread, transport, cx);
-        attached = true;
-      } else {
-        this.sessions.delete(thread.id);
+      this.termSync.set(terminalId, sync);
+    }
+    return sync;
+  }
+
+  updateThreadFromTerminal(thread, sync) {
+    thread.sessionId = sync.sessionId;
+    thread.bannerError = null;
+    const firstUser = sync.transcript?.messages.find(m => m.role === "user" && m.text);
+    if (firstUser) thread.title = deriveThreadTitle(firstUser.text);
+  }
+
+  bindTerminalSession(ctx, sync, provider, sessionId) {
+    const sameSession = sync.provider === provider && sync.sessionId === sessionId;
+    if (sameSession) return false;
+
+    sync.provider = provider;
+    sync.sessionId = sessionId;
+    sync.filePath = "";
+    sync.byteOffset = 0;
+    sync.startOffset = 0;
+    sync.hasEarlier = false;
+    sync.loadingEarlier = false;
+    sync.transcript = null;
+    sync.sawSession ||= Boolean(provider);
+    sync.screenPreview = "";
+    // An optimistic prompt belongs to the session it was sent to. A prompt
+    // that launched an agent has no session yet; keep it for the first poll.
+    if (sync.pendingPrompt) {
+      if (sync.pendingPrompt.sessionId) {
+        sync.pendingPrompt = null;
+        this.setWorkingHint(ctx.terminalId, false);
+      } else if (sessionId) {
+        sync.pendingPrompt.sessionId = sessionId;
       }
     }
-    if (attached) {
-      this.publishChatAgents(cx);
-      cx.notify?.();
-    }
-  }
 
-  ensureTransport(thread, cx, { assumeLive = false, replayThreadId = "", replayTurnId = "" } = {}) {
-    const addr = thread?.chatTerminal;
-    if (!addr || !thread.chatLog || !thread.chatFifo) return null;
-    const existing = this.transports.get(addr);
-    if (existing && !existing.done) return existing;
-    if (!assumeLive && !this.runnerTerminalLive(addr)) return null;
-    const fresh = this.freshRunnerThreads.has(thread.id);
-    const transport = {
-      addr,
-      terminal: addr,
-      machine: thread.machine ?? null,
-      fifoPath: thread.chatFifo,
-      logPath: thread.chatLog,
-      // Both fresh and reattached transports stay unready until ready/offset resolves,
-      // preventing reattached sends from racing ahead of log sync.
-      ready: false,
-      fresh,
-      replayThreadId: fresh ? "" : String(replayThreadId || ""),
-      replayTurnId: fresh ? "" : String(replayTurnId || ""),
-      started: false,
-      done: false,
-      startedAt: Date.now(),
-      byteOffset: 0,
-      streamId: null,
-      pendingCommands: [],
-      sessions: new Map(),
-    };
-    this.transports.set(addr, transport);
-    this.startTransportTail(transport, cx);
-    return transport;
-  }
-
-  attachRunnerSession(session, thread, transport, cx) {
-    session.transport = transport;
-    session.threadId = thread.id;
-    transport.sessions.set(thread.id, session);
-    if (transport.ready) {
-      session.fifoPath = transport.fifoPath;
-      session.ready = true;
-      session.starting = false;
-      this.flushSessionCommands(session, thread, cx);
+    const thread = this.findThread(ctx);
+    if (thread) {
+      thread.sessionId = sessionId;
+      thread.title = "New chat";
+      thread.bannerError = null;
     }
-  }
-
-  enrichRunnerCommand(session, thread, command) {
-    const out = { ...command, threadId: thread.id };
-    if (out.cmd === "user" || out.cmd === "steer" || out.cmd === "start") {
-      if (!("resumeId" in out)) out.resumeId = thread.sessionId || "";
-      if (!("provider" in out)) out.provider = thread.provider || session.provider;
+    if (this.lastScopeKey === ctx.scopeKey) {
+      this.selectedText = "";
+      this.requestScrollBottom(true);
     }
-    return out;
-  }
-
-  flushSessionCommands(session, thread, cx) {
-    const queued = session.pendingCommands.splice(0);
-    const transport = session.transport;
-    const localQueued = transport?.pendingCommands?.splice(0) ?? [];
-    const all = [...localQueued, ...queued];
-    if (!all.length) return;
-    cx.spawn(async cx => {
-      for (const rawCmd of all) {
-        if (this.sessions.get(thread.id) !== session || !session.ready || !session.fifoPath) break;
-        const cmd = transport ? this.enrichRunnerCommand(session, thread, rawCmd) : rawCmd;
-        try {
-          await writeFifoCommand(session.fifoPath, cmd, { machine: session.machine });
-        } catch (err) {
-          this.handleCommandWriteError(session, thread, cmd, err, cx);
-          break;
-        }
-      }
-    });
-  }
-
-  markTransportReady(transport, cx) {
-    transport.ready = true;
-    for (const [threadId, session] of [...transport.sessions]) {
-      const thread = this.threads.find(t => t.id === threadId);
-      if (!thread) continue;
-      if (!session.ready) {
-        session.fifoPath = transport.fifoPath;
-        session.ready = true;
-        session.starting = false;
-        this.flushSessionCommands(session, thread, cx);
-      }
-    }
-    if (transport.pendingCommands?.length) {
-      const pending = transport.pendingCommands.splice(0);
-      cx.spawn(async () => {
-        for (const cmd of pending) {
-          try { await writeFifoCommand(transport.fifoPath, cmd, { machine: transport.machine }); } catch {}
-        }
-      });
-    }
-    cx?.notify?.();
-  }
-
-  startTransportTail(transport, cx) {
-    if (transport.started || transport.done) return;
-    transport.started = true;
-    cx.spawn(async cx => {
-      if (!transport.fresh) {
-        if (transport.replayThreadId) {
-          // Reattached to an in-flight (or just-finished) turn after restart:
-          // replay the turn's events from events.log and pick up from its exact EOF offset.
-          let sawTurnEvent = false;
-          try {
-            const r = await exec(
-              "python3",
-              ["-c", RUNNER_SYNC_SCRIPT, transport.logPath, transport.replayThreadId, transport.replayTurnId || ""],
-              { on: transport.machine || undefined, timeout: 15000 },
-            );
-            if (r && r.code === 0 && r.stdout) {
-              for (const raw of String(r.stdout).split(/\r?\n/)) {
-                const line = raw.trim();
-                if (!line || !line.startsWith("{")) continue;
-                let parsed;
-                try { parsed = JSON.parse(line); } catch { continue; }
-                if (parsed.t === "__sync_offset__") {
-                  transport.byteOffset = Number(parsed.offset) || 0;
-                  continue;
-                }
-                if (parsed.t === "ready") {
-                  if (parsed.fifo) transport.fifoPath = String(parsed.fifo);
-                  continue;
-                }
-                if (parsed.t === "turn" || parsed.t === "agent" || parsed.t === "notify" || parsed.t === "prompt") {
-                  sawTurnEvent = true;
-                }
-                this.handleRunnerLogLine(transport, line, cx);
-              }
-            }
-          } catch {}
-          if (this.transports.get(transport.addr) !== transport || transport.done) return;
-          const reattached = transport.sessions.get(transport.replayThreadId);
-          if (reattached && reattached.running && !reattached.prompt && !this.runnerTerminalBusy(transport.terminal)) {
-            // The runner is idle and no completion event was in the log: clear the spinner.
-            reattached.running = false;
-            if (reattached.assistantMsg) {
-              reattached.assistantMsg.streaming = false;
-              reattached.assistantMsg.inProgress = false;
-              if (!sawTurnEvent && !reattached.assistantMsg.text && !reattached.assistantMsg.error) {
-                reattached.assistantMsg.error = "Chat turn ended while the window was closed.";
-              }
-            }
-            reattached.assistantMsg = null;
-            reattached.turnState = null;
-            this.persist();
-            this.publishChatAgents(cx);
-          }
-          this.markTransportReady(transport, cx);
-        } else {
-          // Reattached to an idle runner after restart: read the current log length BEFORE
-          // flushing any queued commands so new events are never skipped.
-          try {
-            const r = await exec("python3", ["-c", "import os,sys\nprint(os.path.getsize(sys.argv[1]))", transport.logPath], { on: transport.machine || undefined, timeout: 5000 });
-            if (r && r.code === 0) transport.byteOffset = Number(String(r.stdout || "").trim()) || 0;
-          } catch {}
-          if (this.transports.get(transport.addr) !== transport || transport.done) return;
-          this.markTransportReady(transport, cx);
-        }
-      }
-      if (this.transports.get(transport.addr) !== transport || transport.done) return;
-      if (transport.machine) await this.followRemoteTransport(transport, cx);
-      else await this.followLocalTransport(transport, cx);
-      if (this.transports.get(transport.addr) === transport) this.finishTransport(transport, cx);
-    });
-  }
-
-  async followLocalTransport(transport, cx) {
-    let restarts = 0;
-    while (!transport.done && this.transports.get(transport.addr) === transport) {
-      let sid;
-      try {
-        sid = streamStart("python3", ["-u", "-c", TAIL_SCRIPT, transport.logPath, String(transport.byteOffset)]);
-      } catch (err) {
-        transport.lastError = String(err?.message ?? err ?? "Chat log tail failed");
-        await cx.sleep(400);
-        continue;
-      }
-      transport.streamId = sid;
-      try {
-        for (;;) {
-          const ev = await streamNext(sid);
-          if (!ev) break;
-          if (transport.done || this.transports.get(transport.addr) !== transport) break;
-          if (ev.kind === "stdout") {
-            const line = String(ev.line ?? "");
-            transport.byteOffset += utf8ByteLength(line) + 1;
-            if (!line) continue;
-            this.handleRunnerLogLine(transport, line, cx);
-          } else if (ev.kind === "error") {
-            transport.lastError = ev.message || "Chat log tail error";
-            break;
-          } else if (ev.kind === "exit") {
-            break;
-          }
-        }
-      } finally {
-        try { streamStop(sid); } catch {}
-        if (transport.streamId === sid) transport.streamId = null;
-      }
-      if (transport.done || this.transports.get(transport.addr) !== transport) break;
-      if (!this.runnerTerminalLive(transport.terminal)) break;
-      restarts += 1;
-      if (restarts > 10) break;
-      await cx.sleep(150);
-    }
-  }
-
-  async followRemoteTransport(transport, cx) {
-    let failures = 0;
-    let lastDataAt = Date.now();
-    while (!transport.done && this.transports.get(transport.addr) === transport) {
-      let r = null;
-      try {
-        r = await exec(
-          "python3",
-          ["-c", REMOTE_WAIT_SCRIPT, transport.logPath, String(transport.byteOffset), "10"],
-          { on: transport.machine, timeout: 15000 },
-        );
-      } catch (err) {
-        transport.lastError = String(err?.message ?? err ?? "Chat stream error");
-        failures += 1;
-        if (failures >= 6) break;
-        await cx.sleep(500);
-        continue;
-      }
-      if (transport.done || this.transports.get(transport.addr) !== transport) break;
-      if (!r || r.code !== 0) {
-        failures += 1;
-        if (failures >= 20) break;
-        await cx.sleep(500);
-        continue;
-      }
-      failures = 0;
-      const chunk = String(r.stdout ?? "");
-      if (chunk) {
-        lastDataAt = Date.now();
-        transport.byteOffset += utf8ByteLength(chunk);
-        for (const piece of chunk.split(/\r?\n/)) {
-          const line = piece.trim();
-          if (!line) continue;
-          this.handleRunnerLogLine(transport, line, cx);
-        }
-      } else {
-        await cx.sleep(100);
-        if (Date.now() - lastDataAt >= 5000) {
-          if (!this.runnerTerminalLive(transport.terminal)) break;
-          lastDataAt = Date.now();
-        }
-      }
-    }
-  }
-
-  handleRunnerLogLine(transport, line, cx) {
-    if (!line || !line.startsWith("{")) return;
-    let msg;
-    try { msg = JSON.parse(line); } catch { return; }
-    if (!msg || typeof msg !== "object") return;
-    const tid = msg.threadId ? String(msg.threadId) : "";
-    if (msg.t === "ready") {
-      if (msg.fifo) transport.fifoPath = String(msg.fifo);
-      this.markTransportReady(transport, cx);
-      return;
-    }
-    if (msg.t === "session" && msg.sessionId && tid) {
-      const target = this.threads.find(t => t.id === tid);
-      if (target && target.sessionId !== String(msg.sessionId)) {
-        target.sessionId = String(msg.sessionId);
-        this.persist();
-      }
-    }
-    let session = tid ? transport.sessions.get(tid) : null;
-    if (!session && !tid && transport.sessions.size === 1) session = transport.sessions.values().next().value;
-    if (!session) return;
-    const thread = this.threads.find(t => t.id === (session.threadId || tid));
-    if (!thread) return;
-    if (msg.t === "exit") {
-      // A client-initiated stop already detached the stopped session; do not let
-      // its late `exit` line tear down a replacement session on the same thread.
-      if (msg.stopped) return;
-      session.exitInfo = msg;
-      this.handleTransportSessionExit(session, thread, cx);
-      return;
-    }
-    this.handleBridgeMessage(session, thread, msg, cx);
-  }
-
-  handleTransportSessionExit(session, thread, cx) {
-    if (this.sessions.get(thread.id) !== session) return;
-    const transport = session.transport;
-    if (transport) transport.sessions.delete(thread.id);
-    this.finalizeSessionExit(session, thread, cx);
-  }
-
-  stopTransport(transport) {
-    if (!transport || transport.done) return;
-    transport.done = true;
-    if (transport.streamId) {
-      try { streamStop(transport.streamId); } catch {}
-      transport.streamId = null;
-    }
-    if (this.transports.get(transport.addr) === transport) this.transports.delete(transport.addr);
-  }
-
-  finishTransport(transport, cx) {
-    if (!transport) return;
-    if (this.transports.get(transport.addr) === transport) this.transports.delete(transport.addr);
-    if (transport.done) return;
-    transport.done = true;
-    if (transport.streamId) {
-      try { streamStop(transport.streamId); } catch {}
-      transport.streamId = null;
-    }
-    for (const [tid, session] of [...transport.sessions]) {
-      transport.sessions.delete(tid);
-      const thread = this.threads.find(t => t.id === tid);
-      if (thread) this.handleTransportSessionExit(session, thread, cx);
-    }
-  }
-
-  checkTransports(cx) {
-    if (checking() || !this.transports.size) return;
-    for (const transport of [...this.transports.values()]) {
-      if (transport.done) continue;
-      if (this.runnerTerminalLive(transport.terminal)) continue;
-      const grace = transport.machine ? 10000 : 5000;
-      if (transport.fresh && Date.now() - transport.startedAt < grace) continue;
-      this.finishTransport(transport, cx);
-    }
-  }
-
-  cleanupOrphanTransports() {
-    for (const transport of [...this.transports.values()]) {
-      if (!transport.done) {
-        const used = this.threads.some(t => t.chatTerminal === transport.terminal);
-        if (!used) this.stopTransport(transport);
-      }
-    }
-  }
-
-  attachStream(session, thread, cx) {
-    const argv = bridgeArgv({
-      provider: session.provider,
-      cwd: session.cwd,
-      model: session.model,
-      effort: session.effort,
-      permissionMode: session.permissionMode,
-      resumeId: session.sessionId || "",
-    });
-    let streamId;
-    try {
-      streamId = streamStart(argv[0], argv.slice(1), {
-        cwd: session.cwd || undefined,
-        on: session.machine || undefined,
-      });
-    } catch (err) {
-      session.lastError = String(err?.message ?? err ?? "Failed to start chat session");
-      thread.bannerError = session.lastError;
-      this.sessions.delete(thread.id);
-      return;
-    }
-    session.streamId = streamId;
-    cx.spawn(async cx => {
-      try {
-        for (;;) {
-          const ev = await streamNext(streamId);
-          if (!ev) break;
-          if (this.sessions.get(thread.id) !== session) break;
-          this.handleStreamEvent(session, thread, ev, cx);
-        }
-      } finally {
-        this.handleSessionExit(session, thread, cx);
-      }
-    });
-  }
-
-  async remoteTmuxAvailable(machine) {
-    if (this.remoteTmux.has(machine)) return this.remoteTmux.get(machine);
-    let ok = false;
-    try {
-      const r = await exec("sh", ["-c", "command -v tmux >/dev/null 2>&1"], { on: machine, timeout: 5000 });
-      ok = Boolean(r && r.code === 0);
-    } catch {}
-    this.remoteTmux.set(machine, ok);
-    return ok;
-  }
-
-  async writeRemoteFile(machine, path, text) {
-    const hex = encodeUtf8Hex(text);
-    for (let i = 0; i < hex.length; i += REMOTE_WRITE_CHARS) {
-      const r = await exec("python3", ["-c", REMOTE_APPEND_SCRIPT, path, hex.slice(i, i + REMOTE_WRITE_CHARS)], { on: machine, timeout: 30000 });
-      if (!r || r.code !== 0) throw new Error((r?.stderr || r?.stdout || `cannot write ${path} on ${machine}`).trim());
-    }
-  }
-
-  async startRemoteSession(session, thread, cx) {
-    const machine = session.machine;
-    if (!(await this.remoteTmuxAvailable(machine))) return false;
-    const paths = remotePaths(makeId("r").replace(/[^a-zA-Z0-9_-]/g, ""));
-    const setup = `mkdir -p ${shellQuote(paths.dir)} && rm -f ${shellQuote(paths.script)} ${shellQuote(paths.runner)} && : > ${shellQuote(paths.log)}`;
-    const prepared = await exec("sh", ["-c", setup], { on: machine, timeout: 10000 });
-    if (!prepared || prepared.code !== 0) throw new Error((prepared?.stderr || prepared?.stdout || `cannot prepare ${paths.dir}`).trim());
-    await this.writeRemoteFile(machine, paths.script, BRIDGE_SCRIPT);
-    await this.writeRemoteFile(machine, paths.runner, REMOTE_RUNNER_SCRIPT);
-    const chmod = await exec("sh", ["-c", `chmod 700 ${shellQuote(paths.runner)}`], { on: machine, timeout: 5000 });
-    if (!chmod || chmod.code !== 0) throw new Error((chmod?.stderr || chmod?.stdout || "cannot chmod remote chat runner").trim());
-    await exec("tmux", ["kill-session", "-t", paths.tmux], { on: machine, timeout: 5000 }).catch(() => null);
-    const args = [
-      "python3", "-u", paths.script,
-      ...bridgeArgs({
-        provider: session.provider,
-        cwd: session.cwd,
-        model: session.model,
-        effort: session.effort,
-        permissionMode: session.permissionMode,
-        resumeId: session.sessionId || "",
-      }),
-    ];
-    const launch = remoteLaunchCommand(paths, args);
-    const r = await exec("tmux", ["new-session", "-d", "-s", paths.tmux, launch], { on: machine, cwd: paths.dir, timeout: 15000 });
-    if (!r || r.code !== 0) throw new Error((r?.stderr || r?.stdout || "cannot start tmux chat session").trim());
-    const remote = { paths, machine, byteOffset: 0, lastDataAt: Date.now(), done: false };
-    session.remote = remote;
-    if (this.sessions.get(thread.id) !== session) {
-      this.cleanupRemote(remote);
-      return true;
-    }
-    this.followRemoteSession(session, thread, remote, cx);
     return true;
   }
 
-  async remoteTmuxSessionAlive(machine, name) {
+  isTerminalBusy(terminalId, termInfo) {
+    if (!terminalId) return false;
+    const sync = this.termSync.get(terminalId);
+    const status = termInfo?.status;
+    if (status === "blocked" || status === "error") return false;
+    if (sync?.activePrompt) return false;
+    if (sync?.pendingPrompt) return true;
+    return status === "working";
+  }
+
+  layoutRoot() {
+    if (typeof layout !== "function") return null;
     try {
-      const r = await exec("tmux", ["has-session", "-t", name], { on: machine, timeout: 5000 });
-      if (!r) return null;
-      return r.code === 0;
+      const l = layout();
+      return l?.root ?? l ?? null;
     } catch {
       return null;
     }
   }
 
-  followRemoteSession(session, thread, remote, cx) {
-    cx.spawn(async cx => {
-      let failures = 0;
-      while (this.sessions.get(thread.id) === session && !remote.done) {
-        let r = null;
-        try {
-          r = await exec(
-            "python3",
-            ["-c", REMOTE_WAIT_SCRIPT, remote.paths.log, String(remote.byteOffset), "10"],
-            { on: remote.machine, timeout: 15000 },
-          );
-        } catch (err) {
-          session.lastError = String(err?.message ?? err ?? "Chat stream error");
-          failures += 1;
-          if (failures >= 6) break;
-          await cx.sleep(500);
-          continue;
-        }
-        if (this.sessions.get(thread.id) !== session || remote.done) break;
-        if (!r || r.code !== 0) {
-          const text = String(r?.stderr || r?.stdout || "").trim();
-          if (text) session.lastStderr = text;
-          failures += 1;
-          if (failures >= 20) {
-            session.lastError = session.lastError || session.lastStderr || "Remote chat log is unavailable";
-            break;
-          }
-          await cx.sleep(500);
-          continue;
-        }
-        failures = 0;
-        const chunk = String(r.stdout ?? "");
-        if (chunk) {
-          remote.lastDataAt = Date.now();
-          remote.byteOffset += utf8ByteLength(chunk);
-          let bridgeEnded = false;
-          for (const piece of chunk.split(/\r?\n/)) {
-            const line = piece.trim();
-            if (!line) continue;
-            if (!line.startsWith("{")) {
-              session.lastStderr = line;
-              continue;
-            }
-            let msg;
-            try { msg = JSON.parse(line); } catch { session.lastStderr = line; continue; }
-            if (msg.t === "runner_exit") {
-              if (!session.exitInfo) {
-                session.exitInfo = { code: typeof msg.code === "number" ? msg.code : 1, stderr: session.lastStderr || "" };
-              }
-              bridgeEnded = true;
-              break;
-            }
-            this.handleBridgeMessage(session, thread, msg, cx);
-            if (msg.t === "exit") {
-              bridgeEnded = true;
-              break;
-            }
-          }
-          if (bridgeEnded) break;
-        } else {
-          await cx.sleep(100);
-          if (Date.now() - remote.lastDataAt >= 30000) {
-            const alive = await this.remoteTmuxSessionAlive(remote.machine, remote.paths.tmux);
-            if (this.sessions.get(thread.id) !== session || remote.done) break;
-            if (alive === false) {
-              if (!session.exitInfo) session.lastError = session.lastError || "Chat session ended unexpectedly.";
-              break;
-            }
-            remote.lastDataAt = Date.now();
-          }
-        }
-      }
-      this.cleanupRemote(remote);
-      if (this.sessions.get(thread.id) === session) this.handleSessionExit(session, thread, cx);
-    });
+  chatTerminalNode() {
+    return findLayoutNode(this.layoutRoot(), "chat-terminal");
   }
 
-  cleanupRemote(remote) {
-    if (!remote || remote.done) return;
-    remote.done = true;
-    if (!remote.machine) return;
-    exec("tmux", ["kill-session", "-t", remote.paths.tmux], { on: remote.machine, timeout: 5000 }).catch(() => {});
-    exec("sh", ["-c", `rm -rf ${shellQuote(remote.paths.dir)}`], { on: remote.machine, timeout: 5000 }).catch(() => {});
+  isChatTerminalOpen() {
+    const node = this.chatTerminalNode();
+    return Boolean(node && !node.hidden);
   }
 
-  handleStreamEvent(session, thread, ev, cx) {
-    if (!ev) return;
-    if (ev.kind === "stdout") {
-      const line = String(ev.line ?? "").trim();
-      if (!line.startsWith("{")) return;
-      let msg;
-      try { msg = JSON.parse(line); } catch { return; }
-      this.handleBridgeMessage(session, thread, msg, cx);
-      return;
-    }
-    if (ev.kind === "stderr") {
-      if (ev.line) session.lastStderr = ev.line;
-      return;
-    }
-    if (ev.kind === "error") {
-      session.lastError = ev.message || "Chat session error";
-      return;
-    }
-    if (ev.kind === "exit") {
-      session.exitCode = typeof ev.code === "number" ? ev.code : 0;
-    }
-  }
-
-  handleBridgeMessage(session, thread, msg, cx) {
-    if (!msg || typeof msg !== "object") return;
-    const kind = msg.t;
-    const turnId = msg.turnId == null ? "" : String(msg.turnId);
-    const staleTurn = Boolean(turnId && ((session.staleTurnIds && session.staleTurnIds.has(turnId)) || (session.turnId && turnId !== session.turnId)));
-    if (kind === "ready") {
-      session.fifoPath = String(msg.fifo || "") || session.fifoPath;
-      session.ready = true;
-      session.starting = false;
-      this.flushSessionCommands(session, thread, cx);
-      cx.notify();
-      return;
-    }
-    if (kind === "session") {
-      if (msg.sessionId) {
-        thread.sessionId = String(msg.sessionId);
-        session.sessionId = String(msg.sessionId);
-        this.persist();
-      }
-      return;
-    }
-    if (kind === "agent") {
-      if (staleTurn) return;
-      if (session.provider === "claude" && msg.msg) {
-        if (!session.turnState) session.turnState = createTurnState();
-        applyStreamLine("claude", session.turnState, JSON.stringify(msg.msg));
-        const m = msg.msg;
-        const terminalError = (m.type === "result" || m.is_api_error_message || m.isApiErrorMessage)
-          && session.turnState.error && !session.turnState.retry;
-        if (terminalError) {
-          // Show the failure as soon as the terminal error arrives even if the
-          // following `turn` event is delayed or lost in the log stream.
-          session.running = false;
-        }
-        this.syncAssistantFromTurn(session, thread);
-        cx.notify();
-      }
-      return;
-    }
-    if (kind === "notify") {
-      if (staleTurn) return;
-      if (session.provider === "codex") {
-        if (!session.turnState) session.turnState = createTurnState();
-        applyCodexAppServerNotification(session.turnState, msg.method, msg.params);
-        this.syncAssistantFromTurn(session, thread);
-        cx.notify();
-      }
-      return;
-    }
-    if (kind === "turn") {
-      if (staleTurn) return;
-      const status = String(msg.status || "");
-      if (status === "started") {
-        session.running = true;
-        session.starting = false;
-        session.stopping = false;
-        cx.notify();
-      } else if (status === "completed" || status === "interrupted" || status === "failed") {
-        this.finalizeTurn(session, thread, status, msg.error, cx);
-      }
-      return;
-    }
-    if (kind === "prompt") {
-      if (staleTurn) return;
-      const prompt = buildPromptFromBridge(msg);
-      session.prompt = prompt;
-      this.syncPromptUiState(prompt);
-      this.publishChatAgents();
-      cx.notify();
-      return;
-    }
-    if (kind === "resolved") {
-      if (staleTurn) return;
-      if (session.prompt && session.prompt.id === msg.id) {
-        session.prompt = null;
-        this.promptLastId = null;
-        this.publishChatAgents();
-        cx.notify();
-      }
-      return;
-    }
-    if (kind === "error") {
-      if (staleTurn) return;
-      const text = cleanProviderError(String(msg.message || "Provider error"));
-      if (text) {
-        thread.bannerError = text;
-        cx.notify();
-      }
-      return;
-    }
-    if (kind === "fatal") {
-      const text = cleanProviderError(String(msg.message || "Chat session failed to start"));
-      session.lastError = text;
-      thread.bannerError = text;
-      if (session.assistantMsg) this.finalizeTurn(session, thread, "failed", text, cx);
-      else this.replaceSessionEndedError(thread, text);
-      if (session.transport) {
-        // The runner terminal stays: the next message starts a fresh provider turn.
-        const transport = session.transport;
-        transport.sessions.delete(thread.id);
-        this.sessions.delete(thread.id);
-        session.ready = false;
-        session.starting = false;
-        this.persist();
-        this.publishChatAgents();
-        cx.notify();
-        return;
-      }
-      this.stopSessionProcess(thread.id, cx, { stopped: false });
-      cx.notify();
-      return;
-    }
-    if (kind === "exit") {
-      session.exitInfo = msg;
-    }
-  }
-
-  mergeThreadUsage(thread, st) {
-    if (!thread || !st) return;
-    if (st.usage && usageContextTokens(st.usage) > 0) {
-      const prevMax = thread.usage?.maxContextTokens ?? null;
-      const prevExplicit = thread.usage?.explicitMaxContextTokens ?? null;
-      const nextMax = st.usage.maxContextTokens ?? st.maxContextTokens ?? prevMax;
-      const nextExplicit = st.usage.explicitMaxContextTokens ?? st.maxContextTokens ?? prevExplicit;
-      thread.usage = {
-        ...st.usage,
-        ...(nextMax ? { maxContextTokens: nextMax } : {}),
-        ...(nextExplicit ? { explicitMaxContextTokens: nextExplicit } : {}),
-      };
-    } else if (st.maxContextTokens && thread.usage) {
-      thread.usage = {
-        ...thread.usage,
-        maxContextTokens: st.maxContextTokens,
-        explicitMaxContextTokens: st.maxContextTokens,
-      };
-    }
-  }
-
-  syncAssistantFromTurn(session, thread) {
-    const st = session.turnState;
-    const am = session.assistantMsg;
-    if (!st) return;
-    if (st.sessionId) {
-      thread.sessionId = st.sessionId;
-      session.sessionId = st.sessionId;
-    }
-    if (!am) return;
-    if (st.model || st.configuredModel) {
-      am.model = st.model || st.configuredModel;
-      if (!thread.model) thread.model = st.configuredModel || st.model;
-    }
-    am.text = st.text;
-    am.work = [...st.work];
-    if (st.proposedPlan) {
-      am.proposedPlan = {
-        title: proposedPlanTitle(st.proposedPlan.markdown),
-        markdown: st.proposedPlan.markdown,
-      };
-    }
-    if (st.todos?.length) thread.todos = st.todos;
-    this.mergeThreadUsage(thread, st);
-    am.retry = st.retry ?? null;
-    if (st.retry) {
-      // A new retry supersedes any transient failure from the previous attempt.
-      am.error = null;
-      if (thread.bannerError) thread.bannerError = null;
-    }
-    if (st.error) {
-      am.error = st.error;
-      if (!st.retry) am.streaming = false;
-      thread.bannerError = st.error;
-    }
-  }
-
-  finalizeTurn(session, thread, status, error, cx) {
-    session.running = false;
-    session.starting = false;
-    session.stopping = false;
-    const am = session.assistantMsg;
-    const st = session.turnState;
-    if (st) {
-      if (status !== "completed") {
-        for (const w of st.work ?? []) {
-          if (w.status === "running") w.status = status === "interrupted" ? "done" : "error";
-        }
-      }
-      this.syncAssistantFromTurn(session, thread);
-    }
-    if (am) {
-      if (st) {
-        am.text = st.text;
-        am.work = [...st.work];
-        if (st.proposedPlan) {
-          am.proposedPlan = {
-            title: proposedPlanTitle(st.proposedPlan.markdown),
-            markdown: st.proposedPlan.markdown,
-          };
-        }
-        if (st.todos?.length) thread.todos = st.todos;
-        this.mergeThreadUsage(thread, st);
-      }
-      am.streaming = false;
-      am.inProgress = false;
-      am.retry = null;
-      am.durationMs = st?.durationMs ?? (Date.now() - (session.turnStartedAt || Date.now()));
-      am.at = Date.now();
-      if (status === "interrupted") {
-        if (!am.text && !am.error) am.text = "*Stopped.*";
-      } else if (status === "failed") {
-        const text = cleanProviderError(String(error || st?.error || "Turn failed"));
-        am.error = text;
-        thread.bannerError = text;
-      } else if (st?.error) {
-        am.error = st.error;
-        thread.bannerError = st.error;
-      }
-      if (status === "completed" && !am.text && !am.error && !am.proposedPlan) {
-        am.error = "The agent finished its turn without a reply.";
-        thread.bannerError = am.error;
-      }
-    }
-    session.assistantMsg = null;
-    session.turnState = null;
-    session.prompt = null;
-    session.turnId = null;
-    if (this.promptLastId) this.promptLastId = null;
-    thread.updatedAt = Date.now();
-    thread.finishedAt = thread.updatedAt;
+  openFullTerminal() {
     const ctx = this.currentContext();
-    if (this.isChatViewShown() && this.findThread(ctx)?.id === thread.id) {
-      thread.seenAt = thread.finishedAt;
+    if (ctx?.tabId && typeof setShared === "function") {
+      const prev = shared("work.tabModes");
+      setShared("work.tabModes", { ...(prev && typeof prev === "object" ? prev : {}), [ctx.tabId]: "main" });
     }
-    if (status === "completed" || status === "failed") {
-      this.lastFinishedThreadId = thread.id;
+    run("layout.select", { stack: "work-mode", child: "main" });
+    if (typeof setShared === "function") setShared("work.mode", "main");
+  }
+
+  openChatTerminal(terminalId, { auto = false, focus = true } = {}) {
+    if (!this.chatTerminalNode()) {
+      this.openFullTerminal();
+      return;
     }
-    this.persist();
-    this.publishChatAgents();
-    cx?.notify();
-    if (session.restartOnIdle && this.sessions.get(thread.id) === session && !session.running) {
-      session.restartOnIdle = false;
-      const sid = session.sessionId || thread.sessionId;
-      this.stopSessionProcess(thread.id, cx, { stopped: false });
-      thread.sessionId = sid;
+    this.chatTerminalAutoOpened = Boolean(auto);
+    if (!auto) this.chatTerminalAutoKey = null;
+    run("layout.show", { id: "chat-terminal" });
+    if (focus && terminalId) {
+      run("pane.focus", { terminal: terminalId });
     }
   }
 
-  beginTurn(session, thread, assistantMsg, text, files, model, effort, permissionMode, cx) {
-    session.running = true;
-    session.starting = !session.ready;
-    session.stopping = false;
-    session.assistantMsg = assistantMsg;
-    session.turnState = createTurnState();
-    session.turnId = assistantMsg.id;
-    session.turnStartedAt = Date.now();
-    session.lastError = null;
-    this.sendSessionCommand(session, thread, {
-      cmd: "user",
-      turnId: assistantMsg.id,
-      text,
-      attachments: files,
-      model,
-      effort,
-      permissionMode,
-    }, cx);
+  closeChatTerminal({ focusInput = true } = {}) {
+    this.chatTerminalAutoOpened = false;
+    this.chatTerminalAutoKey = null;
+    if (this.chatTerminalNode()) {
+      run("layout.hide", { id: "chat-terminal" });
+    }
+    if (focusInput) {
+      try { this.input?.focus(); } catch {}
+    }
   }
 
-  handleSessionExit(session, thread, cx) {
-    if (this.sessions.get(thread.id) !== session) return;
-    this.finalizeSessionExit(session, thread, cx);
-  }
-
-  finalizeSessionExit(session, thread, cx) {
-    this.sessions.delete(thread.id);
-    session.ready = false;
-    session.fifoPath = "";
-    session.starting = false;
-    const wasRunning = session.running || Boolean(session.assistantMsg?.streaming);
-    if (wasRunning) {
-      const exitInfo = session.exitInfo || {};
-      const stderr = typeof exitInfo.stderr === "string" ? exitInfo.stderr.trim() : "";
-      let err = session.lastError
-        || (stderr ? cleanProviderError(stderr.split(/\r?\n/).slice(-3).join("\n")) : "")
-        || (session.lastStderr ? cleanProviderError(String(session.lastStderr).split(/\r?\n/).slice(-3).join("\n")) : "")
-        || SESSION_ENDED_MESSAGE;
-      if (/timed out after/i.test(err) && session.machine && !session.remote) {
-        err = `Remote chat session timed out on ${session.machine}: the core ends remote commands after 10 minutes. Install tmux there (or run the agent in a terminal) to keep long sessions alive.`;
+  toggleChatTerminal(ctx, activePrompt = null) {
+    if (!this.chatTerminalNode()) {
+      this.openFullTerminal();
+      return;
+    }
+    if (this.isChatTerminalOpen()) {
+      if (activePrompt?.kind === "raw-blocked" && ctx?.terminalId) {
+        this.dismissedRawPromptKeys.add(`${ctx.terminalId}:${activePrompt.id}`);
       }
-      this.finalizeTurn(session, thread, "failed", err, cx);
+      this.closeChatTerminal({ focusInput: true });
     } else {
-      session.running = false;
-      if (session.assistantMsg) {
-        session.assistantMsg.streaming = false;
-        session.assistantMsg = null;
-        session.turnState = null;
+      if (activePrompt?.kind === "raw-blocked" && ctx?.terminalId) {
+        this.dismissedRawPromptKeys.delete(`${ctx.terminalId}:${activePrompt.id}`);
       }
-      this.persist();
-      cx?.notify();
+      this.openChatTerminal(ctx?.terminalId, { auto: false, focus: true });
     }
   }
 
-  replaceSessionEndedError(thread, text) {
-    const last = thread?.messages?.[thread.messages.length - 1];
-    if (last?.role === "assistant" && last.error === SESSION_ENDED_MESSAGE) last.error = text;
-  }
+  syncAutoChatTerminal(ctx, activePrompt) {
+    if (checking()) return;
+    const root = this.layoutRoot();
+    const node = findLayoutNode(root, "chat-terminal");
+    if (!node) return;
+    const workMode = findLayoutNode(root, "work-mode");
+    if (workMode && workMode.active && workMode.active !== "chat") return;
 
-  handleCommandWriteError(session, thread, command, err, cx) {
-    if (err?.sessionEnded) {
-      // The bridge cleaned up its FIFO after we got its "ready" line. Let the
-      // stream's exit handler report the provider's own error (or stderr tail);
-      // only fall back to a generic error if the stream never closes.
-      if (cx?.timer?.after) {
-        cx.timer.after(500, cx => {
-          if (this.sessions.get(thread.id) === session) this.finalizeSessionExit(session, thread, cx);
-        });
+    const isOpen = !node.hidden;
+    if (activePrompt?.kind === "raw-blocked" && ctx?.terminalId) {
+      const key = `${ctx.terminalId}:${activePrompt.id}`;
+      if (!this.dismissedRawPromptKeys.has(key)) {
+        if (!isOpen && this.chatTerminalAutoKey !== key) {
+          this.chatTerminalAutoOpened = true;
+          this.chatTerminalAutoKey = key;
+          run("layout.show", { id: "chat-terminal" });
+          run("pane.focus", { terminal: ctx.terminalId });
+        } else if (isOpen && this.chatTerminalAutoOpened && this.chatTerminalAutoKey !== key) {
+          this.chatTerminalAutoKey = key;
+        }
       }
       return;
     }
-    if (this.sessions.get(thread.id) !== session) return;
-    const text = String(err?.message ?? err ?? "Failed to send to chat session");
-    thread.bannerError = text;
-    if ((command?.cmd === "user" || command?.cmd === "steer") && session.assistantMsg) {
-      this.finalizeTurn(session, thread, "failed", text, cx);
-    } else {
-      this.persist();
-      cx?.notify();
+
+    if (this.chatTerminalAutoOpened) {
+      this.chatTerminalAutoOpened = false;
+      this.chatTerminalAutoKey = null;
+      if (isOpen) {
+        run("layout.hide", { id: "chat-terminal" });
+        try { this.input?.focus(); } catch {}
+      }
     }
   }
 
-  sendSessionCommand(session, thread, command, cx) {
-    if (!session) return;
-    const outbound = this.enrichRunnerCommand(session, thread, command);
-    if (!session.ready) {
-      session.pendingCommands.push(outbound);
-      return;
-    }
-    cx.spawn(async cx => {
-      if (this.sessions.get(thread.id) !== session || !session.ready) return;
-      try {
-        await writeFifoCommand(session.fifoPath, outbound, { machine: session.machine });
-      } catch (err) {
-        this.handleCommandWriteError(session, thread, outbound, err, cx);
-      }
-    });
-  }
-
-  stopSessionProcess(threadId, cx, { stopped = false } = {}) {
-    const thread = this.threads.find(t => t.id === threadId) ?? null;
-    const session = this.sessions.get(threadId);
-    if (session) {
-      this.sessions.delete(threadId);
-      if (session.transport) {
-        const transport = session.transport;
-        transport.sessions.delete(threadId);
-        const stopCmd = { cmd: "stop", threadId };
-        if (transport.ready) {
-          writeFifoCommand(transport.fifoPath, stopCmd, { machine: session.machine }).catch(() => {});
-        } else {
-          transport.pendingCommands.push(stopCmd);
-        }
-      } else {
-        this.cleanupRemote(session.remote);
-        if (session.streamId) {
-          try { streamStop(session.streamId); } catch {}
-        }
-      }
-      if (thread && session.assistantMsg) {
-        const am = session.assistantMsg;
-        const st = session.turnState;
-        if (st) {
-          am.text = st.text;
-          am.work = [...st.work];
-          for (const w of am.work ?? []) {
-            if (w.status === "running") w.status = "done";
-          }
-        }
-        am.streaming = false;
-        am.inProgress = false;
-        am.at = Date.now();
-        if (stopped && !am.text && !am.error) am.text = "*Stopped.*";
-        session.assistantMsg = null;
-        session.turnState = null;
-      }
-      if (thread) {
-        thread.updatedAt = Date.now();
-        this.persist();
-        this.publishChatAgents();
-      }
-    } else if (thread) {
-      const last = thread.messages[thread.messages.length - 1];
-      if (last && last.role === "assistant" && last.streaming) {
-        last.streaming = false;
-        for (const w of last.work ?? []) {
-          if (w.status === "running") w.status = "done";
-        }
-        if (stopped && !last.text && !last.error) last.text = "*Stopped.*";
-        this.persist();
-      }
-    }
-    cx?.notify();
-  }
-
-  // ---- Workspace trust (replaces the terminal's trust folder dialog) ----
-
-  async ensureTrustCheck(provider, thread, ctx) {
-    const cwd = thread.cwd || ctx.cwd || "";
-    const machine = thread.machine ?? ctx.machine ?? null;
-    const key = `${provider}:${machine ?? ""}:${cwd}`;
-    const cached = this.trustChecks.get(key);
-    if (cached && !cached.loading) return cached;
-    this.trustChecks.set(key, { loading: true, trusted: false, path: cwd });
-    const homeDir = await this.resolveMachineHome(machine);
-    let res = { trusted: true, path: cwd };
+  readLiveTerminalRows(terminalId) {
+    if (!terminalId || typeof terminalRows !== "function") return null;
     try {
-      res = await isFolderTrusted({ provider, cwd, machine, homeDir });
-    } catch {}
-    const next = { loading: false, trusted: Boolean(res.trusted), path: res.path || cwd };
-    this.trustChecks.set(key, next);
-    return next;
-  }
-
-  restorePendingDraft(pending, ctx) {
-    const saved = pending?.savedDraft;
-    if (!saved) return;
-    const cur = this.currentContext();
-    if (cur.scopeKey === saved.scopeKey && !this.draft.trim() && !this.attachments.length && !(this.citations?.length)) {
-      this.draft = saved.draft;
-      this.attachments = saved.attachments;
-      this.citations = saved.citations;
-      try { this.input.set_value(this.draft); } catch {}
+      const probe = terminalRows(terminalId, 0, 1);
+      if (!probe || !Number.isFinite(probe.total) || probe.total <= 0) return null;
+      const count = Math.min(60, probe.total);
+      const from = Math.max(0, probe.total - count);
+      const slice = terminalRows(terminalId, from, count);
+      return slice ? rowsToPlainText(slice) : null;
+    } catch {
+      return null;
     }
   }
 
-  acceptTrust(thread, prompt, cx) {
-    const ctx = this.currentContext();
-    const provider = thread.provider || this.effectivePrefs().provider;
-    const pending = this.pendingTrustSends.get(thread.id) || null;
-    this.trustPrompts.delete(thread.id);
-    this.promptLastId = null;
-    this.promptSending = true;
-    cx.notify();
-    cx.spawn(async cx => {
-      try {
-        const machine = thread.machine ?? ctx.machine ?? null;
-        const homeDir = await this.resolveMachineHome(machine);
-        const res = await recordFolderTrusted({
-          provider,
-          cwd: thread.cwd || ctx.cwd || "",
-          machine,
-          homeDir,
-        });
-        if (!res.ok) {
-          thread.bannerError = res.error || "Could not record folder trust";
-          this.pendingTrustSends.delete(thread.id);
-          if (pending) this.restorePendingDraft(pending, ctx);
-          this.persist();
-          cx.notify();
-          return;
-        }
-        thread.trusted = true;
-        const key = `${provider}:${machine ?? ""}:${thread.cwd || ctx.cwd || ""}`;
-        this.trustChecks.set(key, { loading: false, trusted: true, path: res.path || thread.cwd || ctx.cwd });
-        this.pendingTrustSends.delete(thread.id);
-        if (pending) {
-          this.dispatchUserMessage(thread, ctx, pending.text, pending.files, { overridePrompt: pending.overridePrompt }, cx);
-        }
-        this.publishChatAgents();
-      } finally {
-        this.promptSending = false;
-        cx.notify();
-      }
-    });
+  activeTerminalPrompt(ctx, termInfo) {
+    if (!ctx?.terminalId) return null;
+    const sync = this.termSync.get(ctx.terminalId);
+    if (sync?.activePrompt) return sync.activePrompt;
+    // Even before the next async poll returns, compute synchronously from live VT rows or transcript.
+    const liveScreen = this.readLiveTerminalRows(ctx.terminalId) ?? sync?.rawScreen ?? "";
+    const provider = sync?.provider || detectTerminalProvider(termInfo) || null;
+    const isBlocked = termInfo?.status === "blocked" || termInfo?.status === "error";
+    const parsed = liveScreen ? parseTerminalScreenPrompt(liveScreen, { isBlocked, provider }) : null;
+    return mergeTerminalPrompt(parsed, sync?.transcript, termInfo, liveScreen);
   }
-
-  // ---- Interactive prompts from structured providers ----
 
   syncPromptUiState(prompt) {
     const nextId = prompt?.id ?? null;
@@ -1940,74 +804,62 @@ export default class Chat extends View {
     }
   }
 
-  respondToPrompt(cx, prompt, response) {
-    if (!prompt) return;
+  respondToTerminalPrompt(cx, prompt, response) {
     const ctx = this.currentContext();
-    const thread = this.activeThread(ctx);
-    if (prompt.kind === "trust") {
-      const decision = response?.type === "option" ? promptDecision(prompt, response.optionIndex) : "cancel";
-      if (decision === "trust") {
-        this.acceptTrust(thread, prompt, cx);
-        return;
-      }
-      const pending = this.pendingTrustSends.get(thread.id);
-      this.pendingTrustSends.delete(thread.id);
-      this.trustPrompts.delete(thread.id);
-      this.promptLastId = null;
-      if (pending) this.restorePendingDraft(pending, ctx);
-      this.publishChatAgents();
-      cx.notify();
-      return;
-    }
-    const session = this.sessionFor(thread);
-    if (!session) return;
-    let commandResponse = null;
-    if (response?.type === "question-answers") {
-      const answerMap = response.answers ?? this.promptAnswers ?? {};
-      const answers = {};
-      const questions = Array.isArray(prompt.questions) ? prompt.questions : [];
-      for (let i = 0; i < questions.length; i++) {
-        const q = questions[i];
-        const qId = q.id || `q-${i}`;
-        const ans = answerMap[qId] ?? {};
-        const labels = [];
-        for (const idx of Array.isArray(ans.selectedIndices) ? ans.selectedIndices : []) {
-          const label = q.options?.[idx]?.label;
-          if (label) labels.push(label);
-        }
-        const custom = String(ans.customText ?? "").trim();
-        if (custom) labels.push(custom);
-        if (labels.length) answers[qId] = labels.join(", ");
-      }
-      commandResponse = { answers };
-    } else if (response?.type === "option") {
-      commandResponse = { decision: promptDecision(prompt, response.optionIndex) };
-    } else if (response?.type === "feedback") {
-      commandResponse = { decision: "decline", feedback: String(response.text ?? "").trim() };
-    } else if (response?.type === "cancel") {
-      commandResponse = { decision: "cancel" };
-    } else {
-      return;
-    }
-    session.prompt = null;
-    this.promptLastId = null;
-    this.promptSending = false;
-    this.promptAnswers = {};
-    this.promptQuestionIndex = 0;
-    this.sendSessionCommand(session, thread, { cmd: "respond", id: prompt.id, response: commandResponse }, cx);
-    this.publishChatAgents(cx);
+    const terminalId = ctx.terminalId;
+    if (!terminalId || !prompt || this.promptSending) return;
+    const actions = buildTerminalPromptResponseActions(prompt, response);
+    if (!actions.length) return;
+
+    const sync = this.ensureTermSync(terminalId);
+    this.promptSending = true;
     cx.notify();
+
+    cx.spawn(async cx => {
+      try {
+        for (const action of actions) {
+          if (action.type === "keys" && Array.isArray(action.keys) && action.keys.length) {
+            const r = await hc(["keys", terminalId, ...action.keys]);
+            if (r.code !== 0) {
+              const thread = this.activeThread(ctx);
+              thread.bannerError = (r.stderr || r.stdout || `Failed to send key to ${terminalId}`).trim();
+              break;
+            }
+          } else if (action.type === "send") {
+            const r = await hc(["send", "--force", terminalId, action.text ?? ""]);
+            if (r.code !== 0) {
+              const thread = this.activeThread(ctx);
+              thread.bannerError = (r.stderr || r.stdout || `Failed to send reply to ${terminalId}`).trim();
+              break;
+            }
+          }
+        }
+        sync.activePrompt = null;
+        sync.screenPrompt = null;
+        this.promptLastId = null;
+        this.promptAnswers = {};
+        this.promptQuestionIndex = 0;
+        this.secretValue = "";
+        try { this.secretInput?.set_value(""); } catch {}
+        this.pollActiveTerminal(cx, true);
+      } catch (err) {
+        const thread = this.activeThread(ctx);
+        thread.bannerError = String(err?.message ?? err ?? "Failed to reply to terminal prompt");
+      } finally {
+        this.promptSending = false;
+        cx.notify();
+      }
+    });
   }
 
   submitSecretPrompt(cx) {
     const ctx = this.currentContext();
-    const thread = this.activeThread(ctx);
-    const prompt = this.activePrompt(thread);
+    const prompt = this.activeTerminalPrompt(ctx, this.getTerminalInfo(ctx.terminalId));
     if (!prompt || !prompt.secret) return;
     const val = this.secretValue;
     this.secretValue = "";
     try { this.secretInput?.set_value(""); } catch {}
-    this.respondToPrompt(cx, prompt, { type: "feedback", text: val });
+    this.respondToTerminalPrompt(cx, prompt, { type: "text", text: val });
   }
 
   toggleQuestionOption(prompt, qIdx, optIdx, cx) {
@@ -2037,7 +889,8 @@ export default class Chat extends View {
       cx.notify();
       return;
     }
-    this.respondToPrompt(cx, prompt, {
+    // Single-select on final (or only) question submits immediately (t3code parity)
+    this.respondToTerminalPrompt(cx, prompt, {
       type: "question-answers",
       answers: this.promptAnswers,
     });
@@ -2060,688 +913,432 @@ export default class Chat extends View {
       cx.notify();
       return;
     }
-    this.respondToPrompt(cx, prompt, {
+    this.respondToTerminalPrompt(cx, prompt, {
       type: "question-answers",
       answers: this.promptAnswers,
     });
   }
 
-  consumeChatLaunch(cx) {
-    const launch = shared("chat.launch");
-    if (!launch || typeof launch !== "object" || !launch.id) return;
-    if (this.lastLaunchId === launch.id) return;
-    this.lastLaunchId = launch.id;
-    try { setShared("chat.launch", null); } catch {}
-    const ctx = this.currentContext();
-    const prefs = this.effectivePrefs();
-    const provider = launch.provider === "codex" ? "codex" : "claude";
-    const provInfo = this.catalog?.providers?.find(p => p.id === provider);
-    const permissionMode = typeof launch.permissionMode === "string"
-      ? (launch.permissionMode || provInfo?.defaultMode || "")
-      : (prefs.permissionMode || provInfo?.defaultMode || "acceptEdits");
-    const model = launch.model || "";
-    const effort = launch.effort || prefs.effort || "high";
-    const cwd = launch.cwd || ctx.cwd || "";
-    const machine = launch.machine ?? ctx.machine ?? null;
-    const prompt = String(launch.prompt ?? "").trim();
-    const files = Array.isArray(launch.attachments)
-      ? launch.attachments.map(normalizeAttachment).filter(Boolean)
-      : [];
-    const title = deriveThreadTitle(prompt || baseName(cwd) || "New chat");
-    if (launch.createTab) {
-      this.consumeRunnerLaunch(launch, { ctx, provider, permissionMode, model, effort, cwd, machine, prompt, files, title }, cx);
-      return;
+  otherBlockedAgents(ctx) {
+    if (typeof agents !== "function") return [];
+    try {
+      return (agents() ?? []).filter(a => a && a.status === "blocked" && a.address && a.address !== ctx?.terminalId);
+    } catch {
+      return [];
     }
-    // Reuse the empty thread a scope auto-creates on first render.
-    const existing = this.findThread(ctx);
-    let thread;
-    if (existing && (existing.messages?.length ?? 0) === 0) {
-      thread = existing;
-      thread.title = title;
-      thread.cwd = cwd;
-      thread.machine = machine;
-      thread.provider = provider;
-      thread.model = model;
-      thread.effort = effort;
-      thread.permissionMode = permissionMode;
-      thread.sessionId = null;
-      thread.bannerError = null;
-      thread.trusted = false;
-      thread.tabId = ctx.tabId;
-      thread.updatedAt = Date.now();
-    } else {
-      thread = createThread({
-        scopeKey: ctx.scopeKey,
-        terminalId: null,
-        spaceId: ctx.spaceId,
-        tabId: ctx.tabId,
-        cwd,
-        machine,
-        prefs: { provider, model, effort, permissionMode },
-      });
-      thread.title = title;
-      this.threads.unshift(thread);
-    }
-    thread.agentVisible = true;
-    thread.finishedAt = null;
-    thread.seenAt = null;
-    this.activeMap[ctx.scopeKey] = thread.id;
-    if (ctx.tabId) run("tab.rename", { id: ctx.tabId, name: title });
-    this.persist();
-    if (prompt || files.length) {
-      this.sendCurrent(cx, prompt, { attachments: files });
-    } else {
-      try { this.input.focus(); } catch {}
-    }
-    this.publishChatAgents();
-    cx.notify();
   }
 
-  async writeRunnerFile(machine, path, text) {
-    if (!machine) {
-      const existing = await readTextFile(path).catch(() => null);
-      await writeTextFile(path, text, existing);
-      return;
+  // Returns the live messages to display for `thread`: synced directly from the
+  // linked terminal's Claude/Codex transcript when available, plus any optimistic
+  // prompt just sent from Chat before the transcript flushes it.
+  displayedMessages(ctx, thread, termInfo) {
+    const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    if (!sync) return thread.messages;
+
+    const busy = termInfo?.status === "working";
+    let base = sync.transcript
+      ? sync.transcript.messages.map((m, idx, arr) => {
+          const isLastAssistant = idx === arr.length - 1 && m.role === "assistant";
+          const work = Array.isArray(m.work)
+            ? m.work.map(w => ({
+                ...w,
+                status: (!busy && w.status === "running") ? "done" : w.status,
+              }))
+            : [];
+          return {
+            ...m,
+            work,
+            streaming: isLastAssistant && busy,
+          };
+        })
+      : sync.sawSession ? [] : thread.messages;
+
+    if (sync.pendingPrompt) {
+      const p = sync.pendingPrompt;
+      const alreadySynced = base.some(
+        m => m.role === "user" && m.text.trim() === p.text.trim() && (m.at ?? 0) >= p.at - 10000
+      );
+      if (!alreadySynced) {
+        base = [
+          ...base,
+          {
+            id: p.id,
+            role: "user",
+            text: p.text,
+            attachments: p.attachments ?? [],
+            at: p.at,
+          },
+          {
+            id: `${p.id}-wait`,
+            role: "assistant",
+            text: "",
+            work: [],
+            error: null,
+            streaming: true,
+            provider: sync.provider || thread.provider,
+            model: sync.provider ? (sync.transcript?.model || "") : thread.model,
+            at: p.at,
+            durationMs: 0,
+          },
+        ];
+      }
     }
-    await this.writeRemoteFile(machine, path, text);
+
+    return base;
   }
 
-  consumeRunnerLaunch(launch, args, cx) {
-    const { provider, permissionMode, model, effort, cwd, machine, prompt, files, title } = args;
-    const existingSpaceId = launch.existingSpaceId || "";
+  pollActiveTerminal(cx, force = false) {
+    if (!checking()) this.pollTerminal(cx, this.currentContext(), force);
+  }
+
+  preloadAgentTranscript(cx, activeTerminalId) {
+    if (checking() || this.preloadingTranscript) return;
+    const infos = new Map(terminals().map(term => [term.address, term]));
+    // Warm the most recently active agents one at a time. Never fetch every
+    // terminal's history on startup, or let preloading block the active poll.
+    const recent = agents().filter(agent => {
+      const info = infos.get(agent.address);
+      return info && ["claude", "codex"].includes(detectTerminalProvider(info));
+    }).sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0)).slice(0, 3);
+    const agent = recent.find(a => a.address !== activeTerminalId && !this.termSync.has(a.address));
+    if (!agent) return;
+    const terminalId = agent.address;
+    const info = infos.get(terminalId);
+    const slash = terminalId.lastIndexOf("/");
+    const ctx = {
+      terminalId,
+      scopeKey: `terminal:${terminalId}`,
+      machine: slash === -1 ? null : terminalId.slice(0, slash),
+      cwd: info.cwd ?? "",
+    };
+    this.preloadingTranscript = true;
+    this.pollTerminal(cx, ctx, true, info, () => { this.preloadingTranscript = false; });
+  }
+
+  pollTerminal(cx, ctx, force, termInfo = this.getTerminalInfo(ctx.terminalId), onComplete) {
+    const terminalId = ctx.terminalId;
+    if (!terminalId) return;
+
+    const sync = this.ensureTermSync(terminalId);
+    if (sync.inFlight) return;
+
+    const now = Date.now();
+    const busy = this.isTerminalBusy(terminalId, termInfo);
+    const blocked = termInfo?.status === "blocked" || termInfo?.status === "error";
+    const minInterval = (busy || blocked || sync.activePrompt) ? 600 : 2400;
+    if (!force && now - sync.lastPollAt < minInterval) return;
+
+    sync.inFlight = true;
+    sync.lastPollAt = now;
+    const providerHint = detectTerminalProvider(termInfo) || sync.provider || "";
+    const machine = ctx.machine ?? null;
+    const cwd = ctx.cwd ?? "";
+
+    cx.spawn(async cx => {
+      let changed = false;
+      let loaded = false;
+      let hasMore = false;
+      try {
+        let pid = termInfo?.pid ?? sync.pid ?? null;
+        if (!pid) {
+          try {
+            const r = await hc(["get", terminalId, "--json"]);
+            if (r.code === 0 && r.stdout.trim()) {
+              const parsed = JSON.parse(r.stdout);
+              if (parsed?.pid) pid = parsed.pid;
+            }
+          } catch {}
+        }
+        if (pid) sync.pid = pid;
+
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(pid ?? ""), cwd, sync.filePath, String(sync.byteOffset), providerHint],
+          { on: machine, timeout: 15000 }
+        );
+        if (r.code !== 0) return;
+
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+
+        const [kind, provider, sessionId, sizeStr, filePath, extraFlag] = header.split("\t");
+        hasMore = kind === "DELTA" && extraFlag === "1";
+        if (kind === "FULL" || kind === "DELTA") {
+          changed = this.bindTerminalSession(ctx, sync, provider, sessionId);
+          if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
+            sync.transcript = createTranscriptState(provider);
+            const startOff = kind === "FULL" ? Math.max(0, Number(extraFlag) || 0) : 0;
+            sync.startOffset = startOff;
+            sync.hasEarlier = startOff > 0;
+          }
+          sync.filePath = filePath;
+          sync.byteOffset = Number(sizeStr) || 0;
+          sync.screenPreview = "";
+
+          // JSONL writes may be observed mid-record. Keep the unfinished tail
+          // with this transcript so the next delta completes it instead of losing it.
+          const prevPending = sync.transcript.pendingLine ?? "";
+          const chunk = (prevPending.length > 4_000_000 ? "" : prevPending) + body;
+          const newline = chunk.lastIndexOf("\n");
+          sync.transcript.pendingLine = chunk.slice(newline + 1);
+          const complete = chunk.slice(0, newline + 1);
+          const parsedChanged = sync.provider === "codex"
+            ? appendCodexTranscriptLines(sync.transcript, complete)
+            : appendClaudeTranscriptLines(sync.transcript, complete);
+
+          if (parsedChanged || kind === "FULL") {
+            changed = true;
+            const thread = this.findThread(ctx);
+            if (thread) this.updateThreadFromTerminal(thread, sync);
+            if (kind === "FULL" && this.lastScopeKey === ctx.scopeKey) this.requestScrollBottom(true);
+          }
+
+          if (sync.pendingPrompt && sync.transcript.messages.length > 0) {
+            const p = sync.pendingPrompt;
+            const matchedMsg = sync.transcript.messages.find(
+              m => m.role === "user" && m.text.trim() === p.text.trim() && (m.at ?? 0) >= p.at - 10000
+            );
+            if (matchedMsg) {
+              sync.pendingPrompt = null;
+              this.setWorkingHint(ctx.terminalId, false);
+              changed = true;
+            }
+          }
+        } else if (kind === "WAITING") {
+          changed = this.bindTerminalSession(ctx, sync, provider, sessionId);
+          // A session without a file must be re-read in full when the file appears.
+          if (sync.filePath) {
+            sync.filePath = "";
+            sync.byteOffset = 0;
+            sync.transcript = createTranscriptState(provider);
+            changed = true;
+          }
+        } else if (kind === "NONE" || kind === "UNAVAILABLE") {
+          if (kind === "NONE") changed = this.bindTerminalSession(ctx, sync, null, null);
+          // Screen/scrollback may still contain the old conversation after exit,
+          // or before a fresh Claude process writes its session metadata.
+          if (!sync.sawSession && providerHint !== "claude") {
+            try {
+              const readRes = await hc(["read", terminalId, "--lines", "120"]);
+              if (readRes.code === 0) {
+                const cleaned = stripAnsi(readRes.stdout ?? "")
+                  .replace(/\r/g, "")
+                  .replace(/\n+$/, "");
+                if (cleaned !== sync.screenPreview) {
+                  sync.screenPreview = cleaned;
+                  changed = true;
+                }
+              }
+            } catch {}
+          } else if (sync.screenPreview) {
+            sync.screenPreview = "";
+            changed = true;
+          }
+        }
+
+        loaded = ["FULL", "DELTA", "UNCHANGED", "WAITING", "NONE"].includes(kind);
+
+        // Inspect live terminal screen for interactive prompts (approvals, AskUserQuestion,
+        // ExitPlanMode, trust dialogs, yes/no, password prompts) and visible CLI errors.
+        const isBlocked = termInfo?.status === "blocked" || termInfo?.status === "error";
+        const needsScreenCheck =
+          isBlocked ||
+          Boolean(sync.transcript?.pendingQuestion) ||
+          Boolean(sync.transcript?.pendingPlan) ||
+          Boolean(sync.transcript?.pendingTool) ||
+          Boolean(sync.activePrompt) ||
+          Boolean(sync.screenError) ||
+          !sync.sawSession;
+
+        let liveScreen = this.readLiveTerminalRows(terminalId);
+        if (liveScreen === null && needsScreenCheck) {
+          try {
+            const readRes = await hc(["read", terminalId]);
+            if (readRes.code === 0) {
+              liveScreen = stripAnsi(readRes.stdout ?? "").replace(/\r/g, "").replace(/\n+$/, "");
+            }
+          } catch {}
+        }
+        if (typeof liveScreen === "string") {
+          const parsedScreenPrompt = parseTerminalScreenPrompt(liveScreen, {
+            isBlocked,
+            provider: sync.provider || providerHint || null,
+          });
+          const nextPrompt = mergeTerminalPrompt(parsedScreenPrompt, sync.transcript, termInfo, liveScreen);
+          const nextError = extractTerminalScreenError(liveScreen);
+          const prevKey = sync.activePrompt
+            ? `${sync.activePrompt.id}:${sync.activePrompt.selectedIndex}:${sync.activePrompt.options?.length ?? 0}:${sync.activePrompt.screenExcerpt ?? ""}`
+            : "";
+          const nextKey = nextPrompt
+            ? `${nextPrompt.id}:${nextPrompt.selectedIndex}:${nextPrompt.options?.length ?? 0}:${nextPrompt.screenExcerpt ?? ""}`
+            : "";
+          if (prevKey !== nextKey || sync.screenError !== nextError || sync.rawScreen !== liveScreen) {
+            sync.rawScreen = liveScreen;
+            sync.screenPrompt = parsedScreenPrompt;
+            sync.activePrompt = nextPrompt;
+            sync.screenError = nextError;
+            changed = true;
+            if (nextPrompt && this.lastScopeKey === ctx.scopeKey) this.shouldScrollBottom = true;
+          }
+        } else if (!isBlocked && !sync.transcript?.pendingQuestion && !sync.transcript?.pendingPlan && sync.activePrompt) {
+          sync.activePrompt = null;
+          sync.screenPrompt = null;
+          changed = true;
+        }
+
+        if (sync.pendingPrompt) {
+          const p = sync.pendingPrompt;
+          const st = termInfo?.status;
+          if (st === "working") {
+            p.sawCoreWorking = true;
+            this.setWorkingHint(ctx.terminalId, false);
+          }
+          const turnAdvanced = p.sentTurn !== null && typeof termInfo?.turn === "number" && termInfo.turn > p.sentTurn;
+          const coreSettled = st === "done" || st === "blocked" || (p.sawCoreWorking && st !== "working") || turnAdvanced;
+          if (coreSettled || (Date.now() - p.at > 20000 && st !== "working")) {
+            sync.pendingPrompt = null;
+            this.setWorkingHint(ctx.terminalId, false);
+            changed = true;
+          }
+        }
+
+      } catch {
+      } finally {
+        if (loaded) {
+          sync.consecutiveErrors = 0;
+        } else {
+          sync.consecutiveErrors = (sync.consecutiveErrors ?? 0) + 1;
+          // If incremental delta polling fails repeatedly (e.g. oversized gap or rotated file),
+          // reset the read cursor so the next poll recovers with a bounded FULL tail read.
+          if (sync.consecutiveErrors >= 2 && sync.byteOffset > 0) {
+            sync.filePath = "";
+            sync.byteOffset = 0;
+            sync.consecutiveErrors = 0;
+          }
+        }
+        if (loaded && !sync.hasLoaded) changed = true;
+        if (sync.loadFailed !== !loaded) changed = true;
+        sync.hasLoaded ||= loaded;
+        sync.loadFailed = !loaded;
+        sync.inFlight = false;
+        onComplete?.();
+        if (changed && this.lastScopeKey === ctx.scopeKey) cx.notify();
+        if (loaded && hasMore && this.lastScopeKey === ctx.scopeKey) {
+          this.pollTerminal(cx, ctx, true, this.getTerminalInfo(terminalId));
+        }
+      }
+    });
+  }
+
+  loadEarlierTranscript(cx, ctx) {
+    const terminalId = ctx?.terminalId;
+    if (!terminalId) return;
+    const sync = this.termSync.get(terminalId);
+    if (!sync || sync.loadingEarlier || !sync.hasEarlier || sync.startOffset <= 0 || !sync.filePath) return;
+
+    const beforeTurn = sync.startOffset;
+    const targetFile = sync.filePath;
+    const targetSession = sync.sessionId;
+    const prov = sync.provider || "claude";
+    sync.loadingEarlier = true;
+    sync.lastEarlierAt = Date.now();
+    cx?.notify();
+
     cx.spawn(async cx => {
       try {
-        const { runDir, script, fifo, log } = await this.prepareRunnerFiles(machine, launch.id || makeId("run"));
-        const runnerArgv = ["python3", "-u", script, ...bridgeArgs({
-          provider, cwd, model, effort, permissionMode, resumeId: "", fifoPath: fifo, logPath: log,
-        })];
-        const beforeTabIds = new Set();
-        for (const sp of spaces() ?? []) for (const tb of sp.tabs ?? []) beforeTabIds.add(tb.id);
-        const beforeTerminals = new Set((terminals() ?? []).map(t => t?.address).filter(Boolean));
-        if (existingSpaceId) {
-          run("tab.new", { space: existingSpaceId, folder: cwd, argv: runnerArgv, focus: true });
-        } else {
-          run("space.new", { machine: machine ?? "", folder: cwd, argv: runnerArgv, focus: true });
-        }
-        let tab = null;
-        let space = null;
-        const maxWait = machine ? 300 : 120;
-        for (let i = 0; i < maxWait && !tab; i++) {
-          const all = spaces() ?? [];
-          if (existingSpaceId) {
-            const sp = all.find(s => s.id === existingSpaceId);
-            const found = (sp?.tabs ?? []).find(tb => !beforeTabIds.has(tb.id));
-            if (found) { tab = found; space = sp; }
-          } else {
-            for (const sp of all) {
-              const found = (sp.tabs ?? []).find(tb => !beforeTabIds.has(tb.id));
-              if (found) { tab = found; space = sp; break; }
-            }
-          }
-          if (!tab) await cx.sleep(50);
-        }
-        if (!tab || !space) throw new Error("The chat tab did not appear");
-        const localTab = this.stripMachineId(tab.id, machine);
-        const localSpace = this.stripMachineId(space.id, machine);
-        let term = null;
-        for (let i = 0; i < maxWait && !term; i++) {
-          const recs = (terminals() ?? []).filter(t => t && t.state === "live" && this.addressMatchesMachine(t.address, machine));
-          term = recs.find(t =>
-            t.labels?.["herdr.tab"] === localTab
-            && (!t.labels?.["herdr.space"] || t.labels?.["herdr.space"] === localSpace)
-          ) ?? null;
-          if (!term) {
-            const fresh = recs.filter(t => !beforeTerminals.has(t.address));
-            if (fresh.length === 1) term = fresh[0];
-          }
-          if (!term) await cx.sleep(50);
-        }
-        const scopeKey = `tab:${tab.id}`;
-        // Reuse any empty "New chat" thread auto-created by render() while tab.new settled.
-        const autoEmpty = this.threads.find(t =>
-          threadScopeKey(t) === scopeKey && (t.messages?.length ?? 0) === 0 && !t.agentVisible && !t.chatTerminal
-        ) ?? null;
-        let thread;
-        if (autoEmpty) {
-          thread = autoEmpty;
-          thread.spaceId = space.id;
-          thread.tabId = tab.id;
-          thread.cwd = cwd;
-          thread.machine = machine;
-          thread.sessionId = null;
-          thread.bannerError = null;
-          thread.trusted = false;
-          thread.updatedAt = Date.now();
-        } else {
-          thread = createThread({
-            scopeKey,
-            terminalId: null,
-            spaceId: space.id,
-            tabId: tab.id,
-            cwd,
-            machine,
-            prefs: { provider, model, effort, permissionMode },
-          });
-          this.threads.unshift(thread);
-        }
-        thread.title = title;
-        thread.agentVisible = true;
-        thread.finishedAt = null;
-        thread.seenAt = null;
-        thread.provider = provider;
-        thread.model = model;
-        thread.effort = effort;
-        thread.permissionMode = permissionMode;
-        if (term?.address) {
-          thread.chatTerminal = term.address;
-          thread.chatTerminalDetached = false;
-          thread.chatFifo = fifo;
-          thread.chatLog = log;
-          thread.chatRunDir = runDir;
-          thread.chatScript = script;
-          this.freshRunnerThreads.add(thread.id);
-          const meta = this.runnerMetaOf(thread);
-          if (meta) this.tabRunnerMeta.set(tab.id, meta);
-        }
-        this.activeMap[scopeKey] = thread.id;
-        if (!existingSpaceId) run("space.select", { id: space.id });
-        run("tab.select", { id: tab.id });
-        run("tab.rename", { id: tab.id, name: title });
-        run("layout.select", { stack: "work-mode", child: "chat" });
-        setShared("work.mode", "chat");
-        this.persist();
-        this.publishChatAgents();
-        cx.notify();
-        if (term?.address && typeof hc === "function") {
-          cx.spawn(async () => {
-            try {
-              await hc(["label", term.address, "herdr.chat=1", `herdr.chat.thread=${thread.id}`, `herdr.chat.run=${runDir}`]);
-            } catch {}
-          });
-        }
-        const launchCtx = {
-          scopeKey,
-          terminalId: null,
-          tabId: tab.id,
-          spaceId: space.id,
-          spaceName: space.name ?? "Workspace",
-          terminalName: title,
-          branch: space.branch ?? null,
-          cwd,
-          machine,
-        };
-        if (prompt || files.length) {
-          this.sendCurrent(cx, prompt, { attachments: files, thread, ctx: launchCtx });
-        } else {
-          try { this.input.focus(); } catch {}
-          // Pre-warm the provider inside the hc terminal if the folder is already trusted,
-          // so `claude` / `codex` is running immediately under hc just like Terminal mode.
-          if (thread.chatTerminal) {
-            const check = await this.ensureTrustCheck(provider, thread, launchCtx);
-            if (check.trusted && this.threads.includes(thread) && !this.sessionFor(thread)) {
-              thread.trusted = true;
-              const session = this.ensureSession(thread, cx);
-              if (session) {
-                this.sendSessionCommand(session, thread, {
-                  cmd: "start",
-                  model,
-                  effort,
-                  permissionMode,
-                }, cx);
-              }
-            }
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_PAGE_SCRIPT, "chat-page", targetFile, prov, String(beforeTurn), "15"],
+          { on: ctx.machine ?? null, timeout: 15000 },
+        );
+        if (r.code !== 0) return;
+        if (sync.filePath !== targetFile || sync.sessionId !== targetSession) return;
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+        const [kind, startStr] = header.split("\t");
+        if (kind === "PAGE" || kind === "EMPTY") {
+          const nextStart = Math.max(0, Number(startStr) || 0);
+          sync.startOffset = nextStart;
+          sync.hasEarlier = nextStart > 0;
+          if (body && sync.transcript) {
+            prependTranscriptLines(sync.transcript, body);
+            const thread = this.findThread(ctx);
+            if (thread) this.updateThreadFromTerminal(thread, sync);
           }
         }
-        this.publishChatAgents();
-        cx.notify();
-      } catch (err) {
-        notify({ title: "Could not start chat", body: String(err?.message ?? err), level: "error" });
+      } catch {
+      } finally {
+        sync.loadingEarlier = false;
+        if (this.lastScopeKey === ctx.scopeKey) cx.notify();
       }
     });
   }
 
-  chatLayoutRoot() {
-    try {
-      const l = layout();
-      return l?.root ?? l ?? null;
-    } catch {
-      return null;
-    }
-  }
+  loadEarlierExternal(cx, ext) {
+    if (!ext?.key) return;
+    const sync = this.externalSync.get(ext.key);
+    if (!sync || sync.loadingEarlier || !sync.hasEarlier || sync.startOffset <= 0 || !sync.filePath) return;
 
-  isChatViewShown() {
-    const node = findLayoutNode(this.chatLayoutRoot(), "work-mode");
-    return Boolean(node && node.active === "chat");
-  }
+    const beforeTurn = sync.startOffset;
+    const targetFile = sync.filePath;
+    const prov = sync.provider || ext.provider || "claude";
+    sync.loadingEarlier = true;
+    sync.lastEarlierAt = Date.now();
+    cx?.notify();
 
-  threadStatus(thread) {
-    if (!thread) return "idle";
-    const session = this.sessionFor(thread);
-    if (session?.prompt || this.trustPrompts.get(thread.id)) return "blocked";
-    if (session?.running || session?.starting) return "working";
-    const last = thread.messages?.[thread.messages.length - 1];
-    if (last && last.role === "assistant" && last.streaming) return "working";
-    if (thread.finishedAt && thread.finishedAt > (thread.seenAt ?? 0)) return "done";
-    return "idle";
-  }
-
-  chatAgentRecords() {
-    const allSpaces = spaces();
-    const spaceById = new Map(allSpaces.map(s => [s.id, s]));
-    const tabById = new Map();
-    const tabSpace = new Map();
-    for (const space of allSpaces) {
-      for (const tab of space.tabs ?? []) {
-        tabById.set(tab.id, tab);
-        tabSpace.set(tab.id, space);
-      }
-    }
-    const termByAddr = new Map((terminals() ?? []).filter(t => t && t.address).map(t => [t.address, t]));
-    const ctx = this.currentContext();
-    const chatVisible = this.isChatViewShown();
-    const activeThread = this.findThread(ctx);
-    const out = [];
-    for (const thread of this.threads) {
-      if (!thread.agentVisible) continue;
-      const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-      if (!tabId) continue;
-      const tab = tabById.get(tabId);
-      if (!tab) continue;
-      const space = tabSpace.get(tabId);
-      const status = this.threadStatus(thread);
-      if (thread._agentStatus !== status) {
-        thread._agentStatus = status;
-        thread.statusSince = Date.now();
-      }
-      const provider = thread.provider === "codex" ? "codex" : "claude";
-      const termRec = thread.chatTerminal ? termByAddr.get(thread.chatTerminal) : null;
-      const pinned = thread.pinned !== undefined
-        ? Boolean(thread.pinned)
-        : Boolean(termRec?.labels?.["herdr.pinned"]);
-      out.push({
-        address: `chat:${thread.id}`,
-        chat: true,
-        threadId: thread.id,
-        scopeKey: thread.scopeKey,
-        tab: tabId,
-        space: space?.id ?? thread.spaceId ?? "__global__",
-        space_name: space?.name ?? "Workspace",
-        tab_name: tab.name ?? thread.title,
-        title: thread.title || "New chat",
-        cwd: thread.cwd || "",
-        machine: thread.machine ?? space?.machine ?? null,
-        provider,
-        app: provider === "codex" ? "codex" : "claude-code",
-        program: {
-          key: provider,
-          name: provider === "codex" ? "Codex" : "Claude Code",
-          icon: provider === "codex" ? "icons/codex.svg" : "icons/claude.svg",
-          tint: false,
-        },
-        status,
-        since: thread.statusSince ?? thread.updatedAt ?? Date.now(),
-        seq: thread.updatedAt ?? 0,
-        pinned,
-        focused: chatVisible && tabId === ctx.tabId && activeThread?.id === thread.id,
-        labels: termRec?.labels ?? {},
-        pane: null,
-        terminal: thread.chatTerminal || null,
-      });
-    }
-    return out;
-  }
-
-  publishChatAgents(cx = null) {
-    if (checking()) return;
-    this.pruneClosedChatTabs(cx);
-    const list = this.chatAgentRecords();
-    const sig = JSON.stringify(list.map(a => [a.address, a.title, a.status, a.tab, a.space, a.focused, a.cwd, a.provider, a.pinned, a.terminal]));
-    if (sig === this.chatAgentsSig) return;
-    this.chatAgentsSig = sig;
-    try { setShared("chat.agents", list); } catch {}
-  }
-
-  // Closing a tab (its ×, the tab menu, a space, the picker) must end that
-  // tab's chat threads the same way the sidebar × does; otherwise their bridge
-  // processes would keep running with no tab or row to reach them.
-  pruneClosedChatTabs(cx = null) {
-    if (checking() || this.pruningChatTabs) return;
-    this.pruningChatTabs = true;
-    try {
-      const tabIds = new Set();
-      for (const space of spaces() ?? []) for (const tab of space.tabs ?? []) tabIds.add(tab.id);
-      const gone = this.threads.filter(thread => {
-        if (!thread.agentVisible) return false;
-        const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-        return Boolean(tabId) && !tabIds.has(tabId);
-      });
-      if (!gone.length) return;
-      // Deleting the last tab closes the space. In Chat mode keep the newest
-      // conversation open in the global workspace instead of wiping it, then
-      // attach it to the next tab that opens.
-      const keep = !tabIds.size && this.isChatViewShown()
-        ? [...gone].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null
-        : null;
-      for (const thread of gone) {
-        if (thread === keep) continue;
-        this.stopSessionProcess(thread.id, cx, { stopped: true });
-        this.trustPrompts.delete(thread.id);
-        this.pendingTrustSends.delete(thread.id);
-        this.threads = this.threads.filter(t => t.id !== thread.id);
-        if (thread.chatTerminalDetached && thread.chatTerminal) {
-          this.killDetachedRunnerIfUnused(thread.chatTerminal);
+    cx.spawn(async cx => {
+      try {
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_PAGE_SCRIPT, "chat-page", targetFile, prov, String(beforeTurn), "15"],
+          { on: ext.machine ?? null, timeout: 15000 },
+        );
+        if (r.code !== 0 || sync.filePath !== targetFile) return;
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+        const [kind, startStr] = header.split("\t");
+        if (kind === "PAGE" || kind === "EMPTY") {
+          const nextStart = Math.max(0, Number(startStr) || 0);
+          sync.startOffset = nextStart;
+          sync.hasEarlier = nextStart > 0;
+          if (body && sync.transcript) {
+            prependTranscriptLines(sync.transcript, body);
+          }
         }
-        const scope = threadScopeKey(thread);
-        if (this.activeMap[scope] === thread.id) {
-          const next = this.scopeThreads(scope)[0];
-          if (next) this.activeMap[scope] = next.id;
-          else delete this.activeMap[scope];
-        }
+      } catch {
+      } finally {
+        sync.loadingEarlier = false;
+        if (this.lastExternalKey === ext.key) cx.notify();
       }
-      if (keep) {
-        const oldScope = threadScopeKey(keep);
-        if (this.activeMap[oldScope] === keep.id) delete this.activeMap[oldScope];
-        keep.scopeKey = "space:__global__";
-        keep.spaceId = "__global__";
-        keep.tabId = null;
-        keep.agentVisible = false;
-        keep.carried = true;
-        keep.chatTerminal = null;
-        keep.chatFifo = null;
-        keep.chatLog = null;
-        keep.chatRunDir = null;
-        keep.chatScript = null;
-        this.activeMap["space:__global__"] = keep.id;
-        this.carriedThreadId = keep.id;
-      }
-      for (const thread of gone) {
-        const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-        if (tabId) this.tabRunnerMeta.delete(tabId);
-      }
-      this.cleanupOrphanTransports();
-      this.chatAgentsSig = "";
-      this.persist();
-    } finally {
-      this.pruningChatTabs = false;
-    }
-  }
-
-  reattachCarriedThread(ctx) {
-    if (!ctx?.tabId || (!this.carriedThreadId && !this.threads.some(t => t.carried))) return;
-    const id = this.carriedThreadId || this.threads.find(t => t.carried)?.id;
-    const thread = this.threads.find(t => t.id === id);
-    this.carriedThreadId = null;
-    if (!thread) return;
-    const oldScope = threadScopeKey(thread);
-    if (oldScope === ctx.scopeKey) return;
-    thread.scopeKey = ctx.scopeKey;
-    thread.tabId = ctx.tabId;
-    thread.spaceId = ctx.spaceId;
-    thread.agentVisible = true;
-    thread.carried = false;
-    if (this.activeMap[oldScope] === thread.id) delete this.activeMap[oldScope];
-    this.activeMap[ctx.scopeKey] = thread.id;
-    this.chatAgentsSig = "";
-    this.persist();
-  }
-
-  killDetachedRunnerIfUnused(address) {
-    if (!address || typeof hc !== "function") return;
-    const stillUsed = this.threads.some(t => t.chatTerminal === address);
-    if (stillUsed) return;
-    const hasPane = (panes() ?? []).some(p => p && p.terminal === address);
-    if (hasPane) return;
-    hc(["kill", address]).catch(() => {});
-  }
-
-  pinChatAgent(cx) {
-    const req = shared("chat.pinAgent");
-    if (!req || typeof req !== "object" || !req.threadId) return;
-    try { setShared("chat.pinAgent", null); } catch {}
-    const thread = this.threads.find(t => t.id === req.threadId);
-    if (!thread) return;
-    thread.pinned = Boolean(req.pinned);
-    if (thread.chatTerminal && typeof hc === "function") {
-      hc(["label", thread.chatTerminal, `herdr.pinned=${thread.pinned ? "1" : ""}`]).catch(() => {});
-    }
-    this.persist();
-    this.publishChatAgents(cx);
-    cx?.notify();
-  }
-
-  focusChatAgent(cx) {
-    const req = shared("chat.focusAgent");
-    if (req) {
-      if (typeof req !== "object" || !req.threadId) return;
-      try { setShared("chat.focusAgent", null); } catch {}
-    }
-    // A notification's action runs the command with no request: it opens the
-    // latest finished chat.
-    const id = (req && req.threadId) || this.lastFinishedThreadId;
-    const thread = id ? this.threads.find(t => t.id === id) : null;
-    if (!thread) return;
-    const scope = threadScopeKey(thread);
-    this.activeMap[scope] = thread.id;
-    // Show the conversation too, as a sidebar click does.
-    const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-    const spaceId = thread.spaceId;
-    if (spaceId && spaceId !== "__global__" && spaces().some(s => s.id === spaceId)) run("space.select", { id: spaceId });
-    if (tabId) run("tab.select", { id: tabId });
-    run("layout.select", { stack: "work-mode", child: "chat" });
-    if (typeof setShared === "function") setShared("work.mode", "chat");
-    thread.seenAt = Date.now();
-    if (thread.finishedAt && thread.seenAt < thread.finishedAt) thread.seenAt = thread.finishedAt;
-    this.persist();
-    this.publishChatAgents();
-    try { this.input.focus(); } catch {}
-    cx?.notify();
-  }
-
-  closeChatAgent(cx) {
-    const req = shared("chat.closeAgent");
-    if (!req || typeof req !== "object" || !req.threadId) return;
-    try { setShared("chat.closeAgent", null); } catch {}
-    const thread = this.threads.find(t => t.id === req.threadId);
-    if (!thread) return;
-    const scope = threadScopeKey(thread);
-    const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-    this.stopSessionProcess(thread.id, cx, { stopped: true });
-    this.trustPrompts.delete(thread.id);
-    this.pendingTrustSends.delete(thread.id);
-    this.threads = this.threads.filter(t => t.id !== thread.id);
-    if (this.activeMap[scope] === thread.id) {
-      const next = this.scopeThreads(scope)[0];
-      if (next) this.activeMap[scope] = next.id;
-      else delete this.activeMap[scope];
-    }
-    if (tabId) {
-      const otherThreads = this.threads.some(t => t.agentVisible && (t.tabId || (typeof t.scopeKey === "string" && t.scopeKey.startsWith("tab:") ? t.scopeKey.slice(4) : null)) === tabId);
-      const chatTerminals = new Set(this.threads.map(t => t.chatTerminal).filter(Boolean));
-      if (thread.chatTerminal) chatTerminals.add(thread.chatTerminal);
-      const terminalAgentInTab = (agents() ?? []).some(a => a && a.tab === tabId && !chatTerminals.has(a.address));
-      const tabStillExists = spaces().some(s => (s.tabs ?? []).some(tab => tab.id === tabId));
-      if (tabStillExists && !otherThreads && !terminalAgentInTab) {
-        run("tab.close", { id: tabId });
-        this.tabRunnerMeta.delete(tabId);
-      }
-    }
-    if (thread.chatTerminalDetached && thread.chatTerminal) {
-      this.killDetachedRunnerIfUnused(thread.chatTerminal);
-    }
-    this.cleanupOrphanTransports();
-    this.persist();
-    this.publishChatAgents();
-    cx?.notify();
-  }
-
-  displayedMessages(ctx, thread, termInfo) {
-    return thread?.messages ?? [];
-  }
-
-  openFullTerminal() {
-    const ctx = this.currentContext();
-    const thread = this.findThread(ctx);
-    run("layout.select", { stack: "work-mode", child: "main" });
-    if (typeof setShared === "function") setShared("work.mode", "main");
-    if (thread?.chatTerminalDetached && thread.chatTerminal) {
-      const hasPane = (panes() ?? []).some(p => p && p.terminal === thread.chatTerminal);
-      if (!hasPane) run("terminal.peek", { terminal: thread.chatTerminal });
-    }
-  }
-
-  dispatchUserMessage(thread, ctx, text, files, opts, cx) {
-    const prefs = this.effectivePrefs();
-    const provider = thread.provider || prefs.provider;
-    const model = thread.model || "";
-    const effort = thread.effort || prefs.effort;
-    const permissionMode = thread.permissionMode || prefs.permissionMode;
-
-    thread.provider = provider;
-    thread.model = model;
-    thread.effort = effort;
-    thread.permissionMode = permissionMode;
-    thread.cwd = thread.cwd || ctx.cwd || "";
-    thread.machine = thread.machine ?? ctx.machine ?? null;
-    thread.bannerError = null;
-    const previousTitle = thread.title;
-    if (!thread.messages.length || thread.title === "New chat") {
-      thread.title = deriveThreadTitle(text || files[0]?.name || baseName(files[0]?.path));
-      const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-      if (tabId && thread.title !== previousTitle) {
-        const tab = (spaces() ?? []).flatMap(s => s.tabs ?? []).find(t => t.id === tabId);
-        if (tab && (!tab.named || tab.name === previousTitle || /^\d+$/.test(tab.name))) run("tab.rename", { id: tabId, name: thread.title });
-      }
-    }
-    const now = Date.now();
-    thread.updatedAt = now;
-
-    thread.agentVisible = true;
-    const existing = this.sessionFor(thread);
-    if (existing && existing.running) {
-      // Submit immediately into the running turn (steer) instead of holding a
-      // client-side queue; the bridge interrupts/stears the provider and emits
-      // events for the new turn under a fresh turn id.
-      this.steerRunningTurn(existing, thread, text, files, model, effort, permissionMode, opts, cx);
-      return;
-    }
-
-    thread.messages.push({
-      id: makeId("u"),
-      role: "user",
-      text,
-      attachments: files,
-      at: now,
     });
-    const assistantMsg = {
-      id: makeId("a"),
-      role: "assistant",
-      text: "",
-      work: [],
-      error: null,
-      retry: null,
-      streaming: true,
-      provider,
-      model,
-      effort,
-      at: now,
-      durationMs: 0,
-    };
-    thread.messages.push(assistantMsg);
-
-    if (opts?.overridePrompt === null) this.clearComposer();
-    this.pickerOpen = false;
-    this.historyOpen = false;
-    this.modeOpen = false;
-    this.requestScrollBottom(false);
-    this.persist();
-    cx.notify();
-
-    const session = this.ensureSession(thread, cx);
-    if (!session) {
-      assistantMsg.streaming = false;
-      assistantMsg.error = thread.bannerError || "Failed to start chat session";
-      thread.bannerError = assistantMsg.error;
-      this.persist();
-      cx.notify();
-      return;
-    }
-    this.beginTurn(session, thread, assistantMsg, text, files, model, effort, permissionMode, cx);
-    this.publishChatAgents();
   }
 
-  steerRunningTurn(session, thread, text, files, model, effort, permissionMode, opts, cx) {
-    const now = Date.now();
-    const prev = session.assistantMsg;
-    if (session.turnState) this.syncAssistantFromTurn(session, thread);
-    if (prev) {
-      prev.streaming = false;
-      prev.retry = null;
-      for (const w of prev.work ?? []) {
-        if (w.status === "running") w.status = "done";
-      }
-      if (!prev.text && !(prev.work?.length) && !prev.proposedPlan && !prev.error) prev.text = "*Stopped.*";
-      prev.durationMs = Math.max(0, now - (session.turnStartedAt || prev.at || now));
-      prev.at = now;
-    }
-    if (session.turnId) {
-      if (!session.staleTurnIds) session.staleTurnIds = new Set();
-      session.staleTurnIds.add(session.turnId);
-    }
-    session.assistantMsg = null;
-    session.turnState = null;
-    session.prompt = null;
-    if (this.promptLastId) this.promptLastId = null;
-
-    thread.messages.push({
-      id: makeId("u"),
-      role: "user",
-      text,
-      attachments: files,
-      at: now,
-    });
-    const assistantMsg = {
-      id: makeId("a"),
-      role: "assistant",
-      text: "",
-      work: [],
-      error: null,
-      retry: null,
-      streaming: true,
-      provider: thread.provider,
-      model,
-      effort,
-      at: now,
-      durationMs: 0,
-    };
-    thread.messages.push(assistantMsg);
-    thread.updatedAt = now;
-
-    if (opts?.overridePrompt === null) this.clearComposer();
-    this.pickerOpen = false;
-    this.historyOpen = false;
-    this.modeOpen = false;
-    this.requestScrollBottom(false);
-
-    session.assistantMsg = assistantMsg;
-    session.turnState = createTurnState();
-    session.turnId = assistantMsg.id;
-    session.turnStartedAt = now;
-    session.running = true;
-    session.starting = !session.ready;
-    session.stopping = false;
-    session.lastError = null;
-    this.persist();
-    cx.notify();
-    this.sendSessionCommand(session, thread, {
-      cmd: "steer",
-      turnId: assistantMsg.id,
-      text,
-      attachments: files,
-      model,
-      effort,
-      permissionMode,
-    }, cx);
-    this.publishChatAgents();
+  renderLoadEarlierBar(t, sync, onLoad) {
+    if (!sync?.hasEarlier) return null;
+    const remain = Number(sync.startOffset ?? 0);
+    const label = sync.loadingEarlier
+      ? "Loading earlier turns…"
+      : remain > 0
+        ? `Load earlier turns · ${remain} earlier`
+        : "Load earlier turns";
+    return h_flex().id("chat-load-earlier-wrap").w_full().max_w(780).pb(10).justify_center()
+      .child(h_flex().id("chat-load-earlier").h(28).px(12).gap(6).items_center().rounded_full()
+        .bg(t.surface).border(1).border_color(t.border).text_size(11.5).text_color(t.muted)
+        .when(!sync.loadingEarlier, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => onLoad(cx)))
+        .when(sync.loadingEarlier, el => el.child(
+          svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
+        ))
+        .when(!sync.loadingEarlier, el => el.child(
+          svg("mods/chat/history.svg").size(12).text_color(t.dim)
+        ))
+        .child(label));
   }
 
   effectivePrefs() {
@@ -2751,15 +1348,6 @@ export default class Chat extends View {
       model: this.prefs.model || def.model,
       effort: this.prefs.effort || def.effort,
       permissionMode: this.prefs.permissionMode || def.permissionMode,
-    };
-  }
-
-  rawPrefs() {
-    return {
-      provider: this.prefs.provider || "claude",
-      model: this.prefs.model || "",
-      effort: this.prefs.effort || "high",
-      permissionMode: this.prefs.permissionMode || "acceptEdits",
     };
   }
 
@@ -2834,12 +1422,14 @@ export default class Chat extends View {
       }
       this.pickerProvider = this.prefs.provider;
 
-      // Fill missing model choices from the discovered provider defaults.
+      // Update any untouched empty thread so it picks up the discovered default model.
       for (const th of this.threads) {
-        const provDefault = this.catalog.providers.find(p => p.id === th.provider)?.defaultModel || this.prefs.model;
-        if (!th.model) th.model = provDefault;
-        if (!th.messages.length && !th.effort) th.effort = this.prefs.effort;
-        if (!th.messages.length && !th.permissionMode) th.permissionMode = this.prefs.permissionMode;
+        if (!th.messages.length && !th.model) {
+          th.provider = this.prefs.provider;
+          th.model = this.prefs.model;
+          th.effort = this.prefs.effort;
+          th.permissionMode = this.prefs.permissionMode;
+        }
       }
       cx.notify();
     });
@@ -3091,11 +1681,13 @@ export default class Chat extends View {
     cx.notify();
   }
 
-  currentFindMatches(ctx = null, thread = null) {
+  currentFindMatches(ctx = null, thread = null, termInfo = null) {
     if (!this.findOpen || !this.findQuery.trim()) return [];
     const c = ctx ?? this.currentContext();
     const th = thread ?? this.activeThread(c);
-    return findTimelineMatches(th.messages ?? [], this.findQuery);
+    const ti = termInfo ?? this.getTerminalInfo(c.terminalId);
+    const messages = this.displayedMessages(c, th, ti);
+    return findTimelineMatches(messages, this.findQuery);
   }
 
   focusActiveFindMatch(cx) {
@@ -3113,7 +1705,10 @@ export default class Chat extends View {
     this.restoringOffset = null;
     this.pendingItemJump = true;
     this.timeline = { following: false, lastOffset: null, expectBottom: false };
-    try { this.timelineScroll?.scroll_to_item(hit.messageIndex); } catch {}
+    const ctx = this.currentContext();
+    const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    const itemOffset = sync?.hasEarlier ? 1 : 0;
+    try { this.timelineScroll?.scroll_to_item(hit.messageIndex + itemOffset); } catch {}
     cx?.notify();
   }
 
@@ -3143,8 +1738,6 @@ export default class Chat extends View {
     if (next && thread) {
       thread.title = next.slice(0, 80);
       thread.updatedAt = Date.now();
-      const tabId = thread.tabId || (typeof thread.scopeKey === "string" && thread.scopeKey.startsWith("tab:") ? thread.scopeKey.slice(4) : null);
-      if (tabId) run("tab.rename", { id: tabId, name: thread.title });
       this.persist();
     }
     cx.notify();
@@ -3215,16 +1808,35 @@ export default class Chat extends View {
     cx?.notify();
   }
 
+  attachTerminalSnapshot(cx) {
+    const ctx = this.currentContext();
+    if (!ctx.terminalId) return;
+    cx.spawn(async cx => {
+      let text = this.readLiveTerminalRows(ctx.terminalId);
+      if (text === null) {
+        try {
+          const r = await hc(["read", ctx.terminalId, "--lines", "40"]);
+          if (r.code === 0) text = stripAnsi(r.stdout ?? "").replace(/\r/g, "").trim();
+        } catch {}
+      }
+      if (!text || !text.trim()) {
+        notify({ title: "Terminal is empty", body: "No terminal output to attach.", level: "info" });
+        return;
+      }
+      const excerpt = text.split("\n").slice(-30).join("\n").trim();
+      this.addCitation(`Terminal (${ctx.terminalName || ctx.terminalId})`, excerpt, "terminal", cx);
+    });
+  }
+
   forkFromMessage(msgIndex, cx) {
     const ctx = this.currentContext();
     const thread = this.activeThread(ctx);
-    const messages = thread.messages ?? [];
+    const messages = this.displayedMessages(ctx, thread, this.getTerminalInfo(ctx.terminalId));
     const slice = messages.slice(0, msgIndex + 1).map(m => ({ ...m, streaming: false }));
     const forked = createThread({
       scopeKey: ctx.scopeKey,
       terminalId: null, // forked thread starts as an independent branch
       spaceId: ctx.spaceId,
-      tabId: ctx.tabId,
       cwd: ctx.cwd,
       machine: ctx.machine,
       prefs: {
@@ -3235,7 +1847,6 @@ export default class Chat extends View {
       },
     });
     forked.title = `${thread.title || "Chat"} (fork)`;
-    this.applyTabRunnerMeta(forked);
     forked.messages = [
       ...slice,
       {
@@ -3247,12 +1858,10 @@ export default class Chat extends View {
         at: Date.now(),
       },
     ];
-    forked.agentVisible = true;
     this.threads.unshift(forked);
     this.activeMap[ctx.scopeKey] = forked.id;
     this.requestScrollBottom(true);
     this.persist();
-    this.publishChatAgents(cx);
     try { this.input.focus(); } catch {}
     cx.notify();
   }
@@ -3521,7 +2130,7 @@ export default class Chat extends View {
     if (!msgId) return;
     const ctx = this.currentContext();
     const thread = this.activeThread(ctx);
-    const messages = thread.messages ?? [];
+    const messages = this.displayedMessages(ctx, thread, this.getTerminalInfo(ctx.terminalId));
     const msg = messages.find(m => m.id === msgId);
     const planMd = msg?.proposedPlan?.markdown;
     const rel = String(this.savePlanPath ?? "").trim();
@@ -3552,21 +2161,23 @@ export default class Chat extends View {
   }
 
   applyLiveSessionModel(provider, model, cx) {
-    if (!model) return;
     const ctx = this.currentContext();
-    const thread = this.activeThread(ctx);
-    const session = this.sessionFor(thread);
-    if (session) {
-      this.sendSessionCommand(session, thread, { cmd: "set_model", model }, cx);
-    }
-    this.pickerOpen = false;
-    cx?.notify();
+    if (!ctx.terminalId || !model) return;
+    cx.spawn(async cx => {
+      try {
+        const cmd = provider === "codex" ? `/model ${model}` : `/model ${model}`;
+        await hc(["send", "--force", ctx.terminalId, cmd]);
+        this.pickerOpen = false;
+        this.pollActiveTerminal(cx, true);
+      } catch {}
+      cx.notify();
+    });
   }
 
   stepPromptHistory(direction, cx) {
     const ctx = this.currentContext();
     const thread = this.activeThread(ctx);
-    const messages = thread.messages ?? [];
+    const messages = this.displayedMessages(ctx, thread, this.getTerminalInfo(ctx.terminalId));
     const userHistory = messages
       .filter(m => m.role === "user" && typeof m.text === "string" && m.text.trim())
       .map(m => m.text);
@@ -3588,21 +2199,31 @@ export default class Chat extends View {
       return;
     }
     if (cmdId === "clear") {
-      this.stopSessionProcess(thread.id, cx, { stopped: false });
-      this.trustPrompts.delete(thread.id);
-      this.pendingTrustSends.delete(thread.id);
+      this.stopThread(thread.id, cx);
+      if (ctx.terminalId) {
+        const termInfo = this.getTerminalInfo(ctx.terminalId);
+        const sync = this.termSync.get(ctx.terminalId);
+        const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
+        if (sync) {
+          sync.pendingPrompt = null;
+          sync.filePath = "";
+          sync.byteOffset = 0;
+          sync.transcript = null;
+          sync.screenPreview = "";
+        }
+        if (runningProvider === "claude" || runningProvider === "codex") {
+          cx.spawn(async cx => {
+            try { await hc(["send", "--force", ctx.terminalId, "/clear"]); } catch {}
+            this.pollActiveTerminal(cx, true);
+          });
+        }
+      }
       thread.messages = [];
       thread.sessionId = null;
-      thread.usage = null;
-      thread.todos = [];
       thread.bannerError = null;
       thread.title = "New chat";
-      thread.agentVisible = false;
-      thread.finishedAt = null;
-      thread.seenAt = null;
       thread.updatedAt = Date.now();
       this.persist();
-      this.publishChatAgents();
       cx.notify();
       return;
     }
@@ -3630,15 +2251,33 @@ export default class Chat extends View {
     }
     if (cmdId === "plan") {
       this.selectPermissionMode("plan", cx);
+      if (ctx.terminalId) {
+        const termInfo = this.getTerminalInfo(ctx.terminalId);
+        const sync = this.termSync.get(ctx.terminalId);
+        const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
+        if (runningProvider === "claude") {
+          cx.spawn(async cx => {
+            try { await hc(["send", "--force", ctx.terminalId, "/plan"]); } catch {}
+            this.pollActiveTerminal(cx, true);
+          });
+        }
+      }
       return;
     }
     if (cmdId === "compact") {
-      const session = this.sessionFor(thread);
-      if (session) {
-        this.sendSessionCommand(session, thread, { cmd: "compact" }, cx);
-        return;
+      if (ctx.terminalId) {
+        const termInfo = this.getTerminalInfo(ctx.terminalId);
+        const sync = this.termSync.get(ctx.terminalId);
+        const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
+        if (runningProvider === "claude" || runningProvider === "codex") {
+          cx.spawn(async cx => {
+            try { await hc(["send", "--force", ctx.terminalId, "/compact"]); } catch {}
+            this.pollActiveTerminal(cx, true);
+          });
+          return;
+        }
       }
-      notify({ title: "No chat session to compact", body: "Send a message first to start this chat session.", level: "info" });
+      notify({ title: "No live agent to compact", body: "Start Claude or Codex in this terminal first.", level: "info" });
       return;
     }
     if (cmdId === "find") {
@@ -3647,19 +2286,6 @@ export default class Chat extends View {
     }
     if (cmdId === "stash") {
       this.stashCurrentDraft(cx);
-      return;
-    }
-    if (cmdId === "fork") {
-      const messages = thread.messages ?? [];
-      let at = -1;
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i]?.role === "assistant" && !messages[i].streaming) { at = i; break; }
-      }
-      if (at < 0) {
-        notify({ title: "Nothing to fork", body: "Complete a response first, then fork it.", level: "info" });
-        return;
-      }
-      this.forkFromMessage(at, cx);
       return;
     }
     if (cmdId === "terminal") {
@@ -3676,7 +2302,7 @@ export default class Chat extends View {
           "- **`@`** — mention workspace files, threads, or models",
           "- **`$`** — insert Claude/Codex skills",
           "- **`#`** — mention recent git commits or branches",
-          "- **`/`** — `/new`, `/clear`, `/model`, `/effort`, `/mode`, `/plan`, `/compact`, `/find`, `/stash`, `/fork`, `/terminal`, `/help`",
+          "- **`/`** — `/new`, `/clear`, `/model`, `/effort`, `/mode`, `/plan`, `/compact`, `/find`, `/stash`, `/terminal`, `/help`",
           "- **`Enter`** to send · **`Shift+Enter`** for newline",
           "- **`Cmd/Ctrl+F`** find in thread · **`Cmd/Ctrl+K`** model picker · **`Cmd/Ctrl+Shift+M`** cycle mode · **`Cmd/Ctrl+Shift+E`** cycle effort · **`Cmd/Ctrl+Shift+S`** stash draft",
           "- **`↑`/`↓`** recall prompt history when input is empty · **`1`–`9`** answer active terminal approval/question prompts · **`Esc`** close popups / cancel prompt / stop",
@@ -3710,16 +2336,20 @@ export default class Chat extends View {
     this.pickerOpen = false;
     this.modeOpen = false;
     this.clearComposer();
+    if (ctx.terminalId) {
+      // Open a fresh terminal tab in this space so the new chat has its own linked terminal.
+      run("tab.new", {});
+      cx.notify();
+      return;
+    }
     const thread = createThread({
       scopeKey: ctx.scopeKey,
-      terminalId: null,
+      terminalId: ctx.terminalId,
       spaceId: ctx.spaceId,
-      tabId: ctx.tabId,
       cwd: ctx.cwd,
       machine: ctx.machine,
-      prefs: this.rawPrefs(),
+      prefs: this.effectivePrefs(),
     });
-    this.applyTabRunnerMeta(thread);
     this.threads.unshift(thread);
     this.activeMap[ctx.scopeKey] = thread.id;
     this.persist();
@@ -3729,24 +2359,15 @@ export default class Chat extends View {
 
   switchThread(threadId, cx) {
     const ctx = this.currentContext();
-    const thread = this.threads.find(t => t.id === threadId);
     this.activeMap[ctx.scopeKey] = threadId;
-    if (thread) {
-      thread.seenAt = Date.now();
-      if (thread.finishedAt && thread.seenAt < thread.finishedAt) thread.seenAt = thread.finishedAt;
-    }
     this.historyOpen = false;
     this.requestScrollBottom(true);
     this.persist();
-    this.publishChatAgents();
     cx.notify();
   }
 
   deleteThread(threadId, cx) {
-    this.stopSessionProcess(threadId, cx, { stopped: false });
-    this.trustPrompts.delete(threadId);
-    this.pendingTrustSends.delete(threadId);
-    const removed = this.threads.find(t => t.id === threadId);
+    this.stopThread(threadId);
     this.threads = this.threads.filter(t => t.id !== threadId);
     const ctx = this.currentContext();
     if (this.activeMap[ctx.scopeKey] === threadId) {
@@ -3754,52 +2375,19 @@ export default class Chat extends View {
       if (next) this.activeMap[ctx.scopeKey] = next.id;
       else delete this.activeMap[ctx.scopeKey];
     }
-    if (removed?.chatTerminal) {
-      const tabId = removed.tabId || (typeof removed.scopeKey === "string" && removed.scopeKey.startsWith("tab:") ? removed.scopeKey.slice(4) : null);
-      const sameTab = this.threads.some(t => t.agentVisible && tabId && (t.tabId || (typeof t.scopeKey === "string" && t.scopeKey.startsWith("tab:") ? t.scopeKey.slice(4) : null)) === tabId);
-      if (!sameTab) {
-        if (tabId) this.tabRunnerMeta.set(tabId, this.runnerMetaOf(removed));
-        this.cleanupOrphanTransports();
-      }
-    }
     this.persist();
-    this.publishChatAgents();
     cx.notify();
   }
 
   selectModel(provider, model, effort, cx) {
     const ctx = this.currentContext();
     const thread = this.activeThread(ctx);
-    const changedProvider = (thread.provider || "") !== provider;
-    const changedEffort = effort !== undefined && effort !== thread.effort;
+    const changedProvider = thread.provider !== provider;
     thread.provider = provider;
     thread.model = model;
     if (effort !== undefined) thread.effort = effort;
-
-    const session = this.sessionFor(thread);
-    if (session) {
-      const nextProvider = provider === "codex" ? "codex" : "claude";
-      if (changedProvider || session.provider !== nextProvider) {
-        this.stopSessionProcess(thread.id, cx, { stopped: true });
-        thread.sessionId = null;
-      } else if (session.provider === "claude" && changedEffort && !session.running) {
-        // Claude takes effort at launch; restart the bridge and resume the session on the next send.
-        const sid = session.sessionId || thread.sessionId;
-        this.stopSessionProcess(thread.id, cx, { stopped: false });
-        thread.sessionId = sid;
-      } else if (session.provider === "claude" && changedEffort) {
-        session.model = model;
-        session.effort = effort;
-        session.restartOnIdle = true;
-        this.sendSessionCommand(session, thread, { cmd: "set_model", model }, cx);
-      } else {
-        session.model = model;
-        if (effort !== undefined) session.effort = effort;
-        this.sendSessionCommand(session, thread, { cmd: "set_model", model }, cx);
-      }
-    } else if (changedProvider) {
-      thread.sessionId = null;
-    }
+    // Switching provider starts a fresh provider session on the next turn.
+    if (changedProvider) thread.sessionId = null;
 
     this.prefs.provider = provider;
     this.prefs.model = model;
@@ -3812,61 +2400,59 @@ export default class Chat extends View {
   selectPermissionMode(mode, cx) {
     const ctx = this.currentContext();
     const thread = this.activeThread(ctx);
-    const changed = thread.permissionMode !== mode;
     thread.permissionMode = mode;
     this.prefs.permissionMode = mode;
     this.modeOpen = false;
-    const session = this.sessionFor(thread);
-    if (session && changed) {
-      const nextProvider = (thread.provider || this.effectivePrefs().provider) === "codex" ? "codex" : "claude";
-      if (session.provider === "claude" && !session.running) {
-        const sid = session.sessionId || thread.sessionId;
-        this.stopSessionProcess(thread.id, cx, { stopped: false });
-        thread.sessionId = sid;
-      } else {
-        session.permissionMode = mode;
-        if (session.provider === "claude") session.restartOnIdle = true;
-        this.sendSessionCommand(session, thread, { cmd: "set_permission_mode", mode }, cx);
-      }
-      void nextProvider;
-    }
     this.persist();
     cx.notify();
   }
 
   stopThread(threadId, cx) {
-    const thread = this.threads.find(t => t.id === threadId) ?? null;
-    const session = this.sessions.get(threadId);
-    if (!session) {
-      if (thread) {
-        const last = thread.messages[thread.messages.length - 1];
-        if (last && last.role === "assistant" && last.streaming) {
-          last.streaming = false;
-          for (const w of last.work ?? []) {
-            if (w.status === "running") w.status = "done";
-          }
-          if (!last.text && !last.error) last.text = "*Stopped.*";
-          this.persist();
+    const thread = this.threads.find(t => t.id === threadId);
+    const scopeKey = thread ? threadScopeKey(thread) : null;
+    const scoped = this.scopeThreads(scopeKey);
+    const activeId = scoped.find(t => t.id === this.activeMap[scopeKey])?.id ?? scoped[0]?.id;
+    const terminalId = thread?.terminalId;
+    // A history item is not the live terminal's active conversation. Never
+    // interrupt whatever happens to be focused when its delete callback runs.
+    if (terminalId && activeId === threadId) {
+      const sync = this.termSync.get(terminalId);
+      const termInfo = this.getTerminalInfo(terminalId);
+      const hasInFlight = Boolean(sync?.pendingPrompt || (sync?.inFlightSends ?? 0) > 0);
+      if (hasInFlight || termInfo?.status === "working") {
+        if (sync) {
+          sync.stopEpoch = (sync.stopEpoch ?? 0) + 1;
+          sync.pendingPrompt = null;
+          sync.inFlightSends = 0;
+          this.setWorkingHint(terminalId, false);
+        }
+        if (cx) {
+          cx.spawn(async cx => {
+            try { await hc(["interrupt", terminalId]); } catch {}
+            this.pollActiveTerminal(cx, true);
+          });
+          cx.notify();
+        } else {
+          hc(["interrupt", terminalId]).catch(() => {});
         }
       }
-      cx?.notify();
-      return;
     }
-    if (!session.ready || !session.running) {
-      this.stopSessionProcess(threadId, cx, { stopped: true });
-      return;
-    }
-    if (session.stopping) return;
-    session.stopping = true;
-    const stopTurnId = session.turnId;
-    if (thread) this.sendSessionCommand(session, thread, { cmd: "interrupt" }, cx);
-    if (cx?.timer?.after) {
-      cx.timer.after(2000, cx => {
-        const still = this.sessions.get(threadId);
-        if (still === session && still.running && still.turnId === stopTurnId) {
-          this.stopSessionProcess(threadId, cx, { stopped: true });
+    const sid = this.activeStreams.get(threadId);
+    if (!sid) return;
+    this.activeStreams.delete(threadId);
+    streamStop(sid);
+    if (thread) {
+      const last = thread.messages[thread.messages.length - 1];
+      if (last && last.role === "assistant" && last.streaming) {
+        last.streaming = false;
+        for (const w of last.work ?? []) {
+          if (w.status === "running") w.status = "done";
         }
-      });
+        if (!last.text && !last.error) {
+          last.text = "*Stopped.*";
+        }
+      }
+      this.persist();
     }
     cx?.notify();
   }
@@ -3888,8 +2474,8 @@ export default class Chat extends View {
   }
 
   sendCurrent(cx, overridePrompt = null, opts = {}) {
-    const ctx = opts?.ctx ?? this.currentContext();
-    const thread = opts?.thread ?? this.activeThread(ctx);
+    const ctx = this.currentContext();
+    const thread = this.activeThread(ctx);
 
     const rawPrompt = overridePrompt !== null ? overridePrompt : this.draft;
     const rawText = String(rawPrompt ?? "").trim();
@@ -3910,68 +2496,200 @@ export default class Chat extends View {
       }
     }
 
-    // Route the composer's submitted text as the answer/feedback for an active structured prompt.
-    const activePrompt = this.activePrompt(thread);
-    if (activePrompt && overridePrompt === null && !files.length) {
-      if (activePrompt.kind === "question" && Array.isArray(activePrompt.questions) && activePrompt.questions.length) {
-        this.submitQuestionAnswers(activePrompt, cx);
-        return;
-      }
-      if (activePrompt.kind === "approval" || activePrompt.kind === "plan-approval") {
+    // When the linked terminal is actively waiting on a structured interactive prompt
+    // (approval, AskUserQuestion, ExitPlanMode, trust, confirm, secret), route the composer's
+    // submitted text directly as the answer/feedback. For unstructured raw-blocked states,
+    // the user interacts directly with the live terminal drawer instead of hijacking Chat.
+    if (overridePrompt === null && ctx.terminalId && !files.length) {
+      const termInfo = this.getTerminalInfo(ctx.terminalId);
+      const activePrompt = this.activeTerminalPrompt(ctx, termInfo);
+      if (activePrompt && activePrompt.kind !== "raw-blocked") {
+        if (activePrompt.kind === "question" && Array.isArray(activePrompt.questions) && activePrompt.questions.length) {
+          this.submitQuestionAnswers(activePrompt, cx);
+          return;
+        }
+        if (activePrompt.kind === "approval" || activePrompt.kind === "plan-approval" || activePrompt.kind === "trust") {
+          this.clearComposer();
+          this.respondToTerminalPrompt(cx, activePrompt, { type: "feedback", text });
+          return;
+        }
         this.clearComposer();
-        this.respondToPrompt(cx, activePrompt, { type: "feedback", text });
+        this.respondToTerminalPrompt(cx, activePrompt, { type: "text", text });
         return;
       }
-      if (activePrompt.kind === "trust") return;
     }
 
-    const provider = thread.provider || this.effectivePrefs().provider;
-    const session = this.sessionFor(thread);
-    if (session) {
-      this.dispatchUserMessage(thread, ctx, text, files, { overridePrompt }, cx);
-      return;
-    }
-    if (thread.trusted) {
-      this.dispatchUserMessage(thread, ctx, text, files, { overridePrompt }, cx);
-      return;
+    const streamBusy = this.activeStreams.has(thread.id);
+    const termBusy = Boolean(ctx.terminalId && this.isTerminalBusy(ctx.terminalId, this.getTerminalInfo(ctx.terminalId)));
+    // Every message is sent now: a local stream that is still running is
+    // stopped so the new turn can start, and a busy agent is steered below.
+    if (streamBusy && !ctx.terminalId) {
+      this.stopThread(thread.id, cx);
     }
 
-    // Chat replaces the terminal's trust folder dialog: check once, then ask in chat.
-    const pending = {
-      threadId: thread.id,
-      text,
-      files,
-      overridePrompt,
-      savedDraft: overridePrompt === null ? {
+    const prefs = this.effectivePrefs();
+    const provider = thread.provider || prefs.provider;
+    const model = thread.model || prefs.model;
+    const effort = thread.effort || prefs.effort;
+    const permissionMode = thread.permissionMode || prefs.permissionMode;
+
+    thread.provider = provider;
+    thread.model = model;
+    thread.effort = effort;
+    thread.permissionMode = permissionMode;
+    thread.cwd = ctx.cwd || thread.cwd;
+    thread.machine = ctx.machine ?? thread.machine ?? null;
+    thread.bannerError = null;
+    if (!thread.messages.length || thread.title === "New chat") {
+      thread.title = deriveThreadTitle(text || files[0]?.name || baseName(files[0]?.path));
+    }
+
+    const now = Date.now();
+    thread.updatedAt = now;
+
+    // Primary path: linked live terminal — send directly into this terminal via `hc send`
+    // so everything entered in Chat is immediately visible in Terminal (and vice versa).
+    if (ctx.terminalId) {
+      const terminalId = ctx.terminalId;
+      const termInfo = this.getTerminalInfo(terminalId);
+      const sync = this.ensureTermSync(terminalId);
+      const runningProvider = sync.provider || detectTerminalProvider(termInfo);
+
+      const pending = {
+        id: makeId("u"),
+        text,
+        attachments: files,
+        at: now,
+        sessionId: sync.sessionId,
+        sentTurn: typeof termInfo?.turn === "number" ? termInfo.turn : null,
+        sawCoreWorking: termInfo?.status === "working",
+      };
+      const sendEpoch = sync.stopEpoch ?? 0;
+      const savedDraft = overridePrompt === null ? {
         scopeKey: ctx.scopeKey,
         draft: String(this.draft ?? ""),
         attachments: [...this.attachments],
         citations: [...(this.citations ?? [])],
-      } : null,
-    };
-    if (overridePrompt === null) this.clearComposer();
-    cx.spawn(async cx => {
-      const check = await this.ensureTrustCheck(provider, thread, ctx);
-      if (check.trusted) {
-        thread.trusted = true;
-        const current = this.pendingTrustSends.get(thread.id);
-        if (current === pending) this.pendingTrustSends.delete(thread.id);
-        this.dispatchUserMessage(thread, ctx, text, files, { overridePrompt }, cx);
-        return;
-      }
-      this.pendingTrustSends.set(thread.id, pending);
-      const prompt = buildTrustPrompt({
-        id: makeId("trust"),
-        provider,
-        path: check.path,
-        cwd: thread.cwd || ctx.cwd || "",
-      });
-      this.trustPrompts.set(thread.id, prompt);
-      this.syncPromptUiState(prompt);
+      } : null;
+      const restoreDraft = () => {
+        if (!savedDraft) return;
+        const cur = this.currentContext();
+        if (cur.scopeKey === savedDraft.scopeKey && !this.draft.trim() && !this.attachments.length && !this.citations.length) {
+          this.draft = savedDraft.draft;
+          this.attachments = savedDraft.attachments;
+          this.citations = savedDraft.citations;
+          try { this.input.set_value(savedDraft.draft); } catch {}
+        }
+      };
+      const ownsPending = !sync.pendingPrompt;
+      if (ownsPending) sync.pendingPrompt = pending;
+      sync.inFlightSends = (sync.inFlightSends ?? 0) + 1;
+      this.setWorkingHint(terminalId, true);
+      if (overridePrompt === null) this.clearComposer();
+      this.pickerOpen = false;
+      this.historyOpen = false;
+      this.modeOpen = false;
+      this.requestScrollBottom(false);
       this.persist();
-      this.publishChatAgents();
       cx.notify();
+
+      cx.spawn(async cx => {
+        try {
+          const resolvedFiles = terminalId.includes("/") && files.length
+            ? await this.uploadRemoteAttachments(terminalId, files)
+            : files;
+          if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
+          if (ownsPending && sync.pendingPrompt !== pending) return;
+          const toSend = runningProvider
+            ? formatPromptForTerminal(text, resolvedFiles)
+            : buildInteractiveLaunchCommand({
+                provider,
+                model,
+                effort,
+                permissionMode,
+                prompt: text,
+                attachments: resolvedFiles,
+                isFish: isFishShell(termInfo),
+              });
+          const r = await hc(["send", "--force", terminalId, toSend]);
+          if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
+          if (ownsPending && sync.pendingPrompt !== pending) return;
+          if (r.code !== 0) {
+            if (ownsPending) sync.pendingPrompt = null;
+            this.setWorkingHint(terminalId, false);
+            restoreDraft();
+            thread.bannerError = (r.stderr || r.stdout || `Failed to send to terminal ${terminalId}`).trim();
+            this.persist();
+            cx.notify();
+            return;
+          }
+          // While Claude Code is working, the Enter above only queues the text
+          // for the end of the turn. Every send steers, so press the agent's
+          // send-now key (Ctrl+Enter) once the text is queued. With nothing
+          // queued it is a no-op.
+          if (termBusy && runningProvider === "claude") {
+            await hc(["keys", terminalId, "ctrl+enter"]).catch(() => {});
+          }
+          // Poll quickly so the new user turn and streaming response appear immediately.
+          this.pollActiveTerminal(cx, true);
+        } catch (err) {
+          if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
+          if (ownsPending && sync.pendingPrompt !== pending) return;
+          if (ownsPending) sync.pendingPrompt = null;
+          this.setWorkingHint(terminalId, false);
+          restoreDraft();
+          thread.bannerError = String(err?.message ?? err ?? `Failed to send to terminal ${terminalId}`);
+          this.persist();
+          cx.notify();
+        } finally {
+          if ((sync.stopEpoch ?? 0) === sendEpoch) {
+            sync.inFlightSends = Math.max(0, (sync.inFlightSends ?? 1) - 1);
+          }
+        }
+      });
+      return;
+    }
+
+    // No terminal tab open yet: start a real space/tab in herdr-core running the
+    // native interactive Claude/Codex TUI so Chat never spawns processes outside hc.
+    const argv = provider === "codex"
+      ? [
+          "codex", "--no-daemon",
+          ...(model ? ["-m", model] : []),
+          ...(effort ? ["-c", `model_reasoning_effort="${effort}"`] : []),
+          ...(permissionMode === "bypassPermissions"
+            ? ["--dangerously-bypass-approvals-and-sandbox"]
+            : permissionMode === "acceptEdits"
+              ? ["--full-auto"]
+              : permissionMode === "plan"
+                ? ["-s", "read-only"]
+                : []),
+        ]
+      : [
+          "claude",
+          ...(model ? ["--model", model] : []),
+          ...(effort ? ["--effort", effort] : []),
+          ...(permissionMode === "bypassPermissions"
+            ? ["--dangerously-skip-permissions"]
+            : permissionMode && permissionMode !== "default"
+              ? ["--permission-mode", permissionMode]
+              : []),
+        ];
+    const task = formatPromptForTerminal(text, files);
+    if (overridePrompt === null) this.clearComposer();
+    this.pickerOpen = false;
+    this.historyOpen = false;
+    this.modeOpen = false;
+    if (typeof setShared === "function") {
+      setShared("chat.preferNextTab", { spaceId: null, machine: ctx.machine ?? null, at: Date.now() });
+    }
+    run("space.new", {
+      machine: ctx.machine ?? "",
+      ...(thread.cwd ? { folder: thread.cwd } : {}),
+      argv,
+      ...(task ? { task } : {}),
     });
+    cx.notify();
   }
 
   resolvePreview(att) {
@@ -4056,6 +2774,28 @@ export default class Chat extends View {
         }
       }
     } catch {}
+  }
+
+  async uploadRemoteAttachments(terminalId, files) {
+    const out = [];
+    for (const att of files) {
+      const r = await hc(["put", "--json", terminalId, att.path]);
+      let remotePath = "";
+      if (r.code === 0) {
+        try {
+          remotePath = JSON.parse(r.stdout || "{}")?.path || "";
+        } catch {}
+      }
+      if (!remotePath) {
+        let why = "";
+        try { why = JSON.parse(r.stderr || "{}")?.error?.message || ""; } catch {}
+        throw new Error(why || (r.stderr || r.stdout || `Failed to upload ${att.name} to ${terminalId}`).trim());
+      }
+      const preview = this.resolvePreview(att);
+      if (preview) this.previewCache.set(remotePath, preview);
+      out.push({ ...att, path: remotePath });
+    }
+    return out;
   }
 
   attachFiles(cx) {
@@ -4150,7 +2890,7 @@ export default class Chat extends View {
     if (Boolean(e.modifiers?.alt) && !mod && (e.key === "up" || e.key === "down")) {
       const ctx = this.currentContext();
       const thread = this.activeThread(ctx);
-      const messages = thread.messages ?? [];
+      const messages = this.displayedMessages(ctx, thread, this.getTerminalInfo(ctx.terminalId));
       const items = deriveMinimapItems(messages);
       if (items.length >= TIMELINE_MINIMAP_MIN_ITEMS) {
         const cur = this.minimapPinnedIndex ?? (items.length - 1);
@@ -4164,8 +2904,7 @@ export default class Chat extends View {
     // 4. Number shortcuts 1-9 for active terminal prompt / AskUserQuestion when not typing in an input
     if (!this.inputFocused && !this.findOpen && !this.pickerOpen && !this.renamingThread && !mod && /^[1-9]$/.test(e.key)) {
       const ctx = this.currentContext();
-      const thread = this.activeThread(ctx);
-      const prompt = this.activePrompt(thread);
+      const prompt = this.activeTerminalPrompt(ctx, this.getTerminalInfo(ctx.terminalId));
       if (prompt && !this.promptCollapsed && !this.promptSending) {
         const optIdx = Number.parseInt(e.key, 10) - 1;
         if (prompt.kind === "question" && Array.isArray(prompt.questions) && prompt.questions.length) {
@@ -4177,7 +2916,7 @@ export default class Chat extends View {
             return;
           }
         } else if (Array.isArray(prompt.options) && optIdx < prompt.options.length) {
-          this.respondToPrompt(cx, prompt, { type: "option", optionIndex: optIdx });
+          this.respondToTerminalPrompt(cx, prompt, { type: "option", optionIndex: optIdx });
           cx.stop_propagation();
           return;
         }
@@ -4238,13 +2977,14 @@ export default class Chat extends View {
       }
       const ctx = this.currentContext();
       const thread = this.activeThread(ctx);
-      const prompt = this.activePrompt(thread);
-      if (prompt && prompt.allowCancel) {
-        this.respondToPrompt(cx, prompt, { type: "cancel" });
+      const termInfo = this.getTerminalInfo(ctx.terminalId);
+      const prompt = this.activeTerminalPrompt(ctx, termInfo);
+      if (prompt && prompt.kind !== "raw-blocked" && prompt.allowCancel) {
+        this.respondToTerminalPrompt(cx, prompt, { type: "cancel" });
         cx.stop_propagation();
         return;
       }
-      if (this.isThreadRunning(thread)) {
+      if (this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo)) {
         this.stopThread(thread.id, cx);
         cx.stop_propagation();
       }
@@ -4294,15 +3034,19 @@ export default class Chat extends View {
   }
 
   activeUsage(ctx, thread) {
-    return thread?.usage ?? null;
+    const sync = ctx?.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    return sync?.transcript?.usage ?? thread?.usage ?? null;
   }
 
   activeTodos(ctx, thread) {
-    const list = thread?.todos ?? [];
+    const sync = ctx?.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    const list = sync?.transcript?.todos?.length ? sync.transcript.todos : (thread?.todos ?? []);
     return Array.isArray(list) ? list : [];
   }
 
   renderHeader(t, ctx, thread, allSpaceThreads, hasMessages, loading, status, contextMeter, todos, activePrompt, cx) {
+    const termDrawerAvailable = Boolean(ctx.terminalId && this.chatTerminalNode());
+    const termDrawerOpen = termDrawerAvailable && this.isChatTerminalOpen();
     const iconBtn = (id, icon, tip, active, onClick) =>
       div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .when(active, el => el.bg(t.selected).text_color(t.foreground))
@@ -4337,7 +3081,7 @@ export default class Chat extends View {
             .on_click((_e, cx) => {
               if (!loading) this.startThreadRename(thread, cx);
             })
-            .child(thread.title || "New chat")
+            .child(loading ? ctx.terminalName || "Chat" : thread.title || "New chat")
         ))
         .when(Boolean(ctx.branch), el => el.child(
           div().flex_none().ml(4).px(6).h(19).flex().items_center().rounded(5)
@@ -4378,6 +3122,18 @@ export default class Chat extends View {
             .child(`${doneTodos}/${todos.length}`)
         ))
         .when(status !== null, el => el.child(this.renderStatusPill(t, status)))
+        .when(termDrawerAvailable, el => el.child(
+          iconBtn(
+            "chat-terminal-toggle-btn",
+            "mods/chat/terminal.svg",
+            termDrawerOpen ? "Hide live terminal drawer" : "Show live terminal drawer",
+            termDrawerOpen,
+            (_e, cx) => {
+              this.toggleChatTerminal(ctx, activePrompt);
+              cx.notify();
+            },
+          )
+        ))
         .when(hasMessages, el => el.child(
           iconBtn("chat-find-btn", "mods/workspace-chrome/search.svg", "Find in thread (Cmd/Ctrl+F)", this.findOpen, (_e, cx) => {
             if (this.findOpen) this.closeFindBar(cx);
@@ -4425,7 +3181,7 @@ export default class Chat extends View {
             .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
             .overflow_y_scrollbar()
             .child(h_flex().px(6).py(2).items_center().justify_between()
-              .child(div().text_size(11).font_medium().text_color(t.dim).child("Threads in this tab"))
+              .child(div().text_size(11).font_medium().text_color(t.dim).child(ctx.terminalId ? "Threads in this terminal" : "Threads in this space"))
               .child(div().id("chat-history-new").text_size(11).text_color(t.accent).cursor_pointer()
                 .on_click((_e, cx) => this.startNewThread(cx)).child("+ New")))
             .when(allScopeThreads.length > 3, el => el.child(
@@ -4451,7 +3207,8 @@ export default class Chat extends View {
     if (this.detailsOpen) {
       const key = `${ctx.machine ?? ""}:${ctx.cwd}`;
       const gitState = this.gitStatusCache.get(key) ?? { loading: false, files: [] };
-      const sid = thread.sessionId || "";
+      const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
+      const sid = sync?.sessionId || thread.sessionId || "";
       const ctxColor = contextMeter?.level === "error"
         ? t.blocked
         : contextMeter?.level === "warning"
@@ -4516,7 +3273,13 @@ export default class Chat extends View {
                   .child(div().truncate().text_size(10.5).text_color(t.dim).child(`Session: ${sid.slice(0, 12)}…`))
                   .child(this.copyButton(t, "session-id", sid, "Copy session ID"))
               ))
-)));
+              .when(Boolean(ctx.terminalId), el => el.child(
+                h_flex().id("detail-open-term").h(22).px(8).gap(4).items_center().rounded(6).cursor_pointer()
+                  .bg(t.raised).text_size(11).text_color(t.foreground).hover(s => s.bg(t.selected))
+                  .on_click(() => this.openFullTerminal())
+                  .child(svg("mods/chat/terminal.svg").size(11))
+                  .child("Terminal")
+              )))));
     }
 
     return null;
@@ -4559,16 +3322,24 @@ export default class Chat extends View {
   }
 
   renderBannerLane(t, ctx, thread, providerInfo) {
+    const sync = ctx?.terminalId ? this.termSync.get(ctx.terminalId) : null;
     const missingCli = providerInfo && !providerInfo.installed
       ? `${providerInfo.name} CLI is not installed on this machine.`
       : null;
-    const bannerText = thread.bannerError || missingCli;
+    const screenErr = sync?.screenError && sync.screenError !== this.dismissedScreenError
+      ? sync.screenError
+      : null;
+    const transcriptErr = sync?.transcript?.lastError && sync.transcript.lastError !== this.dismissedScreenError
+      ? sync.transcript.lastError
+      : null;
+    const bannerText = thread.bannerError || screenErr || transcriptErr || missingCli;
     if (!bannerText) return null;
 
     const errClass = classifyProviderError(bannerText);
     const toneColor = errClass === "usage_limit" ? t.working : t.blocked;
-    const canDismiss = Boolean(thread.bannerError);
+    const canDismiss = Boolean(thread.bannerError || screenErr || transcriptErr);
 
+    // Centered pill alert matching t3code's ThreadErrorBanner / Image #1.
     return h_flex().id("chat-banner-lane").px(20).pt(10).pb(2).flex_none().justify_center()
       .child(h_flex().max_w(640).px(14).py(8).gap(9).items_center().rounded(12)
         .bg(alpha(toneColor, "14")).border(1).border_color(alpha(toneColor, "66"))
@@ -4578,7 +3349,9 @@ export default class Chat extends View {
           div().id("chat-banner-dismiss").p(3).rounded(5).flex_none().text_color(t.muted).cursor_pointer()
             .hover(s => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => {
-              thread.bannerError = null;
+              if (thread.bannerError) thread.bannerError = null;
+              if (screenErr) this.dismissedScreenError = screenErr;
+              else if (transcriptErr) this.dismissedScreenError = transcriptErr;
               this.persist();
               cx.notify();
             })
@@ -4974,12 +3747,9 @@ export default class Chat extends View {
       ))
       .when(artifacts !== null, el => el.child(artifacts))
       .when(msg.streaming && !msg.text, el => el.child(
-        h_flex().gap(8).items_center().py(2).text_size(12.5)
-          .text_color(msg.retry ? t.working : t.muted)
-          .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(msg.retry ? t.working : t.muted).spin(900))
-          .child(msg.retry
-            ? formatRetryStatus(msg.retry)
-            : (isLast && workingElapsed ? `Thinking… · ${workingElapsed}` : "Thinking…"))
+        h_flex().gap(8).items_center().py(2).text_size(12.5).text_color(t.muted)
+          .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(t.working).spin(900))
+          .child(isLast && workingElapsed ? `Thinking… · ${workingElapsed}` : "Thinking…")
       ))
       .when(Boolean(msg.error && msg.text), el => el.child(
         v_flex().mt(4).p(10).gap(4).rounded(10).bg(alpha(t.blocked, "14")).border(1).border_color(alpha(t.blocked, "55"))
@@ -5038,17 +3808,23 @@ export default class Chat extends View {
       ));
   }
 
-  liveStatus(ctx, thread, activePrompt = null, workingElapsed = "") {
-    const session = this.sessionFor(thread);
-    if (activePrompt) return { kind: "blocked", label: "Needs you" };
-    if (session?.running) {
-      const retry = session.turnState?.retry;
+  // What the linked agent is doing right now, shown in Chat because the
+  // sidebar can't always tell: a remote shell can sit in front of the agent.
+  liveStatus(ctx, termInfo, activePrompt = null, workingElapsed = "") {
+    if (!ctx.terminalId) return null;
+    const sync = this.termSync.get(ctx.terminalId);
+    const word = termInfo?.status;
+    if (word === "blocked" || word === "error" || activePrompt) {
+      return { kind: "blocked", label: "Needs you" };
+    }
+    if (sync?.pendingPrompt || word === "working") {
+      const retry = sync?.transcript?.retry;
       if (retry) {
         return { kind: "working", label: formatRetryStatus(retry, true) + (workingElapsed ? ` · ${workingElapsed}` : "") };
       }
       return { kind: "working", label: workingElapsed ? `Working · ${workingElapsed}` : "Working" };
     }
-    if (session?.starting) return { kind: "working", label: "Starting" };
+    if (sync?.loadFailed) return { kind: "waiting", label: "Connecting" };
     return null;
   }
 
@@ -5062,11 +3838,29 @@ export default class Chat extends View {
         cx.notify();
       }))
       .tooltip(status.kind === "blocked" ? "Waiting for your reply — click to expand prompt"
+        : status.kind === "waiting" ? "Chat could not read the conversation yet; retrying"
         : "The agent is running a turn")
       .when(status.kind === "working", el => el.child(
         svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(color).spin(900)))
       .when(status.kind !== "working", el => el.child(div().size(5).flex_none().rounded_full().bg(color)))
       .child(div().font_medium().child(status.label));
+  }
+
+  terminalLoadingState(ctx, termInfo) {
+    if (!ctx.terminalId) return null;
+    const sync = this.termSync.get(ctx.terminalId);
+    if (sync?.hasLoaded || sync?.screenPreview) return null;
+    const provider = sync?.provider || detectTerminalProvider(termInfo);
+    if (provider !== "claude" && provider !== "codex") return null;
+    return sync?.loadFailed ? "retrying" : "loading";
+  }
+
+  renderTerminalLoading(t, state) {
+    return v_flex().id("chat-terminal-loading").flex_1().w_full().items_center().justify_center().gap(8)
+      .child(svg("mods/chat/history.svg").size(18).text_color(t.dim))
+      .child(div().text_size(13).text_color(t.muted).child(state === "retrying"
+        ? "Couldn’t load the conversation. Retrying…"
+        : "Loading conversation…"));
   }
 
   renderEmptyState(t, ctx, thread, screenPreview) {
@@ -5075,7 +3869,30 @@ export default class Chat extends View {
       "Check git status and recent changes",
       "Find potential bugs in the latest diff",
     ];
+    const hasDrawer = Boolean(this.chatTerminalNode());
+    const drawerOpen = this.isChatTerminalOpen();
+    const summaryLine = screenPreview ? lastMeaningfulTerminalLine(screenPreview) : "";
     return v_flex().flex_1().w_full().max_w(780).items_center().justify_center().py(32).gap(14)
+      .when(Boolean(summaryLine && !drawerOpen), el => el.child(
+        h_flex().id("chat-empty-term-bar").w_full().max_w(640).px(12).py(8).gap(10).items_center()
+          .rounded(10).bg(t.surface).border(1).border_color(t.border)
+          .child(svg("mods/chat/terminal.svg").size(13).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(summaryLine))
+          .when(hasDrawer, d => d.child(
+            h_flex().id("chat-empty-show-term").h(24).px(9).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+              .bg(t.raised).border(1).border_color(t.input).text_size(11.5).font_medium().text_color(t.foreground)
+              .hover(s => s.bg(t.selected))
+              .on_click((_e, cx) => {
+                this.openChatTerminal(ctx.terminalId, { auto: false, focus: true });
+                cx.notify();
+              })
+              .child("Live terminal")
+          ))
+          .child(h_flex().id("chat-open-term").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer()
+            .text_size(11.5).text_color(t.accent).hover(s => s.bg(t.hover))
+            .on_click(() => this.openFullTerminal())
+            .child("Full terminal"))
+      ))
       .child(div().size(38).rounded(12).bg(t.raised).border(1).border_color(t.border).flex().items_center().justify_center()
         .child(svg("mods/chat/chat.svg").size(18).text_color(t.muted)))
       .child(v_flex().items_center().gap(4)
@@ -5124,9 +3941,20 @@ export default class Chat extends View {
   }
 
   composerModel(ctx, thread, termInfo) {
-    const provider = thread.provider || this.effectivePrefs().provider;
-    const info = findModelInfo(this.catalog, provider, thread.model, { matchBackendId: true });
-    return { info, provider, label: info?.model?.label || thread.model || "Select model", live: false };
+    const sync = this.termSync.get(ctx.terminalId);
+    const provider = sync?.provider || detectTerminalProvider(termInfo);
+    if (provider === "claude" || provider === "codex") {
+      const model = sync?.transcript?.model;
+      const info = findModelInfo(this.catalog, provider, model, { matchBackendId: true });
+      return {
+        info,
+        provider,
+        label: sync?.transcript?.modelSelection || (model ? info?.model?.label || model : "Model not reported"),
+        live: true,
+      };
+    }
+    const info = findModelInfo(this.catalog, thread.provider, thread.model);
+    return { info, provider: thread.provider, label: info?.model?.label || thread.model || "Select model", live: false };
   }
 
   renderModelPicker(t, thread, live, liveProvider) {
@@ -5235,22 +4063,30 @@ export default class Chat extends View {
   }
 
   composerPermission(ctx, thread, termInfo) {
-    const id = thread.permissionMode || this.effectivePrefs().permissionMode;
-    const info = PERMISSION_MODES.find(m => m.id === id) ?? PERMISSION_MODES[0];
+    const sync = this.termSync.get(ctx.terminalId);
+    const provider = sync?.provider || detectTerminalProvider(termInfo);
+    const live = provider === "claude" || provider === "codex";
+    const reported = live ? sync?.transcript?.permissionMode : null;
+    const launchMode = live && !reported ? terminalLaunchPermissionMode(termInfo, provider) : null;
+    const id = live ? (reported || launchMode) : thread.permissionMode;
+    const info = PERMISSION_MODES.find(m => m.id === id) ?? (!live ? PERMISSION_MODES[0] : null);
     const otherLabels = { auto: "Auto", dontAsk: "Don't ask", readOnly: "Read-only", custom: "Custom permissions" };
-    const label = info?.label || otherLabels[id] || id;
+    const label = info?.label || otherLabels[id] || "Permissions not reported";
+    const source = reported ? "Terminal permission mode" : launchMode ? "Terminal launch mode" : "Terminal permissions";
     return {
-      live: false,
+      live,
       label,
       danger: id === "bypassPermissions",
-      tooltip: `Permission mode: ${label} — ${info?.description || ""}`,
+      tooltip: live ? `${source}: ${label} · Configure next Chat launch` : `Permission mode: ${label} — ${info.description}`,
     };
   }
 
   renderModePicker(t, thread, live) {
     return div().id("chat-mode-popover").w_full().max_w(780).mb(8)
       .child(v_flex().w(310).p(8).gap(2).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
-        .child(div().px(8).py(4).text_size(11).font_medium().text_color(t.dim).child("Permission mode"))
+        .child(div().px(8).py(4).text_size(11).font_medium().text_color(t.dim).child(live ? "Permission mode for next Chat launch" : "Permission mode"))
+        .when(live, el => el.child(div().px(8).pb(4).text_size(11).text_color(t.dim)
+          .child("To change the running session’s permissions, use Terminal.")))
         .children(PERMISSION_MODES.map(m => {
           const active = thread.permissionMode === m.id;
           const danger = m.id === "bypassPermissions";
@@ -5300,22 +4136,90 @@ export default class Chat extends View {
   }
 
   renderChildAgentAlerts(t, ctx) {
-    return null;
+    const blocked = this.otherBlockedAgents(ctx);
+    if (!blocked.length) return null;
+    return v_flex().id("chat-child-approvals").w_full().max_w(780).mb(6).gap(4)
+      .children(blocked.slice(0, 3).map(ag => {
+        const label = ag.pane_name || ag.tab_name || ag.program?.name || ag.address;
+        return h_flex().id(`child-blocked-${ag.address}`).w_full().px(12).py(6).gap(8).items_center()
+          .rounded(10).bg(alpha(t.blocked, "14")).border(1).border_color(alpha(t.blocked, "55"))
+          .child(svg("mods/chat/shield.svg").size(13).flex_none().text_color(t.blocked))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground)
+            .child(`${ag.space_name ? `${ag.space_name} / ` : ""}${label} is waiting for your reply`))
+          .child(h_flex().id(`child-focus-${ag.address}`).h(22).px(8).flex_none().items_center().rounded(6)
+            .bg(t.raised).border(1).border_color(t.input).text_size(11).font_medium().text_color(t.foreground)
+            .cursor_pointer().hover(s => s.bg(t.selected))
+            .on_click(() => run("agent.focus", { terminal: ag.address }))
+            .child("Switch"));
+      }));
   }
 
   renderTerminalPromptDock(t, ctx, prompt) {
     if (!prompt) return null;
+    const isRaw = prompt.kind === "raw-blocked";
+    const hasDrawer = Boolean(this.chatTerminalNode());
+    const drawerOpen = this.isChatTerminalOpen();
+
+    // Unstructured terminal prompts use the real interactive live terminal drawer
+    // instead of a static text screenshot and virtual arrow/enter buttons.
+    if (isRaw) {
+      const rawKey = ctx?.terminalId ? `${ctx.terminalId}:${prompt.id}` : null;
+      if (rawKey && this.dismissedRawPromptKeys.has(rawKey)) return null;
+      const hint = hasDrawer
+        ? (drawerOpen ? "Use the live terminal below" : "Open the live terminal to reply")
+        : "Switch to Terminal to reply";
+      return h_flex().id("chat-terminal-prompt").w_full().max_w(780).mb(8).px(12).py(7).gap(8).items_center()
+        .rounded(10).bg(alpha(t.blocked, "12")).border(1).border_color(alpha(t.blocked, "55"))
+        .child(svg("mods/chat/terminal.svg").size(13).flex_none().text_color(t.blocked))
+        .child(div().flex_none().text_size(12).font_semibold().text_color(t.blocked)
+          .child(prompt.title && prompt.title !== "Terminal is waiting for your reply" ? prompt.title : "Terminal needs your reply"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(hint))
+        .when(hasDrawer, el => el.child(
+          h_flex().id("chat-prompt-toggle-term").h(24).px(9).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+            .bg(drawerOpen ? t.raised : t.solid)
+            .border(1).border_color(drawerOpen ? t.border : t.solid)
+            .text_size(11.5).font_medium().text_color(drawerOpen ? t.foreground : t.solid_foreground)
+            .hover(s => drawerOpen ? s.bg(t.selected) : s.opacity(0.9))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.toggleChatTerminal(ctx, prompt);
+              cx.notify();
+            })
+            .child(drawerOpen ? "Hide terminal" : "Show terminal")
+        ))
+        .child(h_flex().id("chat-prompt-open-term").h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+          .bg(t.raised).text_size(11.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Switch to full-screen Terminal view")
+          .on_click(e => {
+            e?.stop_propagation?.();
+            this.openFullTerminal();
+          })
+          .child("Full terminal"))
+        .child(div().id("chat-prompt-dismiss").p(4).rounded(5).flex_none().text_color(t.muted).cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Dismiss")
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (rawKey) this.dismissedRawPromptKeys.add(rawKey);
+            if (this.chatTerminalAutoOpened && drawerOpen) {
+              this.closeChatTerminal({ focusInput: true });
+            }
+            cx.notify();
+          })
+          .child(svg("mods/workspace-chrome/x.svg").size(12)));
+    }
+
     const isQuestion = prompt.kind === "question" && Array.isArray(prompt.questions) && prompt.questions.length > 0;
     const isPlan = prompt.kind === "plan-approval";
     const isSecret = prompt.kind === "input" && Boolean(prompt.secret);
-    const isTrust = prompt.kind === "trust";
-    const accentColor = isQuestion || isPlan || isTrust ? t.accent : t.blocked;
+    const isConfirm = prompt.kind === "confirm" || prompt.kind === "press-enter";
+    const accentColor = isQuestion || isPlan ? t.accent : t.blocked;
 
     const kindLabel = isQuestion
       ? "Question from agent"
       : isPlan
         ? "Plan approval"
-        : isTrust
+        : prompt.kind === "trust"
           ? "Trust folder?"
           : prompt.requestKind === "command"
             ? "Command approval"
@@ -5323,11 +4227,11 @@ export default class Chat extends View {
               ? "File change approval"
               : prompt.requestKind === "file-read"
                 ? "File read approval"
-                : prompt.requestKind === "permissions"
-                  ? "Permissions approval"
-                  : isSecret
-                    ? "Secret input required"
-                    : prompt.title || "Approval required";
+                : isSecret
+                  ? "Secret input required"
+                  : prompt.kind === "choice"
+                    ? "Choose an option"
+                    : "Approval required";
 
     const questions = isQuestion ? prompt.questions : [];
     const activeQIdx = isQuestion ? Math.min(this.promptQuestionIndex, questions.length - 1) : 0;
@@ -5343,6 +4247,7 @@ export default class Chat extends View {
 
     return v_flex().id("chat-terminal-prompt").w_full().max_w(780).mb(8).rounded(14)
       .bg(t.surface).border(1).border_color(alpha(accentColor, "77")).overflow_hidden()
+      // Header bar (click to collapse/expand, matching t3code ComposerPendingUserInputPanel)
       .child(h_flex().id("chat-prompt-header").px(12).py(8).gap(8).items_center()
         .bg(alpha(accentColor, "14")).border_b(this.promptCollapsed ? 0 : 1).border_color(alpha(accentColor, "33"))
         .cursor_pointer()
@@ -5363,33 +4268,55 @@ export default class Chat extends View {
         .when(this.promptSending, el => el.child(
           svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(accentColor).spin(900)
         ))
+        .when(hasDrawer, el => el.child(
+          h_flex().id("chat-prompt-toggle-term").h(22).px(7).gap(4).flex_none().items_center().rounded(6)
+            .bg(drawerOpen ? t.selected : t.raised).text_size(11).text_color(drawerOpen ? t.foreground : t.muted)
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(drawerOpen ? "Hide live terminal drawer" : "Show live terminal drawer")
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.toggleChatTerminal(ctx, prompt);
+              cx.notify();
+            })
+            .child(drawerOpen ? "Hide drawer" : "Live drawer")
+        ))
+        .child(h_flex().id("chat-prompt-open-term").h(22).px(7).gap(4).flex_none().items_center().rounded(6)
+          .bg(t.raised).text_size(11).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Open Terminal view")
+          .on_click(e => {
+            e?.stop_propagation?.();
+            this.openFullTerminal();
+          })
+          .child(svg("mods/chat/terminal.svg").size(11))
+          .child("Terminal"))
         .when(prompt.allowCancel, el => el.child(
           div().id("chat-prompt-cancel").p(4).rounded(5).flex_none().text_color(t.muted)
             .hover(s => s.bg(t.hover).text_color(t.blocked))
-            .tooltip("Cancel")
+            .tooltip("Cancel / send Esc")
             .on_click((_e, cx) => {
               cx.stop_propagation();
-              this.respondToPrompt(cx, prompt, { type: "cancel" });
+              this.respondToTerminalPrompt(cx, prompt, { type: "cancel" });
             })
             .child(svg("mods/workspace-chrome/x.svg").size(12))
         ))
         .child(svg(`mods/workspace-chrome/chevron-${this.promptCollapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim)))
+      // Collapsible Body
       .when(!this.promptCollapsed, el => el.child(
         v_flex().id("chat-prompt-body").p(12).gap(8)
+          // Question / Title line
           .when(Boolean(activeQ?.question || prompt.question), el => el.child(
             div().text_size(13).font_medium().text_color(t.foreground)
               .child(activeQ?.question || prompt.question)
           ))
+          // Command / File / Detail excerpt (strictly bounded so it never overlaps option buttons)
           .when(Boolean(prompt.detail && !isQuestion), el => el.child(
-            div().w_full().max_h(160).overflow_hidden().rounded(8).bg(t.background).border(1).border_color(t.border)
-              .child(div().id("prompt-detail-scroll").w_full().max_h(160).p(8).overflow_y_scrollbar()
+            div().w_full().max_h(120).overflow_hidden().rounded(8).bg(t.background).border(1).border_color(t.border)
+              .child(div().id("prompt-detail-scroll").w_full().max_h(120).p(8).overflow_y_scrollbar()
                 .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
                 .text_size(12).text_color(t.muted)
                 .child(TextView.html(`prompt-detail-${prompt.id}`, preTextHtml(prompt.detail)).selectable(true).on_selection_change(s => this.trackSelection(s))))
           ))
-          .when(Boolean(prompt.reason && prompt.reason !== prompt.detail), el => el.child(
-            div().text_size(11.5).text_color(t.dim).child(prompt.reason)
-          ))
+          // Diff preview for pending Edit/Write approvals
           .when(Boolean(prompt.diff?.preview), el => el.child(
             v_flex().p(6).gap(1).rounded(8).bg(t.background).border(1).border_color(t.border).text_size(11)
               .children(String(prompt.diff.preview).split("\n").slice(0, 12).map((line, li) => {
@@ -5402,6 +4329,7 @@ export default class Chat extends View {
                   .child(line);
               }))
           ))
+          // Structured AskUserQuestion radio/checkbox options (t3code ComposerPendingUserInputPanel)
           .when(isQuestion && activeQ, el => el.child(
             v_flex().gap(4)
               .children((activeQ.options ?? []).map((opt, idx) => {
@@ -5413,6 +4341,7 @@ export default class Chat extends View {
                   .on_click((_e, cx) => {
                     if (!this.promptSending) this.toggleQuestionOption(prompt, activeQIdx, idx, cx);
                   })
+                  // Number badge 1-9
                   .child(div().mt(1).size(18).flex_none().rounded(5).bg(picked ? t.accent : t.raised)
                     .flex().items_center().justify_center()
                     .text_size(10.5).font_medium().text_color(picked ? t.accent_foreground : t.dim)
@@ -5426,6 +4355,7 @@ export default class Chat extends View {
                       div().mt(2).p(6).rounded(6).bg(t.surface).text_size(11).text_color(t.dim).child(opt.preview)
                     )));
               }))
+              // Multi-question / multi-select navigation bar
               .when(activeQ.multiSelect || questions.length > 1, nav => nav.child(
                 h_flex().pt(4).items_center().justify_between().gap(8)
                   .child(h_flex().gap(6).items_center()
@@ -5441,6 +4371,7 @@ export default class Chat extends View {
                     .child(activeQIdx + 1 < questions.length ? "Next question" : "Submit answers"))
               ))
           ))
+          // Standard numbered / approval / plan-approval / confirm options
           .when(!isQuestion && !isSecret && Array.isArray(prompt.options) && prompt.options.length > 0, el => el.child(
             v_flex().gap(4).children(prompt.options.map((opt, idx) => {
               const tone = opt.isDecline
@@ -5454,7 +4385,12 @@ export default class Chat extends View {
                 .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.input))
                 .on_click((_e, cx) => {
                   if (this.promptSending) return;
-                  this.respondToPrompt(cx, prompt, { type: "option", optionIndex: idx });
+                  if (opt.isCustomInput) {
+                    try { this.input.focus(); } catch {}
+                    cx.notify();
+                    return;
+                  }
+                  this.respondToTerminalPrompt(cx, prompt, { type: "option", optionIndex: idx });
                 })
                 .child(div().size(18).flex_none().rounded(5).bg(t.raised)
                   .flex().items_center().justify_center()
@@ -5465,14 +4401,15 @@ export default class Chat extends View {
                   .when(Boolean(opt.description), d => d.child(
                     div().text_size(11.5).text_color(t.muted).child(opt.description)
                   )))
-                .when(opt.isApprove, d => d.child(
+                .when(opt.isApprove && !isConfirm, d => d.child(
                   div().px(6).py(1).rounded(4).bg(alpha(t.done, "18")).text_size(10.5).text_color(t.done).child("Approve")
                 ))
-                .when(opt.isDecline, d => d.child(
+                .when(opt.isDecline && !isConfirm, d => d.child(
                   div().px(6).py(1).rounded(4).bg(alpha(t.blocked, "18")).text_size(10.5).text_color(t.blocked).child("Decline")
                 ));
             }))
           ))
+          // Masked password / secret input
           .when(isSecret, el => el.child(
             h_flex().id("chat-prompt-secret").gap(8).items_center()
               .child(div().flex_1().h(32).px(10).rounded(8).bg(t.background).border(1).border_color(t.input)
@@ -5483,6 +4420,7 @@ export default class Chat extends View {
                 .on_click((_e, cx) => this.submitSecretPrompt(cx))
                 .child("Send"))
           ))
+          // Footer hint
           .when(Boolean(prompt.footerHint), el => el.child(
             div().text_size(11).text_color(t.dim).child(prompt.footerHint)
           ))
@@ -5866,14 +4804,12 @@ export default class Chat extends View {
     const voiceBar = this.renderVoiceBar(t);
     const stashCount = this.scopeStash(ctx.scopeKey).length;
 
-    const promptHint = activePrompt
+    const promptHint = activePrompt && activePrompt.kind !== "raw-blocked"
       ? activePrompt.kind === "question"
         ? "Or type a custom answer and press Enter…"
-        : activePrompt.kind === "trust"
-          ? "Choose Trust this folder or Cancel above."
-          : activePrompt.kind === "approval" || activePrompt.kind === "plan-approval"
-            ? "Type feedback to decline / redirect this request…"
-            : null
+        : activePrompt.kind === "approval" || activePrompt.kind === "plan-approval" || activePrompt.kind === "trust"
+          ? "Type feedback to decline / redirect this request…"
+          : "Type your reply to the terminal prompt and press Enter…"
       : null;
 
     return v_flex().id("chat-composer-wrap").w_full().px(20).pt(8).pb(16).flex_none().items_center()
@@ -5968,6 +4904,13 @@ export default class Chat extends View {
               .tooltip("Attach images or files (or paste / drop)")
               .on_click((_e, cx) => this.attachFiles(cx))
               .child(svg("mods/chat/paperclip.svg").size(15)))
+            .when(Boolean(ctx.terminalId), el => el.child(
+              div().id("chat-term-ctx-btn").size(28).flex().items_center().justify_center().rounded(7).cursor_pointer()
+                .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Attach recent terminal output as context")
+                .on_click((_e, cx) => this.attachTerminalSnapshot(cx))
+                .child(svg("mods/chat/terminal.svg").size(14))
+            ))
             .child(h_flex().id("chat-stash-btn").h(28)
               .when(stashCount > 0, el => el.px(7))
               .when(stashCount === 0, el => el.w(28))
@@ -6061,52 +5004,396 @@ export default class Chat extends View {
                 .child(svg("mods/chat/arrow-up.svg").size(15)))))));
   }
 
+  activeExternalAgent(ctx = null) {
+    const ext = shared("chat.externalAgent");
+    if (!ext || typeof ext !== "object" || !ext.key || !ext.sessionId) {
+      if (this.lastExternalKey !== null) {
+        this.saveScrollState();
+        this.lastExternalKey = null;
+        this.externalScopeAnchor = null;
+        const nextKey = ctx?.scopeKey ?? this.lastScopeKey;
+        this.activeScrollKey = nextKey;
+        this.restoreScrollState(nextKey);
+      } else {
+        this.externalScopeAnchor = null;
+      }
+      return null;
+    }
+    if (this.lastExternalKey !== ext.key) {
+      this.saveScrollState();
+      this.lastExternalKey = ext.key;
+      this.externalScopeAnchor = ctx?.scopeKey ?? null;
+      this.activeScrollKey = `ext:${ext.key}`;
+      this.restoreScrollState(this.activeScrollKey);
+    } else if (ctx && this.externalScopeAnchor && ctx.scopeKey !== this.externalScopeAnchor) {
+      // User switched to a different hc tab/space: exit external preview.
+      this.saveScrollState();
+      this.lastExternalKey = null;
+      this.externalScopeAnchor = null;
+      this.activeScrollKey = null;
+      setShared("chat.externalAgent", null);
+      return null;
+    }
+    return ext;
+  }
+
+  pollExternalAgent(cx, ext, force = false) {
+    if (!ext?.key || !ext?.pid) return;
+    let sync = this.externalSync.get(ext.key);
+    if (!sync) {
+      sync = {
+        provider: ext.provider || "claude",
+        filePath: ext.transcriptPath || "",
+        byteOffset: 0,
+        startOffset: 0,
+        hasEarlier: false,
+        loadingEarlier: false,
+        lastEarlierAt: 0,
+        transcript: null,
+        inFlight: false,
+        lastPollAt: 0,
+        hasLoaded: false,
+        loadFailed: false,
+      };
+      this.externalSync.set(ext.key, sync);
+    }
+    if (sync.inFlight) return;
+    const now = Date.now();
+    const minInterval = ext.status === "working" ? 900 : 2000;
+    if (!force && sync.hasLoaded && now - sync.lastPollAt < minInterval) return;
+
+    sync.inFlight = true;
+    sync.lastPollAt = now;
+    const machine = ext.machine ?? null;
+    const cwd = ext.cwd ?? "";
+    const providerHint = ext.provider || "claude";
+
+    cx.spawn(async cx => {
+      let changed = false;
+      let hasMore = false;
+      try {
+        const r = await exec(
+          "sh",
+          ["-c", SESSION_POLL_SCRIPT, "chat-sync", String(ext.pid), cwd, sync.filePath, String(sync.byteOffset), providerHint],
+          { on: machine, timeout: 15000 },
+        );
+        if (r.code !== 0) {
+          sync.consecutiveErrors = (sync.consecutiveErrors ?? 0) + 1;
+          if (sync.consecutiveErrors >= 2 && sync.byteOffset > 0) {
+            sync.filePath = "";
+            sync.byteOffset = 0;
+            sync.consecutiveErrors = 0;
+          }
+          sync.loadFailed = true;
+          changed = true;
+          return;
+        }
+        const out = r.stdout ?? "";
+        const nl = out.indexOf("\n");
+        const header = (nl >= 0 ? out.slice(0, nl) : out).trim();
+        const body = nl >= 0 ? out.slice(nl + 1) : "";
+        const [kind, provider, _sid, sizeStr, filePath, extraFlag] = header.split("\t");
+        hasMore = kind === "DELTA" && extraFlag === "1";
+        if (kind === "FULL" || kind === "DELTA") {
+          const prov = provider || providerHint;
+          sync.provider = prov;
+          if (kind === "FULL" || !sync.transcript || sync.filePath !== filePath) {
+            sync.transcript = createTranscriptState(prov);
+            const startOff = kind === "FULL" ? Math.max(0, Number(extraFlag) || 0) : 0;
+            sync.startOffset = startOff;
+            sync.hasEarlier = startOff > 0;
+          }
+          sync.filePath = filePath;
+          sync.byteOffset = Number(sizeStr) || 0;
+          const prevPending = sync.transcript.pendingLine ?? "";
+          const chunk = (prevPending.length > 4_000_000 ? "" : prevPending) + body;
+          const newline = chunk.lastIndexOf("\n");
+          sync.transcript.pendingLine = chunk.slice(newline + 1);
+          const complete = chunk.slice(0, newline + 1);
+          const parsedChanged = prov === "codex"
+            ? appendCodexTranscriptLines(sync.transcript, complete)
+            : appendClaudeTranscriptLines(sync.transcript, complete);
+          if (parsedChanged || kind === "FULL") {
+            changed = true;
+            if (kind === "FULL" && this.lastExternalKey === ext.key) this.requestScrollBottom(true);
+          }
+          sync.hasLoaded = true;
+          sync.loadFailed = false;
+          sync.consecutiveErrors = 0;
+        } else if (kind === "UNCHANGED" || kind === "WAITING" || kind === "NONE") {
+          if (!sync.hasLoaded) {
+            sync.hasLoaded = true;
+            changed = true;
+          }
+          sync.loadFailed = false;
+          sync.consecutiveErrors = 0;
+        } else {
+          sync.loadFailed = true;
+          changed = true;
+        }
+      } catch {
+        sync.consecutiveErrors = (sync.consecutiveErrors ?? 0) + 1;
+        if (sync.consecutiveErrors >= 2 && sync.byteOffset > 0) {
+          sync.filePath = "";
+          sync.byteOffset = 0;
+          sync.consecutiveErrors = 0;
+        }
+        sync.loadFailed = true;
+        changed = true;
+      } finally {
+        sync.inFlight = false;
+        if (changed) cx.notify();
+        if (hasMore && this.lastExternalKey === ext.key) {
+          this.pollExternalAgent(cx, ext, true);
+        }
+      }
+    });
+  }
+
+  openExternalTakeover(ext) {
+    if (!ext || typeof openOverlay !== "function") return;
+    openOverlay({
+      mod: "sheet-side",
+      kind: "dialog",
+      width: 460,
+      height: 290,
+      props: { dialog: "takeover", agent: ext },
+    });
+  }
+
+  externalModelLabel(ext, sync) {
+    const live = sync?.transcript?.modelSelection || sync?.transcript?.model;
+    if (live) return live;
+    const flags = Array.isArray(ext?.flags) ? ext.flags : [];
+    for (let i = 0; i < flags.length; i++) {
+      if ((flags[i] === "--model" || flags[i] === "-m") && flags[i + 1]) return flags[i + 1];
+    }
+    return ext?.provider === "codex" ? "Codex" : "Claude Code";
+  }
+
+  formatExternalPath(cwd, machine) {
+    if (!cwd) return "";
+    const norm = cwd.replace(/\\/g, "/");
+    const baseHome = machine
+      ? shared("machines.homes")?.[machine]
+      : (typeof home === "function" ? home() : "");
+    const h = (baseHome ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (h && norm === h) return "~";
+    if (h && norm.startsWith(h + "/")) return "~" + norm.slice(h.length);
+    return norm;
+  }
+
+  renderExternalHeader(t, ext, sync, cx) {
+    const machineLabel = ext.machine ?? "This computer";
+    const pathText = this.formatExternalPath(ext.cwd, ext.machine);
+    const status = ext.status === "working"
+      ? { kind: "working", label: "Working" }
+      : ext.status === "blocked"
+        ? { kind: "blocked", label: "Needs you" }
+        : null;
+    return h_flex().id("chat-external-header").h(36).px(16).gap(8).flex_none().items_center()
+      .border_b(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().text_size(12.5)
+        .child(providerIcon(ext.provider, 14, t.muted))
+        .child(div().flex_none().font_medium().text_color(t.muted).child(machineLabel))
+        .child(div().flex_none().text_color(t.dim).child("/"))
+        .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(ext.title || "外部终端会话"))
+        .when(Boolean(pathText), el => el.child(
+          div().flex_none().ml(4).px(6).h(19).flex().items_center().rounded(5)
+            .bg(t.raised).text_size(11).text_color(t.dim).child(pathText),
+        )))
+      .child(h_flex().gap(6).flex_none().items_center()
+        .when(status !== null, el => el.child(this.renderStatusPill(t, status)))
+        .child(div().id("chat-external-refresh").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+          .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("刷新会话内容")
+          .on_click((_e, cx) => this.pollExternalAgent(cx, ext, true))
+          .child(svg("mods/chat/refresh.svg").size(13))));
+  }
+
+  renderExternalTakeoverFooter(t, ext, sync) {
+    const providerLabel = ext.provider === "codex" ? "Codex" : "Claude Code";
+    const machineLabel = ext.machine ?? "This computer";
+    const pathText = this.formatExternalPath(ext.cwd, ext.machine);
+    const modelLabel = this.externalModelLabel(ext, sync);
+    const inTerminalText = `在外部终端中的 ${providerLabel}`;
+
+    return v_flex().id("chat-external-footer").w_full().px(20).pt(8).pb(16).flex_none().items_center().gap(6)
+      // Persona-style takeover action bar directly above the muted composer
+      .child(h_flex().id("chat-external-takeover-bar").w_full().max_w(780).px(4).items_center().justify_between().gap(10)
+        .child(h_flex().gap(6).items_center().text_size(12.5).text_color(t.muted)
+          .child(div().child(inTerminalText))
+          .child(div().text_color(t.dim).child(`· ${machineLabel}`)))
+        .child(h_flex().id("chat-external-takeover").h(28).px(14).items_center().justify_center().rounded(8)
+          .bg(t.raised).border(1).border_color(t.input)
+          .text_size(12.5).font_medium().text_color(t.foreground)
+          .cursor_pointer().hover(s => s.bg(t.selected))
+          .tooltip("安全停止原终端进程并在 Herdr 中继续此会话")
+          .on_click(() => this.openExternalTakeover(ext))
+          .child("接管")))
+      // Muted read-only composer preview matching Persona's bottom box
+      .child(v_flex().id("chat-external-composer").w_full().max_w(780).px(14).pt(12).pb(10).gap(10)
+        .rounded(14).bg(t.surface).border(1).border_color(t.border).cursor_pointer()
+        .hover(s => s.border_color(t.input))
+        .on_click(() => this.openExternalTakeover(ext))
+        .child(div().text_size(13.5).text_color(t.dim).child("接管后即可在此继续对话…"))
+        .child(h_flex().items_center().justify_between().gap(8)
+          .child(div().text_size(11.5).text_color(t.dim).truncate().child(`${pathText} · PID ${ext.pid}`))
+          .child(h_flex().gap(8).items_center()
+            .child(h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
+              .child(providerIcon(ext.provider, 14, t.muted))
+              .child(div().max_w(220).truncate().child(modelLabel)))
+            .child(div().size(28).rounded_full().flex().items_center().justify_center()
+              .bg(t.raised).text_color(t.dim)
+              .child(svg("mods/chat/arrow-up.svg").size(14))))))
+      .child(h_flex().w_full().max_w(780).px(4).gap(8).items_center().text_size(11).text_color(t.dim)
+        .child(div().truncate().child(pathText || ext.cwd))
+        .child(div().child("·"))
+        .child(div().child(inTerminalText)));
+  }
+
+  renderExternalView(t, ext, cx) {
+    if (!checking()) {
+      this.pollExternalAgent(cx, ext, false);
+    }
+    const sync = this.externalSync.get(ext.key) ?? null;
+    const messages = sync?.transcript?.messages ?? [];
+    const loading = !sync?.hasLoaded && messages.length === 0
+      ? (sync?.loadFailed ? "retrying" : "loading")
+      : null;
+    const previewThread = {
+      id: `ext-${ext.key}`,
+      provider: ext.provider || "claude",
+      title: ext.title,
+    };
+
+    const { content, viewport, offsetY: extOffsetY, restored: extRestored } = this.syncTimelineScroll(messages.length);
+
+    const startLabel = `在 ${this.formatExternalPath(ext.cwd, ext.machine) || ext.cwd} 开始`;
+    if (this.timeline.following) {
+      this.minimapPinnedIndex = null;
+      this.minimapPinnedOffset = null;
+    } else if (this.minimapPinnedIndex !== null) {
+      if (this.minimapPinnedOffset === null) this.minimapPinnedOffset = extOffsetY;
+      else if (Math.abs(extOffsetY - this.minimapPinnedOffset) > 24) {
+        this.minimapPinnedIndex = null;
+        this.minimapPinnedOffset = null;
+      }
+    }
+    if (
+      !checking() &&
+      !extRestored &&
+      sync?.hasEarlier &&
+      !sync.loadingEarlier &&
+      !this.timeline.following &&
+      content.height > viewport.height &&
+      Math.abs(extOffsetY) < 80 &&
+      Date.now() - (sync.lastEarlierAt ?? 0) > 400
+    ) {
+      this.loadEarlierExternal(cx, ext);
+    }
+    const extLoadEarlier = this.renderLoadEarlierBar(t, sync, cx => this.loadEarlierExternal(cx, ext));
+    const extMinimapItems = deriveMinimapItems(messages);
+    const extMinimapCur = estimateCurrentMinimapIndex(extMinimapItems, messages.length, {
+      following: this.timeline.following,
+      offsetY: extOffsetY,
+      contentHeight: content.height,
+      viewportHeight: viewport.height,
+      pinnedIndex: this.minimapPinnedIndex,
+    });
+    const extMinimap = this.renderTimelineMinimap(t, messages, extMinimapCur, 1 + (extLoadEarlier ? 1 : 0));
+
+    return v_flex().id("chat-root").size_full().bg(t.background).text_color(t.foreground)
+      .track_focus(this.handle)
+      .child(this.renderExternalHeader(t, ext, sync, cx))
+      .child(div().relative().flex_1().min_h(0).w_full()
+        .child(v_flex().id("chat-timeline").size_full().pl(20).pr(extMinimap !== null ? 48 : 20).py(12).items_center()
+          .overflow_y_scroll().track_scroll(this.timelineScroll)
+          .when(Boolean(loading), el => el.child(this.renderTerminalLoading(t, loading)))
+          .when(!loading && messages.length === 0, el => el.child(
+            v_flex().flex_1().w_full().max_w(780).items_center().justify_center().py(32).gap(8)
+              .child(providerIcon(ext.provider, 24, t.muted))
+              .child(div().text_size(13).text_color(t.muted).child("该外部终端会话暂无可展示的对话记录"))
+              .child(div().text_size(12).text_color(t.dim).child("点击下方「接管」可在 Herdr 中直接打开并继续对话")),
+          ))
+          .when(messages.length > 0, el => el
+            .child(div().w_full().max_w(780).pb(8).text_center().text_size(11.5).text_color(t.dim).child(startLabel))
+            .when(extLoadEarlier !== null, inner => inner.child(extLoadEarlier))
+            .children(
+              messages.map((msg, idx) =>
+                div().id(`row-${msg.id}`).w_full().max_w(780)
+                  .child(this.renderMessage(t, msg, previewThread, messages, idx, true)),
+              ),
+            )))
+        .when(extMinimap !== null, el => el.child(extMinimap))
+        .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8)))
+      .child(this.renderExternalTakeoverFooter(t, ext, sync));
+  }
+
   render(cx) {
     const t = theme();
     const ctx = this.currentContext();
+    const ext = this.activeExternalAgent(ctx);
+    if (ext) {
+      return this.renderExternalView(t, ext, cx);
+    }
     this.syncScope(ctx);
-    this.reattachCarriedThread(ctx);
+    const termInfo = this.getTerminalInfo(ctx.terminalId);
     if (!checking()) {
-      this.loadCatalog(cx, ctx.machine, ctx.cwd);
-      this.ensureWorkspaceIndex(cx, ctx);
+      const signal = `${ctx.terminalId ?? ""}:${termInfo?.status ?? ""}:${termInfo?.turn ?? ""}:${termInfo?.program?.key ?? ""}:${termInfo?.foreground?.pid ?? ""}`;
+      if (signal !== this.lastTermSignal) {
+        this.lastTermSignal = signal;
+        this.pollTerminal(cx, ctx, true, termInfo);
+      }
+      // Fetch the transcript before starting model and completion discovery.
+      if (this.terminalLoadingState(ctx, termInfo) !== "loading") {
+        this.loadCatalog(cx, ctx.machine, ctx.cwd);
+        this.ensureWorkspaceIndex(cx, ctx);
+      }
     }
 
-    this.reattachLiveRunners(cx);
-    this.publishChatAgents(cx);
     const thread = this.activeThread(ctx);
-    if (!checking() && this.isChatViewShown() && thread.finishedAt && (thread.seenAt ?? 0) < thread.finishedAt) {
-      thread.seenAt = thread.finishedAt;
-      this.persist();
-    }
     const allScopeThreads = this.scopeThreads(ctx.scopeKey);
-    const messages = thread.messages ?? [];
-    const loading = null;
-    const activePrompt = this.activePrompt(thread);
+    const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
+    if (sync?.pendingPrompt) {
+      const p = sync.pendingPrompt;
+      const st = termInfo?.status;
+      if (st === "working") {
+        p.sawCoreWorking = true;
+        if (!checking()) this.setWorkingHint(ctx.terminalId, false);
+      }
+      const turnAdvanced = p.sentTurn !== null && typeof termInfo?.turn === "number" && termInfo.turn > p.sentTurn;
+      const coreSettled = st === "done" || st === "blocked" || (p.sawCoreWorking && st !== "working") || turnAdvanced;
+      if (coreSettled || (Date.now() - p.at > 20000 && st !== "working")) {
+        sync.pendingPrompt = null;
+        if (!checking()) this.setWorkingHint(ctx.terminalId, false);
+      }
+    }
+    const messages = this.displayedMessages(ctx, thread, termInfo);
+    const loading = messages.length === 0 && this.terminalLoadingState(ctx, termInfo);
+    const activePrompt = this.activeTerminalPrompt(ctx, termInfo);
     this.syncPromptUiState(activePrompt);
-    const running = this.isThreadRunning(thread);
-    const liveSession = this.sessionFor(thread);
+    this.syncAutoChatTerminal(ctx, activePrompt);
+    const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
 
+    // Track working elapsed time per scope for live WorkingTimer display.
     if (running) {
-      // Anchor the elapsed timer to the prompt that started the turn, not to
-      // the first render that noticed the running state.
-      const anchor = Number.isFinite(liveSession?.turnStartedAt) && liveSession.turnStartedAt > 0
-        ? liveSession.turnStartedAt
-        : Date.now();
-      const prev = this.workingSinceByScope.get(ctx.scopeKey);
-      if (!Number.isFinite(prev) || anchor > prev) this.workingSinceByScope.set(ctx.scopeKey, anchor);
+      if (!this.workingSinceByScope.has(ctx.scopeKey)) {
+        this.workingSinceByScope.set(ctx.scopeKey, Date.now());
+      }
     } else {
       this.workingSinceByScope.delete(ctx.scopeKey);
     }
     const workingSince = this.workingSinceByScope.get(ctx.scopeKey);
     const workingElapsed = workingSince ? formatDuration(Math.max(1000, Date.now() - workingSince)) : "";
 
-    const status = this.liveStatus(ctx, thread, activePrompt, workingElapsed);
+    const status = this.liveStatus(ctx, termInfo, activePrompt, workingElapsed);
     if (!checking() && this.trigger?.trigger === "#") {
       this.ensureGitRefs(cx, ctx);
     }
 
-    const model = this.composerModel(ctx, thread, null);
-    const permission = this.composerPermission(ctx, thread, null);
+    const model = this.composerModel(ctx, thread, termInfo);
+    const permission = this.composerPermission(ctx, thread, termInfo);
     const usage = this.activeUsage(ctx, thread);
     const configuredMaxContext = model.info?.model?.contextWindow || model.info?.provider?.maxContextTokens || null;
     const contextMeter = computeContextMeter(usage, model.info?.model?.id || thread.model, { configuredMaxContext });
@@ -6116,7 +5403,9 @@ export default class Chat extends View {
       ? findMatches[Math.min(this.findActiveIdx, findMatches.length - 1)]?.messageId
       : null;
 
-    const { content, viewport, offsetY } = this.syncTimelineScroll(messages.length);
+    // Follow the newest message while the reader is at the end; keep their
+    // place when they scrolled up, including across tabs or Terminal and back.
+    const { content, viewport, offsetY, restored } = this.syncTimelineScroll(messages.length);
     if (this.timeline.following) {
       this.minimapPinnedIndex = null;
       this.minimapPinnedOffset = null;
@@ -6127,7 +5416,21 @@ export default class Chat extends View {
         this.minimapPinnedOffset = null;
       }
     }
+    // Auto lazy-load the previous history page when the user scrolls near the top.
+    if (
+      !checking() &&
+      !restored &&
+      sync?.hasEarlier &&
+      !sync.loadingEarlier &&
+      !this.timeline.following &&
+      content.height > viewport.height &&
+      Math.abs(offsetY) < 80 &&
+      Date.now() - (sync.lastEarlierAt ?? 0) > 400
+    ) {
+      this.loadEarlierTranscript(cx, ctx);
+    }
 
+    const loadEarlierBar = this.renderLoadEarlierBar(t, sync, cx => this.loadEarlierTranscript(cx, ctx));
     const minimapItems = deriveMinimapItems(messages);
     const minimapCur = estimateCurrentMinimapIndex(minimapItems, messages.length, {
       following: this.timeline.following,
@@ -6136,7 +5439,7 @@ export default class Chat extends View {
       viewportHeight: viewport.height,
       pinnedIndex: this.minimapPinnedIndex,
     });
-    const minimap = this.renderTimelineMinimap(t, messages, minimapCur, 0);
+    const minimap = this.renderTimelineMinimap(t, messages, minimapCur, loadEarlierBar ? 1 : 0);
 
     const headerPopover = this.renderHeaderPopovers(t, ctx, thread, allScopeThreads, contextMeter, todos);
     const findBar = this.renderFindBar(t, findMatches);
@@ -6155,11 +5458,14 @@ export default class Chat extends View {
       .when(headerPopover !== null, el => el.child(headerPopover))
       .when(findBar !== null, el => el.child(findBar))
       .when(banner !== null, el => el.child(banner))
+      // Scrollable timeline
       .child(div().relative().flex_1().min_h(0).w_full()
         .child(v_flex().id("chat-timeline").size_full().pl(20).pr(minimap !== null ? 48 : 20).py(12).items_center()
           .overflow_y_scroll().track_scroll(this.timelineScroll)
-          .when(messages.length === 0 && !loading, el => el.child(this.renderEmptyState(t, ctx, thread, "")))
+          .when(Boolean(loading), el => el.child(this.renderTerminalLoading(t, loading)))
+          .when(messages.length === 0 && !loading, el => el.child(this.renderEmptyState(t, ctx, thread, sync?.screenPreview || "")))
           .when(messages.length > 0, el => el
+            .when(loadEarlierBar !== null, inner => inner.child(loadEarlierBar))
             .children(
               messages.map((msg, idx) =>
                 div().id(`row-${msg.id}`).w_full().max_w(780)
@@ -6169,6 +5475,7 @@ export default class Chat extends View {
         .when(minimap !== null, el => el.child(minimap))
         .child(Scrollbar.vertical("chat-timeline").viewport_from_layout().absolute().top(0).bottom(0).right(2).w(8))
         .when(scrollPill !== null, el => el.child(scrollPill)))
+      // Bottom composer + interactive terminal prompt dock
       .child(this.renderComposer(t, ctx, thread, model, permission, running, activePrompt))
       .when(lightbox !== null, el => el.child(lightbox));
   }

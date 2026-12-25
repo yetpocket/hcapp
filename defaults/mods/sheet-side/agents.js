@@ -382,10 +382,15 @@ export class AgentList {
 
   focusTerminal(agent, target = null) {
     clearExternalSelection();
-    ensureTerminalView();
+    const preferred = target?.kind === "helper"
+      ? "main"
+      : (agent?.tab && shared("work.tabModes")?.[agent.tab] === "chat" ? "chat" : "main");
+    run("layout.select", { stack: "work-mode", child: preferred });
+    if (typeof setShared === "function") setShared("work.mode", preferred);
     if (target?.kind === "helper") run("terminal.peek", { terminal: target.terminal });
     else if (agent?.pane) run("pane.focus", { pane: agent.pane });
     else if (agent?.address) run("agent.focus", { terminal: agent.address });
+    if (preferred === "chat") run("chat.focus");
   }
 
   openChatTerminal(agent) {
@@ -414,13 +419,17 @@ export class AgentList {
       return;
     }
     clearExternalSelection();
-    ensureTerminalView();
     if (item.kind === "helper") {
+      ensureTerminalView();
       run("terminal.peek", { terminal: item.terminal });
-    } else if (item.pane) {
-      run("pane.focus", { pane: item.pane });
-    } else if (item.terminal) {
-      run("agent.focus", { terminal: item.terminal });
+    } else {
+      const targetTab = (agents() ?? []).find(a => (item.pane && a.pane === item.pane) || (item.terminal && a.address === item.terminal))?.tab ?? null;
+      const mode = targetTab && shared("work.tabModes")?.[targetTab] === "chat" ? "chat" : "main";
+      run("layout.select", { stack: "work-mode", child: mode });
+      if (typeof setShared === "function") setShared("work.mode", mode);
+      if (item.pane) run("pane.focus", { pane: item.pane });
+      else if (item.terminal) run("agent.focus", { terminal: item.terminal });
+      if (mode === "chat") run("chat.focus");
     }
   }
 

@@ -103,12 +103,30 @@ function focusChatAgent(a) {
   run("chat.focusAgent");
 }
 
+function savedTabModes() {
+  try {
+    const raw = JSON.parse(localStorage.getItem("work.tabModes") ?? "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  } catch {}
+  return {};
+}
+
+function writeTabModes(modes) {
+  if (checking()) return;
+  try { localStorage.setItem("work.tabModes", JSON.stringify(modes)); } catch {}
+  try { setShared("work.tabModes", modes); } catch {}
+}
+
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.extSavedPanel = undefined;
+    if (!checking()) {
+      const initial = savedTabModes();
+      if (Object.keys(initial).length) setShared("work.tabModes", initial);
+    }
     if (!checking() && cx && typeof nextCommand === "function") {
       cx.spawn(async cx => {
         for (;;) {
@@ -120,23 +138,32 @@ export default class Tabs extends View {
     }
   }
 
+  tabModes() {
+    const fromShared = shared("work.tabModes");
+    if (fromShared && typeof fromShared === "object" && !Array.isArray(fromShared)) return fromShared;
+    return savedTabModes();
+  }
+
+  setTabMode(tabId, mode) {
+    if (!tabId) return;
+    const next = { ...this.tabModes(), [tabId]: mode === "chat" ? "chat" : "main" };
+    writeTabModes(next);
+  }
+
   handleCommand(cmd, cx) {
     const space = spaces().find(p => p.active);
+    const activeTabId = space?.tabs?.find(t => t.active)?.id ?? null;
     const root = layout();
     const panel = findNode(root, "panel");
     const body = findNode(root, "panel-body");
     const curPanel = shownPanel(panel, body);
     const ext = shared("external.preview");
     const hasExt = Boolean(ext && typeof ext === "object" && ext.key && ext.sessionId);
-    const chatAgents = shared("chat.agents");
-    const chatByTab = new Map();
-    if (Array.isArray(chatAgents)) {
-      for (const a of chatAgents) if (a && a.chat && a.tab) chatByTab.set(a.tab, a);
-    }
     if (cmd === "next_needs_you") {
       this.jumpNextNeedsYou();
     } else if (cmd === "mode_chat") {
       if (hasExt) setShared("external.preview", null);
+      if (activeTabId) this.setTabMode(activeTabId, "chat");
       run("layout.select", { stack: "work-mode", child: "chat" });
       setShared("work.mode", "chat");
       run("chat.focus");
@@ -144,9 +171,10 @@ export default class Tabs extends View {
       if (hasExt) setShared("external.preview", null);
       run("layout.select", { stack: "work-mode", child: "chat" });
       setShared("work.mode", "chat");
-      run("chat.focusAgent");
+      run("chat.focus");
     } else if (cmd === "mode_terminal") {
       if (hasExt) setShared("external.preview", null);
+      if (activeTabId) this.setTabMode(activeTabId, "main");
       run("layout.select", { stack: "work-mode", child: "main" });
       setShared("work.mode", "main");
     } else if (cmd === "toggle_changes") {
@@ -189,14 +217,14 @@ export default class Tabs extends View {
       run("layout.select", { stack: "work-mode", child: "main" });
       setShared("work.mode", "main");
       run("terminal.peek", { terminal: next.terminal });
-    } else if (next.pane) {
-      run("layout.select", { stack: "work-mode", child: "main" });
-      setShared("work.mode", "main");
-      run("pane.focus", { pane: next.pane });
-    } else if (next.terminal) {
-      run("layout.select", { stack: "work-mode", child: "main" });
-      setShared("work.mode", "main");
-      run("agent.focus", { terminal: next.terminal });
+    } else {
+      const targetTab = (agents() ?? []).find(a => (next.pane && a.pane === next.pane) || (next.terminal && a.address === next.terminal))?.tab ?? null;
+      const mode = targetTab && this.tabModes()[targetTab] === "chat" ? "chat" : "main";
+      run("layout.select", { stack: "work-mode", child: mode });
+      setShared("work.mode", mode);
+      if (next.pane) run("pane.focus", { pane: next.pane });
+      else if (next.terminal) run("agent.focus", { terminal: next.terminal });
+      if (mode === "chat") run("chat.focus");
     }
   }
 
@@ -348,15 +376,28 @@ export default class Tabs extends View {
     const workModeNode = findNode(root, "work-mode");
     const hasWorkMode = Boolean(workModeNode) && !hasExt;
     const workMode = hasExt ? "external-preview" : (workModeNode?.active ?? "main");
-    if (!hasExt && hasWorkMode && prevSelected !== undefined && selected && selected !== prevSelected) {
-      const selectedHasChat = chatByTab.has(selected) || allPanes.some(p => p.tab === selected && p.labels?.["herdr.chat"] === "1");
-      if (selectedHasChat && workMode !== "chat") {
-        run("layout.select", { stack: "work-mode", child: "chat" });
-        setShared("work.mode", "chat");
-        run("chat.focus");
-      } else if (!selectedHasChat && workMode === "chat") {
-        run("layout.select", { stack: "work-mode", child: "main" });
-        setShared("work.mode", "main");
+    let modes = this.tabModes();
+    if (!hasExt && hasWorkMode && selected && selected !== prevSelected) {
+      const prefer = shared("chat.preferNextTab");
+      if (
+        prefer && typeof prefer === "object"
+        && (!prefer.at || Date.now() - prefer.at < 15000)
+        && (!prefer.spaceId || prefer.spaceId === space?.id)
+      ) {
+        setShared("chat.preferNextTab", null);
+        this.setTabMode(selected, "chat");
+        modes = this.tabModes();
+      }
+      if (prevSelected !== undefined) {
+        const wantMode = modes[selected] === "chat" || chatByTab.has(selected) ? "chat" : "main";
+        if (wantMode === "chat" && workMode !== "chat") {
+          run("layout.select", { stack: "work-mode", child: "chat" });
+          setShared("work.mode", "chat");
+          run("chat.focus");
+        } else if (wantMode === "main" && workMode === "chat") {
+          run("layout.select", { stack: "work-mode", child: "main" });
+          setShared("work.mode", "main");
+        }
       }
     }
     const inChat = hasWorkMode && workMode === "chat";
@@ -430,7 +471,8 @@ export default class Tabs extends View {
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
           else {
             run("tab.select", { id: c.id });
-            if (chatAgent) {
+            const wantChat = Boolean(chatAgent || modes[c.id] === "chat");
+            if (wantChat) {
               run("layout.select", { stack: "work-mode", child: "chat" });
               setShared("work.mode", "chat");
               run("chat.focus");
@@ -508,6 +550,7 @@ export default class Tabs extends View {
           .on_mouse_down("left", stop)
           .on_click(() => {
             if (hasExt) setShared("external.preview", null);
+            if (selected) this.setTabMode(selected, child);
             run("layout.select", { stack: "work-mode", child });
             setShared("work.mode", child);
             if (!on && child === "chat") run("chat.focus");
