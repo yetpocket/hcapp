@@ -1,5 +1,16 @@
 # Herdr changelog
 
+## [0.1.21] - 2026-12-25
+
+### New
+- **Native Chat mode backed by live Claude Code & Codex TUIs in `hc`.** Chat launches and syncs directly with real interactive Claude Code and Codex TUI sessions inside `herdr-core`, keeping `hc ls`, `hc attach`, Persona, sidebar agents, working tabs, Needs you, sub-agents, and restarts fully aligned. New Agent launches Claude Code and Codex into Chat by default, and the top-right Chat/Terminal toggle switches any tab between structured Chat and its live TUI.
+- **Customizable Agents sidebar section ordering.** Idle agents dock at the bottom by default, and sidebar sections can be drag-reordered in Settings.
+
+### Fixed
+- **Instant Changes panel switching and faster git loading.** Switching spaces, tabs, or between Files and Changes hydrates cached repository views immediately without blanking or staggered block pop-ins, and parallelizes git status, metadata, and repository discovery.
+- **Accurate context window usage and API retry surfacing in Chat.** Filtered out sidechain/synthetic token noise, respected explicit and configured context window limits, surfaced live API retry/backoff status, and eliminated hidden-mod command errors.
+- **Scoped Changes repository discovery, cleaner tab closing, and quieter task finishes.** Kept visible repositories scoped per space and machine, closed the last tab without prompting about its space, and removed the bottom-right completion toast.
+
 ## [0.1.20] - 2026-12-19
 
 ### New
