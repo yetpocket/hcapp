@@ -183,6 +183,11 @@ export default class Changes extends View {
     this.visibleRepos = this.loadVisibleReposFor(this._visibleScope);
     this._seededVisible = false;
     this.repoSnapshots = new Map();
+    this.repoViewCache = new Map();
+    this.cwdRootCache = globalThis[Symbol.for("herdr.cwdRoot.v1")] ??= new Map();
+    this.discoveryCache = new Map();
+    this._hasLoadedOnce = false;
+    this._repoHasData = false;
     this.expandedRepos = new Set();
     this.expandedRepoSubs = new Set();
     this.repoDetails = new Map();
@@ -481,15 +486,124 @@ export default class Changes extends View {
     });
   }
 
+  cwdCacheKey(cwd, on = this.on) {
+    return JSON.stringify([on ?? null, rootKey(cwd || "", on ?? null)]);
+  }
+
+  getCachedCwdRoot(cwd, on = this.on) {
+    if (!cwd) return null;
+    const raw = this.cwdRootCache.get(this.cwdCacheKey(cwd, on));
+    if (!raw) return null;
+    if (typeof raw === "string") return raw;
+    if (raw.root && Date.now() - (raw.at ?? 0) < 60000) return raw.root;
+    return null;
+  }
+
+  rememberCwdRoot(cwd, on, root) {
+    if (!cwd || !root) return;
+    const k = this.cwdCacheKey(cwd, on);
+    this.cwdRootCache.delete(k);
+    this.cwdRootCache.set(k, { root, at: Date.now() });
+    if (this.cwdRootCache.size > 64) {
+      const oldest = this.cwdRootCache.keys().next().value;
+      if (oldest !== undefined) this.cwdRootCache.delete(oldest);
+    }
+  }
+
+  saveRepoViewCache() {
+    if (!this.root || !this._repoHasData) return;
+    const id = sourceId({ on: this.on, root: this.root });
+    this.repoViewCache.delete(id);
+    this.repoViewCache.set(id, {
+      root: this.root,
+      on: this.on ?? null,
+      scope: this._visibleScope,
+      hasHead: this.hasHead,
+      headOid: this.headOid,
+      userEmail: this.userEmail,
+      outgoingHashes: new Set(this.outgoingHashes),
+      branch: { ...this.branch },
+      opState: this.opState,
+      files: this.files,
+      groups: this.groups,
+      limited: this.limited,
+      commits: this.commits,
+      headCommitCount: this.headCommitCount,
+      commitsHasMore: this.commitsHasMore,
+      metaMessages: this.metaMessages,
+      remoteUrl: this.remoteUrl,
+      repos: this.repos,
+      at: Date.now(),
+    });
+    if (this.repoViewCache.size > 24) {
+      const oldest = this.repoViewCache.keys().next().value;
+      if (oldest !== undefined) this.repoViewCache.delete(oldest);
+    }
+  }
+
+  hydrateFromViewCache(cached, scope) {
+    if (!cached) return false;
+    this.root = cached.root;
+    this.hasHead = Boolean(cached.hasHead);
+    this.headOid = cached.headOid || "";
+    this.userEmail = cached.userEmail || "";
+    this.outgoingHashes = new Set(cached.outgoingHashes ?? []);
+    this.branch = { ...(cached.branch ?? { name: "", detached: false, upstream: null, ahead: 0, behind: 0 }) };
+    this.opState = cached.opState ?? null;
+    this.files = cached.files ?? [];
+    this.groups = cached.groups ?? { merge: [], staged: [], changes: [] };
+    this.limited = Boolean(cached.limited);
+    this.commits = cached.commits ?? [];
+    this.headCommitCount = cached.headCommitCount ?? 0;
+    this.commitsHasMore = Boolean(cached.commitsHasMore);
+    this.metaMessages = cached.metaMessages ?? [];
+    this.remoteUrl = cached.remoteUrl || "";
+    if (cached.scope === scope && Array.isArray(cached.repos) && cached.repos.length > 0) {
+      this.repos = cached.repos;
+    } else {
+      this.repos = [this.activeRepoSummary()];
+    }
+    this._repoHasData = true;
+    return true;
+  }
+
+  activeRepoSummary(root = this.root, liveBranch = "") {
+    const r = root || this.root;
+    const existing = (this.repos ?? []).find((item) => sameRoot(item.root, r, this.on));
+    return {
+      root: r,
+      name: repoName(r),
+      branch: this.branch?.name || liveBranch || existing?.branch || "HEAD",
+      upstream: this.branch?.upstream ?? existing?.upstream ?? null,
+      ahead: this.branch?.ahead ?? existing?.ahead ?? 0,
+      behind: this.branch?.behind ?? existing?.behind ?? 0,
+      dirty: this.files.length,
+    };
+  }
+
+  syncActiveRepoSummary(liveBranch = "") {
+    if (!this.root) return;
+    const summary = this.activeRepoSummary(this.root, liveBranch);
+    if (!Array.isArray(this.repos) || this.repos.length === 0) {
+      this.repos = [summary];
+      return;
+    }
+    const idx = this.repos.findIndex((item) => sameRoot(item.root, this.root, this.on));
+    if (idx === -1) this.repos = [summary, ...this.repos];
+    else this.repos[idx] = summary;
+  }
+
   refresh(cx, force = false) {
     const loc = location();
     const { cwd, on, branch: liveBranch } = loc, next = key();
     const visiting = next !== this.context?.key;
+    let cachedRootForVisit = null;
     if (visiting) {
       const prevOn = this.on ?? null;
       const nextOn = on ?? null;
       const nextScope = visibleScope(loc);
       this.saveDraft();
+      this.saveRepoViewCache();
       this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0, metaAt: 0, reposAt: 0 };
       this.on = nextOn;
@@ -503,41 +617,62 @@ export default class Changes extends View {
         this._visibleScope = nextScope;
         this.visibleRepos = this.loadVisibleReposFor(nextScope);
       }
-      this._seededVisible = false;
-      this.root = null;
-      this.selectedRepoRoot = null;
-      this.repos = [];
-      this.files = [];
-      this.groups = { merge: [], staged: [], changes: [] };
-      this.open = null;
-      this.diffTarget = null;
-      this.diffDoc = null;
-      this.diffExpanded = false;
-      this.setLines([]);
-      this.message = "";
-      this.input.set_value("");
-      this.amend = false;
-      this.error = null;
-      this.note = null;
-      this.statusNote = null;
-      this.closed = false;
-      this.limited = false;
-      this.loading = false;
-      this.hasHead = false;
-      this.headOid = "";
-      this.branch = { name: liveBranch, detached: false, upstream: null, ahead: 0, behind: 0 };
-      this.opState = null;
-      this.commits = [];
-      this.headCommitCount = 0;
-      this.commitsHasMore = false;
-      this.commitsLoadingMore = false;
-      this.commitFiles = new Map();
-      this.expandedCommit = null;
-      this.popover = null;
-      this.confirmState = null;
-      this._restoredSource = null;
-      this.selectedFiles.clear();
-      this.navRows = [];
+      cachedRootForVisit = cwd ? this.getCachedCwdRoot(cwd, nextOn) : null;
+      const sameRepoSwitch = Boolean(
+        cachedRootForVisit
+        && nextOn === prevOn
+        && this._repoHasData
+        && sameRoot(cachedRootForVisit, this.root, nextOn),
+      );
+      if (!sameRepoSwitch) {
+        this._seededVisible = false;
+        this.selectedRepoRoot = null;
+        this.open = null;
+        this.diffTarget = null;
+        this.diffDoc = null;
+        this.diffExpanded = false;
+        this.setLines([]);
+        this.message = "";
+        this.input.set_value("");
+        this.amend = false;
+        this.error = null;
+        this.note = null;
+        this.statusNote = null;
+        this.closed = false;
+        this.loading = false;
+        this.commitsLoadingMore = false;
+        this.commitFiles = new Map();
+        this.expandedCommit = null;
+        this.popover = null;
+        this.confirmState = null;
+        this._restoredSource = null;
+        this.selectedFiles.clear();
+        this.navRows = [];
+
+        const cachedView = cachedRootForVisit
+          ? this.repoViewCache.get(sourceId({ on: nextOn, root: cachedRootForVisit }))
+          : null;
+        if (!this.hydrateFromViewCache(cachedView, nextScope)) {
+          this.root = null;
+          this.repos = [];
+          this.files = [];
+          this.groups = { merge: [], staged: [], changes: [] };
+          this.limited = false;
+          this.hasHead = false;
+          this.headOid = "";
+          this.branch = { name: liveBranch, detached: false, upstream: null, ahead: 0, behind: 0 };
+          this.opState = null;
+          this.commits = [];
+          this.headCommitCount = 0;
+          this.commitsHasMore = false;
+          this._repoHasData = false;
+        }
+      } else {
+        this.loading = false;
+        this.error = null;
+        this.popover = null;
+        this.confirmState = null;
+      }
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
     const context = this.context;
@@ -552,8 +687,9 @@ export default class Changes extends View {
     // older one is still running. Its token makes that older result a no-op.
     if (!force && (this.loading || this.busy)) return;
     if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
+    const coldReuse = visiting && !force && !this._hasLoadedOnce;
     const request = {
-      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      after: visiting ? (coldReuse ? now - 3000 : now + 1) : context.dirtyAt || (context.lastStatus ?? -1) + 1,
       visiting,
       urgent: force || visiting || context.catchUp,
       allowInactive: force || visiting,
@@ -564,9 +700,11 @@ export default class Changes extends View {
     const token = ++this.loadToken;
     const fresh = () => this.context === context && this.loadToken === token;
 
+    const coldPaint = !this._repoHasData;
+
     cx.spawn(async (cx) => {
       try {
-        let root = this.selectedRepoRoot;
+        let root = this.selectedRepoRoot || (!force ? this.getCachedCwdRoot(cwd, on) : null);
         if (!root) {
           const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
           if (!fresh()) return;
@@ -583,16 +721,50 @@ export default class Changes extends View {
           }
         }
         if (!root) {
+          this.cwdRootCache.delete(this.cwdCacheKey(cwd, on));
           this.root = null;
+          this.repos = [];
           this.files = [];
           this.groups = { merge: [], staged: [], changes: [] };
+          this.commits = [];
+          this.headCommitCount = 0;
+          this.commitsHasMore = false;
+          this.hasHead = false;
+          this._repoHasData = false;
           this.setLines([]);
           this.open = null;
           this.diffTarget = null;
           this.error = "Not a git repository";
           return;
         }
+        this.rememberCwdRoot(cwd, on, root);
+        // Hydrate cached repo state immediately if visiting a new subfolder of an already-cached repo.
+        if (!this._repoHasData) {
+          const cachedView = this.repoViewCache.get(sourceId({ on, root }));
+          if (this.hydrateFromViewCache(cachedView, this._visibleScope)) cx.notify();
+        }
+        this.root = root;
+        this.on = on ?? null;
+        if (this.repos.length === 0) this.syncActiveRepoSummary(liveBranch);
         this.watch(root, context, cx);
+
+        // Launch status, numstat, repo metadata, and nested-repo discovery in parallel
+        // so all three sections arrive together instead of popping in across sequential stages.
+        const headPromise = gitRead(root, on, ["rev-parse", "--verify", "HEAD"]).catch(() => ({ code: 1, stdout: "" }));
+        const stagedNumstatPromise = gitRead(root, on, ["diff", "--cached", "--numstat", "-z", "--no-renames"]).catch(() => ({ code: 1, stdout: "" }));
+        const unstagedNumstatPromise = gitRead(root, on, ["diff", "--numstat", "-z", "--no-renames"]).catch(() => ({ code: 1, stdout: "" }));
+
+        const needMeta = force || visiting || context.metaDirty || Date.now() - (context.metaAt ?? 0) > 30000;
+        let metaPromise = null;
+        if (needMeta) {
+          context.metaDirty = false;
+          metaPromise = this.refreshMeta(cx, context, { deferNotify: coldPaint });
+        }
+        const needRepos = force || visiting || Date.now() - (context.reposAt ?? 0) > 60000;
+        if (needRepos) {
+          this.refreshRepositories(cx, context, { knownRoot: root, force, deferNotify: coldPaint });
+        }
+
         const scan = await repoStatus(root, on, request, cx, () => fresh());
         if (!scan || !fresh()) return;
         const { status, started, pollAt, watchAt } = scan;
@@ -602,7 +774,10 @@ export default class Changes extends View {
         // A failed scan still answers the edit that asked for it: retrying at once would spin.
         if (context.dirtyAt <= started) context.dirtyAt = 0;
         if (scan.error) throw scan.error;
-        if (status.code !== 0) throw new Error(status.stderr);
+        if (status.code !== 0) {
+          if (status.code === 128) this.cwdRootCache.delete(this.cwdCacheKey(cwd, on));
+          throw new Error(status.stderr);
+        }
         if (request.urgent && request.after > started) context.catchUp = true;
 
         const entries = status.stdout.split("\0").filter(Boolean);
@@ -614,9 +789,9 @@ export default class Changes extends View {
 
         {
           const [headRes, stagedRes, unstagedRes] = await Promise.all([
-            gitRead(root, on, ["rev-parse", "--verify", "HEAD"]),
-            tracked ? gitRead(root, on, ["diff", "--cached", "--numstat", "-z", "--no-renames"]) : null,
-            tracked ? gitRead(root, on, ["diff", "--numstat", "-z", "--no-renames"]) : null,
+            headPromise,
+            tracked ? stagedNumstatPromise : null,
+            tracked ? unstagedNumstatPromise : null,
           ]);
           if (!fresh()) return;
           hasHead = headRes.code === 0;
@@ -627,9 +802,19 @@ export default class Changes extends View {
         const parsed = parsePorcelainStatus(status.stdout, stagedStats, unstagedStats, 1000);
         if (!fresh()) return;
 
+        // On a cold initial paint, let the already-in-flight metadata batch settle
+        // (up to a short 250ms budget) so Repositories, Changes, and Commits appear
+        // together in one crisp frame instead of popping in piece-by-piece.
+        if (coldPaint && metaPromise) {
+          await Promise.race([metaPromise, cx.sleep(250)]);
+          if (!fresh()) return;
+        }
+
         this.root = root;
         this.on = on ?? null;
         this.hasHead = hasHead;
+        this._hasLoadedOnce = true;
+        this._repoHasData = true;
         // VS Code shows the repository you opened; others join by selection.
         if (!this._seededVisible) {
           if (this.visibleRepos.size <= 1 && !this.isRepoVisible(root)) {
@@ -648,6 +833,8 @@ export default class Changes extends View {
         this.files = parsed.files;
         this.limited = parsed.limited;
         this.error = null;
+        this.syncActiveRepoSummary(liveBranch);
+        this.saveRepoViewCache();
         this.restoreDraft();
 
         // The center diff does not sit in this panel's watch, so an external
@@ -718,17 +905,6 @@ export default class Changes extends View {
             }
           }
         }
-
-        // Non-blocking refresh of branch, upstream, ahead/behind, commits, and workspace repositories.
-        const needMeta = force || visiting || context.metaDirty || Date.now() - (context.metaAt ?? 0) > 30000;
-        if (needMeta) {
-          context.metaDirty = false;
-          this.refreshMeta(cx, context);
-        }
-        const needRepos = force || visiting || Date.now() - (context.reposAt ?? 0) > 60000;
-        if (needRepos) {
-          this.refreshRepositories(cx, context);
-        }
       } catch (e) {
         if (fresh()) this.error = String(e);
       } finally {
@@ -779,8 +955,8 @@ export default class Changes extends View {
     if (this.input.value() !== this.message) this.input.set_value(this.message);
   }
 
-  refreshMeta(cx, context = this.context) {
-    if (!this.root || !context) return;
+  refreshMeta(cx, context = this.context, { deferNotify = false } = {}) {
+    if (!this.root || !context) return Promise.resolve();
     const root = this.root, on = this.on, gen = this.sourceGen;
     // Every request supersedes earlier ones, even while one is still loading;
     // otherwise a toggle returns early and lets the old result win.
@@ -788,6 +964,8 @@ export default class Changes extends View {
     context.metaLoading = true;
     context.metaLoadingRoot = root;
     context.metaLoadingToken = queryGen;
+    let finish;
+    const done = new Promise((resolve) => { finish = resolve; });
     cx.spawn(async (cx) => {
       try {
         const meta = await loadRepoMeta(root, on, {
@@ -829,13 +1007,17 @@ export default class Changes extends View {
         }
         context.metaAt = Date.now();
         this.lastFetchedAt = Date.now();
+        this.syncActiveRepoSummary();
+        this.saveRepoViewCache();
       } catch {
         // Metadata queries are best-effort and never block the changes list.
       } finally {
         if (context.metaLoadingRoot === root && context.metaLoadingToken === queryGen) context.metaLoading = false;
-        cx.notify();
+        finish?.();
+        if (!(deferNotify && this.loading && !this._repoHasData)) cx.notify();
       }
     });
+    return done;
   }
 
   // VS Code's no-repository state: create a repository here, or add one from
@@ -972,36 +1154,53 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  refreshRepositories(cx, context = this.context) {
+  refreshRepositories(cx, context = this.context, { knownRoot = null, force = false, deferNotify = false } = {}) {
     const { cwd, on } = location();
     if (!cwd || !context || context.reposLoading) return;
     context.reposLoading = true;
 
     cx.spawn(async (cx) => {
       try {
-        const roots = await discoverRepositories(cwd, on, []);
-        if (!this.current(context)) return;
+        const discKey = this.cwdCacheKey(cwd, on);
+        const cachedDisc = !force ? this.discoveryCache.get(discKey) : null;
+        let roots;
+        if (cachedDisc && Date.now() - cachedDisc.at < 60000) {
+          roots = [...cachedDisc.roots];
+        } else {
+          roots = await discoverRepositories(cwd, on, [], { knownRoot: knownRoot || this.root });
+          if (!this.current(context)) return;
+          this.discoveryCache.set(discKey, { roots: [...roots], at: Date.now() });
+        }
         if (this.root && !roots.some((r) => sameRoot(r, this.root, on))) roots.unshift(this.root);
         for (const visible of this.visibleRepos) {
           if (visible && !roots.some((r) => sameRoot(r, visible, on))) roots.push(visible);
         }
         const summaries = await Promise.all(
-          roots.map((r) => loadRepoSummary(r, on, sameRoot(r, this.root, on) ? this.files.length : null).catch(() => null)),
+          roots.map((r) => {
+            // Active repository branch/ahead/behind/dirty already comes from refreshMeta + refresh;
+            // build its summary AFTER awaiting sibling repos so a slower sibling never overwrites
+            // newer branch/dirty state with an earlier snapshot.
+            if (sameRoot(r, this.root, on)) return Promise.resolve({ __active: r });
+            return loadRepoSummary(r, on, null).catch(() => null);
+          }),
         );
         if (!this.current(context)) return;
-        const list = summaries.filter(Boolean);
+        const list = summaries
+          .map((item) => (item?.__active ? this.activeRepoSummary(item.__active) : item))
+          .filter(Boolean);
         this.repos = list;
         if (list.length > 1 && !context.reposTouched) {
           this.sections.repositories = true;
           context.reposTouched = true;
         }
         context.reposAt = Date.now();
+        this.saveRepoViewCache();
         this.refreshVisibleRepos(cx);
       } catch {
         // Best-effort discovery
       } finally {
         context.reposLoading = false;
-        cx.notify();
+        if (!(deferNotify && this.loading && !this._repoHasData)) cx.notify();
       }
     });
   }
@@ -1009,17 +1208,36 @@ export default class Changes extends View {
   selectRepository(repoRoot, cx) {
     if (!repoRoot || sameRoot(repoRoot, this.root, this.on)) return;
     this.saveDraft();
+    this.saveRepoViewCache();
     this.storeActiveSnapshot();
     this.sourceGen++;
     this.loadToken++;
     this.loading = false;
     this.selectedRepoRoot = repoRoot;
     this.root = repoRoot;
-    this.files = [];
-    this.groups = { merge: [], staged: [], changes: [] };
-    this.commits = [];
-    this.headCommitCount = 0;
-    this.commitsHasMore = false;
+    const cachedView = this.repoViewCache.get(sourceId({ on: this.on, root: repoRoot }));
+    if (cachedView) {
+      this.hasHead = Boolean(cachedView.hasHead);
+      this.headOid = cachedView.headOid || "";
+      this.branch = { ...(cachedView.branch ?? this.branch) };
+      this.opState = cachedView.opState ?? null;
+      this.files = cachedView.files ?? [];
+      this.groups = cachedView.groups ?? { merge: [], staged: [], changes: [] };
+      this.limited = Boolean(cachedView.limited);
+      this.commits = cachedView.commits ?? [];
+      this.headCommitCount = cachedView.headCommitCount ?? 0;
+      this.commitsHasMore = Boolean(cachedView.commitsHasMore);
+      this.metaMessages = cachedView.metaMessages ?? [];
+      this.remoteUrl = cachedView.remoteUrl || "";
+      this._repoHasData = true;
+    } else {
+      this.files = [];
+      this.groups = { merge: [], staged: [], changes: [] };
+      this.commits = [];
+      this.headCommitCount = 0;
+      this.commitsHasMore = false;
+      this._repoHasData = false;
+    }
     this.commitsLoadingMore = false;
     this.commitFiles = new Map();
     this.expandedCommit = null;

@@ -57,9 +57,11 @@ export async function repoStatus(root, on, { after, visiting, urgent, allowInact
     if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
       if (!allowInactive && window()?.active === false) return null;
       const next = {};
+      let wakeDone = null;
+      next.done = new Promise((resolve) => { wakeDone = resolve; });
       next.task = cx.spawn(async (cx) => {
         await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
-        if (!allowInactive && window()?.active === false) return;
+        if (!allowInactive && window()?.active === false) { wakeDone?.(); return; }
         next.started = Date.now();
         try {
           next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
@@ -71,13 +73,16 @@ export async function repoStatus(root, on, { after, visiting, urgent, allowInact
           next.watchAt = finished + delay;
           next.pollAt = finished + Math.max(10000, delay);
           if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+          wakeDone?.();
         }
       });
       scans.set(repo, next);
       scan = next;
     }
     // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    while (current() && !scan.pollAt && !scan.task.is_done()) {
+      await (scan.done ? Promise.race([scan.done, cx.sleep(50)]) : cx.sleep(50));
+    }
     if (!current()) return null;
     if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
     return scan;
@@ -122,18 +127,45 @@ const escapeGitRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\
 
 export async function loadRepoMeta(root, on, { includeGraph = true, allBranches = false, author = "", pageSize = COMMIT_PAGE_SIZE } = {}) {
   const run = (args) => gitRead(root, on, args).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+  const empty = { code: 1, stdout: "", stderr: "" };
 
-  const [symRef, headCheck, headOidRes, upstreamRes, mergeHead, rebaseHead, cherryHead, revertHead, emailRes, refNamesRes] = await Promise.all([
+  // Topological order keeps every parent below its children, which is what
+  // layoutGraph assumes while it holds lanes open.
+  const buildLogArgs = (effectiveAuthor) => {
+    const args = ["log", "--topo-order", "-n", String(pageSize + 1), `--format=${COMMIT_LOG_FORMAT}`];
+    if (allBranches) args.push("--all");
+    if (effectiveAuthor && effectiveAuthor.trim()) args.push(`--author=<${escapeGitRegex(effectiveAuthor.trim())}>`);
+    return args;
+  };
+  const needsEmailForLog = author === "__self__";
+
+  // Run all independent Git reads in a single parallel batch instead of
+  // serializing branch/upstream/rebase/log/messages/remote across 9 round-trips.
+  const [
+    symRef, headOidRes, upstreamRes,
+    mergeHead, rebaseHead, cherryHead, revertHead, rebasePathsRes,
+    emailRes, refNamesRes,
+    countsRes, outRes, inRes,
+    initialLogRes, messagesRes, remoteRes,
+  ] = await Promise.all([
     run(["symbolic-ref", "--short", "HEAD"]),
-    run(["rev-parse", "--short", "HEAD"]),
     run(["rev-parse", "HEAD"]),
     run(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
     run(["rev-parse", "-q", "--verify", "MERGE_HEAD"]),
     run(["rev-parse", "-q", "--verify", "REBASE_HEAD"]),
     run(["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"]),
     run(["rev-parse", "-q", "--verify", "REVERT_HEAD"]),
+    window()?.platform === "windows"
+      ? Promise.resolve(empty)
+      : run(["rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply"]),
     run(["config", "user.email"]),
     run(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]),
+    run(["rev-list", "--left-right", "--count", "@{u}...HEAD"]),
+    includeGraph ? run(["rev-list", "@{u}..HEAD"]) : Promise.resolve(empty),
+    includeGraph ? run(["log", "-n", "15", "--topo-order", `--format=${COMMIT_LOG_FORMAT}`, "HEAD..@{u}"]) : Promise.resolve(empty),
+    includeGraph && !needsEmailForLog ? run(buildLogArgs(author)) : Promise.resolve(empty),
+    run(["log", "-n", "20", "--format=%B%x1e"]),
+    run(["remote", "get-url", "origin"]),
   ]);
 
   const localRefs = new Set();
@@ -147,13 +179,13 @@ export async function loadRepoMeta(root, on, { includeGraph = true, allBranches 
   }
 
   const userEmail = emailRes.code === 0 ? emailRes.stdout.trim() : "";
-  const hasHead = headCheck.code === 0 && Boolean(headCheck.stdout.trim());
   const headOid = headOidRes.code === 0 ? headOidRes.stdout.trim() : "";
+  const hasHead = Boolean(headOid);
   const detached = symRef.code !== 0 && hasHead;
   const branchName = symRef.code === 0
     ? symRef.stdout.trim()
     : hasHead
-      ? headCheck.stdout.trim()
+      ? headOid.slice(0, 7)
       : "";
   const upstream = upstreamRes.code === 0 ? upstreamRes.stdout.trim() : null;
 
@@ -162,13 +194,8 @@ export async function loadRepoMeta(root, on, { includeGraph = true, allBranches 
   let incomingStdout = "";
 
   if (hasHead && upstream) {
-    const [counts, outRes, inRes] = await Promise.all([
-      run(["rev-list", "--left-right", "--count", `${upstream}...HEAD`]),
-      includeGraph ? run(["rev-list", `${upstream}..HEAD`]) : Promise.resolve({ code: 1, stdout: "" }),
-      includeGraph ? run(["log", "-n", "15", "--topo-order", `--format=${COMMIT_LOG_FORMAT}`, `HEAD..${upstream}`]) : Promise.resolve({ code: 1, stdout: "" }),
-    ]);
-    if (counts.code === 0) {
-      const [b, a] = counts.stdout.trim().split(/\s+/);
+    if (countsRes.code === 0) {
+      const [b, a] = countsRes.stdout.trim().split(/\s+/);
       behind = Number(b) || 0;
       ahead = Number(a) || 0;
     }
@@ -183,37 +210,30 @@ export async function loadRepoMeta(root, on, { includeGraph = true, allBranches 
   else if (mergeHead.code === 0) opState = "merge";
   else if (cherryHead.code === 0) opState = "cherry-pick";
   else if (revertHead.code === 0) opState = "revert";
-  // Interactive rebase can stop at a break without REBASE_HEAD; the sequencer
-  // directories are the durable signal. `sh` is unavailable on a local Windows
-  // host, where the pseudo-refs above remain the supported detection.
-  if (!opState && hasHead) {
-    for (const dirName of ["rebase-merge", "rebase-apply"]) {
-      const pathRes = await run(["rev-parse", "--git-path", dirName]);
-      const dir = pathRes.code === 0 ? pathRes.stdout.trim() : "";
-      if (!dir) continue;
-      const exists = await exec("sh", ["-c", '[ -d "$1" ]', "sh", dir], { cwd: root, on }).catch(() => ({ code: 1 }));
-      if (exists.code === 0) { opState = "rebase"; break; }
-    }
-  }
 
-  // Topological order keeps every parent below its children, which is what
-  // layoutGraph assumes while it holds lanes open.
-  const logArgs = ["log", "--topo-order", "-n", String(pageSize + 1), `--format=${COMMIT_LOG_FORMAT}`];
-  if (allBranches) logArgs.push("--all");
-  const effectiveAuthor = author === "__self__" ? userEmail : author;
-  if (effectiveAuthor && effectiveAuthor.trim()) logArgs.push(`--author=<${escapeGitRegex(effectiveAuthor.trim())}>`);
+  const identityMissing = needsEmailForLog && !userEmail;
+  const rebaseDirs = !opState && hasHead && rebasePathsRes.code === 0
+    ? rebasePathsRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean)
+    : [];
 
-  const identityMissing = author === "__self__" && !userEmail;
-  const logRes = includeGraph && hasHead && !identityMissing
-    ? await run(logArgs)
-    : { code: 1, stdout: "" };
+  // Only two optional follow-ups remain, and both run together when needed:
+  // interactive rebase sequencer dir check (1 shell call) and self-author log.
+  const [rebaseDirRes, selfLogRes] = await Promise.all([
+    rebaseDirs.length > 0 && window()?.platform !== "windows"
+      ? exec("sh", ["-c", '[ -n "$1" ] && [ -d "$1" ] || { [ -n "$2" ] && [ -d "$2" ]; }', "sh", rebaseDirs[0] || "", rebaseDirs[1] || ""], { cwd: root, on }).catch(() => ({ code: 1 }))
+      : Promise.resolve({ code: 1 }),
+    includeGraph && hasHead && needsEmailForLog && !identityMissing
+      ? run(buildLogArgs(userEmail))
+      : Promise.resolve(null),
+  ]);
+  if (!opState && rebaseDirRes.code === 0) opState = "rebase";
+
+  const logRes = !includeGraph || !hasHead || identityMissing
+    ? empty
+    : (needsEmailForLog ? (selfLogRes ?? empty) : initialLogRes);
   const graphError = includeGraph && hasHead && !identityMissing && logRes.code !== 0
     ? (logRes.stderr || "Could not read commit history")
     : "";
-  const messagesRes = hasHead
-    ? await run(["log", "-n", "20", "--format=%B%x1e"])
-    : { code: 1, stdout: "" };
-  const remoteRes = await run(["remote", "get-url", "origin"]);
 
   const incomingCommits = incomingStdout ? parseCommits(incomingStdout, { incoming: true, userEmail, localRefs, remoteRefs }) : [];
   const parsedHead = logRes.code === 0 ? parseCommits(logRes.stdout, { outgoing: outgoingHashes, userEmail, localRefs, remoteRefs }) : [];
@@ -233,7 +253,7 @@ export async function loadRepoMeta(root, on, { includeGraph = true, allBranches 
     headCommitCount: headCommits.length,
     hasMoreCommits,
     incomingCount: incomingCommits.length,
-    messages: messagesRes.code === 0 ? parseCommitMessages(messagesRes.stdout) : [],
+    messages: hasHead && messagesRes.code === 0 ? parseCommitMessages(messagesRes.stdout) : [],
     remoteUrl: remoteRes.code === 0 ? remoteRes.stdout.trim() : "",
   };
 }
@@ -308,24 +328,22 @@ export async function loadRepoDetails(root, on) {
 
 export async function loadRepoSummary(root, on, knownDirty = null) {
   const run = (args) => gitRead(root, on, args).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-  const [symRef, headCheck, upstreamRes, statusRes] = await Promise.all([
+  const [symRef, headCheck, upstreamRes, statusRes, countsRes] = await Promise.all([
     run(["symbolic-ref", "--short", "HEAD"]),
     run(["rev-parse", "--short", "HEAD"]),
     run(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
     knownDirty === null
       ? exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on }).catch(() => ({ code: 1, stdout: "" }))
       : Promise.resolve(null),
+    run(["rev-list", "--left-right", "--count", "@{u}...HEAD"]),
   ]);
   const branch = symRef.code === 0 ? symRef.stdout.trim() : headCheck.code === 0 ? headCheck.stdout.trim() : "HEAD";
   const upstream = upstreamRes.code === 0 ? upstreamRes.stdout.trim() : null;
   let ahead = 0, behind = 0;
-  if (upstream) {
-    const counts = await run(["rev-list", "--left-right", "--count", `${upstream}...HEAD`]);
-    if (counts.code === 0) {
-      const [b, a] = counts.stdout.trim().split(/\s+/);
-      behind = Number(b) || 0;
-      ahead = Number(a) || 0;
-    }
+  if (upstream && countsRes.code === 0) {
+    const [b, a] = countsRes.stdout.trim().split(/\s+/);
+    behind = Number(b) || 0;
+    ahead = Number(a) || 0;
   }
   const dirty = knownDirty !== null
     ? knownDirty
@@ -338,7 +356,7 @@ export async function loadRepoSummary(root, on, knownDirty = null) {
 }
 
 // Discovers Git repositories under `cwd` (current repo + up to 2 nested levels) and any explicit extra folders.
-export async function discoverRepositories(cwd, on, extraFolders = []) {
+export async function discoverRepositories(cwd, on, extraFolders = [], { knownRoot = null } = {}) {
   const roots = new Set();
   const ordered = [];
   const addRoot = (p) => {
@@ -348,18 +366,23 @@ export async function discoverRepositories(cwd, on, extraFolders = []) {
     ordered.push(clean);
   };
 
-  if (cwd) {
-    const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => ({ code: 1, stdout: "" }));
-    if (top.code === 0 && top.stdout.trim()) addRoot(top.stdout.trim());
+  if (knownRoot) addRoot(knownRoot);
 
+  if (cwd) {
     // Scan immediate and second-level child folders for nested git repos (e.g.
     // monorepo/workspace root). The script always exits 0: hitting the cap is a
     // partial result, not a failure. Windows' default shell has no `sh`, so
     // there the current/extra folder repositories are the supported inventory.
     const scanScript = 'n=0; for d in "$1"/*/.git "$1"/*/*/.git; do [ -e "$d" ] || continue; p=${d%/.git}; case "$p" in */node_modules/*|*/target/*|*/vendor/*|*/.git/*) continue ;; esac; printf "%s\\n" "$p"; n=$((n+1)); [ "$n" -ge 32 ] && break; done; exit 0';
-    const scan = window()?.platform === "windows"
-      ? { code: 1, stdout: "" }
-      : await exec("sh", ["-c", scanScript, "scm-repos", cwd], { on }).catch(() => ({ code: 1, stdout: "" }));
+    const [top, scan] = await Promise.all([
+      knownRoot
+        ? Promise.resolve({ code: 0, stdout: "" })
+        : exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => ({ code: 1, stdout: "" })),
+      window()?.platform === "windows"
+        ? Promise.resolve({ code: 1, stdout: "" })
+        : exec("sh", ["-c", scanScript, "scm-repos", cwd], { on }).catch(() => ({ code: 1, stdout: "" })),
+    ]);
+    if (!knownRoot && top.code === 0 && top.stdout.trim()) addRoot(top.stdout.trim());
     if (scan.code === 0 && scan.stdout) {
       for (const line of scan.stdout.split("\n")) {
         const p = line.trim();

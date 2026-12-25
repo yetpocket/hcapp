@@ -1257,4 +1257,76 @@ test("Repository discovery stays scoped to the active space and excludes other o
   expect(h.view.repos.map((r: any) => r.root)).toEqual(["/repo-a"]);
 });
 
+test("Revisiting a repository hydrates files, repos, and branch synchronously before background git status finishes", async () => {
+  const revisit = held();
+  const h = await panel({
+    "/repo-a": [{ files: ["cached-a.txt"] }, { files: ["fresh-a.txt"], wait: revisit.wait }],
+    "/repo-b": [{ files: ["b.txt"] }],
+  }, {}, false, 50, { hasHead: true });
+  expect(h.paths()).toEqual(["cached-a.txt"]);
+  expect(h.view.repos.map((r: any) => r.root)).toEqual(["/repo-a"]);
+
+  await h.show("/repo-b");
+  expect(h.paths()).toEqual(["b.txt"]);
+
+  // Switch back to /repo-a while its fresh git status is still in flight:
+  // the cached view hydrates immediately on frame 0 without flashing empty.
+  h.at.cwd = "/repo-a";
+  h.view.refresh(h.cx);
+  expect(h.view.root).toBe("/repo-a");
+  expect(h.paths()).toEqual(["cached-a.txt"]);
+  expect(h.view.repos.map((r: any) => r.root)).toEqual(["/repo-a"]);
+  expect(h.view.branch.name).toBe("main");
+
+  await settled();
+  await h.wait(50);
+  revisit.release();
+  await settled();
+  await h.wait(50);
+  expect(h.paths()).toEqual(["fresh-a.txt"]);
+});
+
+test("Switching between subdirectories of the same repository keeps the current Changes view intact", async () => {
+  const slowSubdir = held();
+  const h = await panel({
+    "/repo-a": [{ files: ["first.txt"] }, { files: ["second.txt"] }, { files: ["third.txt"], wait: slowSubdir.wait }],
+  }, {}, false, 50, { hasHead: true });
+  expect(h.paths()).toEqual(["first.txt"]);
+
+  // Visit /repo-a/sub once so cwdRootCache learns /repo-a/sub -> /repo-a.
+  await h.show("/repo-a/sub");
+  expect(h.paths()).toEqual(["second.txt"]);
+
+  // Switching back to /repo-a while git status is held keeps UI state intact (no blank wipe).
+  h.at.cwd = "/repo-a";
+  h.view.refresh(h.cx);
+  expect(h.view.root).toBe("/repo-a");
+  expect(h.paths()).toEqual(["second.txt"]);
+  expect(h.view.repos.map((r: any) => r.root)).toEqual(["/repo-a"]);
+
+  await settled();
+  await h.wait(50);
+  slowSubdir.release();
+  await settled();
+  await h.wait(50);
+  expect(h.paths()).toEqual(["third.txt"]);
+});
+
+test("Cold load runs metadata in parallel with git status instead of waiting for status to finish first", async () => {
+  const blockedStatus = held();
+  const h = await panel({
+    "/repo-a": [{ files: ["a.txt"], wait: blockedStatus.wait }],
+  }, {}, false, 50, { hasHead: true });
+  // Even while git status is still pending, loadRepoMeta has already run in parallel
+  // and populated branch metadata instead of waiting behind repoStatus.
+  expect(h.view.branch.name).toBe("main");
+  expect(h.view.hasHead).toBe(true);
+
+  blockedStatus.release();
+  await settled();
+  await h.wait(50);
+  expect(h.paths()).toEqual(["a.txt"]);
+  expect(h.view.repos.map((r: any) => r.root)).toEqual(["/repo-a"]);
+});
+
 

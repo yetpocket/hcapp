@@ -5,6 +5,7 @@ import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, setting
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+const cwdRoots = globalThis[Symbol.for("herdr.cwdRoot.v1")] ??= new Map();
 
 async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
   const repo = JSON.stringify([on, root]), now = Date.now();
@@ -19,9 +20,11 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
     if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
       if (!allowInactive && window()?.active === false) return null;
       const next = {};
+      let wakeDone = null;
+      next.done = new Promise(resolve => { wakeDone = resolve; });
       next.task = cx.spawn(async cx => {
         await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
-        if (!allowInactive && window()?.active === false) return;
+        if (!allowInactive && window()?.active === false) { wakeDone?.(); return; }
         next.started = Date.now();
         try {
           next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
@@ -33,13 +36,16 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
           next.watchAt = finished + delay;
           next.pollAt = finished + Math.max(10000, delay);
           if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+          wakeDone?.();
         }
       });
       scans.set(repo, next);
       scan = next;
     }
     // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    while (current() && !scan.pollAt && !scan.task.is_done()) {
+      await (scan.done ? Promise.race([scan.done, cx.sleep(50)]) : cx.sleep(50));
+    }
     if (!current()) return null;
     if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
     return scan;
@@ -197,6 +203,14 @@ export default class Files extends View {
         let covered = dirtyAtListing;
         if (top?.code === 0) {
           const root = String(top.stdout ?? "").replace(/\r?\n$/, "");
+          if (root) {
+            const normCwd = String(cwd ?? "").replace(/[\\/]+$/, "");
+            cwdRoots.set(JSON.stringify([on ?? null, normCwd]), { root, at: Date.now() });
+            if (cwdRoots.size > 64) {
+              const oldest = cwdRoots.keys().next().value;
+              if (oldest !== undefined) cwdRoots.delete(oldest);
+            }
+          }
           const scan = await repoStatus(root, on, request, cx, () => this.context === context);
           if (!scan || !this.current(context)) return;
           const { status, started, pollAt, watchAt } = scan;
