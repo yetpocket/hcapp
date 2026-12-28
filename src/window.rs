@@ -1649,6 +1649,31 @@ impl AppWindow {
         self.shown_chrome().visible_blocks().iter().any(|n| matches!(n.content(), Some(Content::Context { .. })))
     }
 
+    fn shows_chat(&self) -> bool {
+        self.shown_chrome()
+            .visible_blocks()
+            .iter()
+            .any(|n| matches!(n.content(), Some(Content::Mod { name, .. }) if name == "chat"))
+    }
+
+    /// The terminal currently displayed inside the Chat view, when Chat is shown
+    /// and not overlaid by an external CLI session preview.
+    fn chat_address(&self) -> Option<String> {
+        let external = mods::shared("external.preview");
+        if external.as_ref().is_some_and(|v| v.get("key").is_some() && v.get("sessionId").is_some()) {
+            return None;
+        }
+        self.model
+            .focused_pane()
+            .and_then(|p| self.model.address_of(&p))
+            .filter(|a| !a.is_empty())
+            .or_else(|| {
+                self.model
+                    .active_tab()
+                    .and_then(|c| c.root.terminals().into_iter().find_map(|n| n.terminal().filter(|a| !a.is_empty()).map(str::to_owned)))
+            })
+    }
+
     fn agent_block(&self) -> Option<String> {
         self.shown_chrome().visible_blocks().iter().find(|n| matches!(n.content(), Some(Content::Agent { .. }))).map(|n| n.id.clone())
     }
@@ -1687,6 +1712,12 @@ impl AppWindow {
         let mut out: Vec<String> = terms.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).map(|(_, a)| a.clone()).collect();
         if self.shows_agent() {
             out.extend(self.shown_agent());
+        }
+        if self.shows_chat()
+            && let Some(addr) = self.chat_address()
+            && !out.contains(&addr)
+        {
+            out.push(addr);
         }
         out
     }
@@ -10783,6 +10814,77 @@ export default class Probe extends View { render() { return div().child("probe")
             this.alert("t1", super::model::Alert::Blocked, false, window, cx);
             assert_eq!(this.overlays.len(), 1, "blocked agent alert still opens a toast when unseen");
             assert_eq!(this.overlays[0].kind, super::OverlayKind::Toast);
+        });
+    }
+
+    #[test]
+    fn viewing_done_agent_in_chat_marks_it_seen_and_moves_to_idle() {
+        in_own_process("viewing_done_agent_in_chat_marks_it_seen_and_moves_to_idle_inner");
+    }
+
+    #[gpui::test]
+    fn viewing_done_agent_in_chat_marks_it_seen_and_moves_to_idle_inner(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("viewing_done_agent_in_chat_marks_it_seen_and_moves_to_idle_inner") {
+            return;
+        }
+        let layout = json!({
+            "id": "work-mode",
+            "type": "stack",
+            "active": "chat",
+            "children": [
+                { "id": "chat", "type": "block", "content": { "mod": "chat" } },
+                { "id": "main", "type": "block", "content": { "tab": "active" } }
+            ]
+        });
+        let (view, cx) = open_window(cx, "unused-probe", "", layout);
+        cx.run_until_parked();
+
+        view.update_in(cx, |this, window, cx| {
+            // Create two tabs in one space: tab 1 has agent t1 (currently active), tab 2 has agent t2.
+            this.model.spaces.clear();
+            let s = super::model::Space {
+                id: "s1".into(),
+                name: "Repo".into(),
+                folder: "/tmp".into(),
+                machine: None,
+                tabs: vec![
+                    super::model::Tab::with_pane("tb1", "A1", super::Node::block("p1", super::Content::Terminal { terminal: "t1".into() })),
+                    super::model::Tab::with_pane("tb2", "A2", super::Node::block("p2", super::Content::Terminal { terminal: "t2".into() })),
+                ],
+                active: Some("tb1".into()),
+                rest: serde_json::Map::new(),
+            };
+            this.model.spaces.push(s);
+            this.model.active = Some("s1".into());
+
+            // Both agents are live; t2 finished turn 3 unseen while the user was on tb1.
+            this.live.insert("t1".into(), json!({ "address": "t1", "state": "live", "status": "idle", "turn": 1, "labels": { "herdr.seen": "1" } }));
+            this.live.insert("t2".into(), json!({ "address": "t2", "state": "live", "status": "done", "turn": 3, "labels": { "herdr.seen": "2" } }));
+            this.model.set_word("t1", Some("idle".into()), Some("claude".into()), true);
+            this.model.set_turn("t1", 1, Some(1));
+            this.model.set_word("t2", Some("working".into()), Some("claude".into()), false);
+            this.model.set_word("t2", Some("done".into()), Some("claude".into()), false);
+            this.model.set_turn("t2", 3, Some(2));
+            assert_eq!(this.model.status("t2"), Some("done"), "unseen finished agent starts in Done");
+
+            // While previewing an external CLI session, switching to tb2 must not mark t2 seen.
+            crate::mods::set_shared("external.preview".into(), json!({ "key": "k1", "sessionId": "sid1" }));
+            assert!(!this.visible_addresses().contains(&"t1".to_string()));
+            crate::mods::set_shared("external.preview".into(), serde_json::Value::Null);
+
+            // Switch to t2 in Chat mode in an active window: t2 is now visible in Chat and must immediately be marked seen -> Idle.
+            this.window_active = true;
+            assert!(this.model.select_tab("tb2"));
+            this.sync(window, cx);
+            assert!(this.visible_addresses().contains(&"t2".to_string()), "Chat view must report active tab terminal as visible");
+            assert_eq!(this.model.status("t2"), Some("idle"), "viewing Done agent in Chat marks it seen (Idle)");
+            assert_eq!(this.written_seen.get("t2").copied(), Some(3), "herdr.seen turn should be raised to 3");
+
+            // Switching back to t1 keeps t2 in Idle (never reverts to Done).
+            assert!(this.model.select_tab("tb1"));
+            this.sync(window, cx);
+            assert_eq!(this.model.status("t2"), Some("idle"), "viewed agent stays Idle after switching to another agent");
         });
     }
 }
