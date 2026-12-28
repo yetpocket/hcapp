@@ -576,6 +576,62 @@ test("Active, Idle, and external terminal agent sections default to bottom docki
   expect(customFlat.indexOf("agent-section-status-working")).toBeLessThan(customFlat.indexOf("agent-section-status-idle"));
 });
 
+test("newly created empty agent starts in Done first instead of Idle, then moves to Idle when focus leaves", () => {
+  const now = Date.now();
+  const list = [
+    { ...agent("t-existing", "idle"), focused: true, since: now - 10 * 60 * 1000 },
+  ];
+  const { agents } = harness({
+    list,
+    changed: { "t-existing": { s: "idle", at: now - 10 * 60 * 1000 } },
+  });
+
+  // Startup snapshot: pre-existing focused idle agent stays in Idle, NOT Done.
+  let ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-idle");
+  expect(ids).not.toContain("agent-section-status-done");
+
+  // User creates a brand-new Agent with no prompt -> appears focused & idle -> lands in Done first!
+  list[0].focused = false;
+  list.push({ ...agent("t-new", "idle"), focused: true, since: now });
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-done");
+  expect(ids).toContain("agent-done-x-t-new");
+  expect(ids).not.toContain("agent-idle-x-t-new");
+
+  // Switching focus away from t-new releases it to Idle.
+  list[0].focused = true;
+  list[1].focused = false;
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).not.toContain("agent-section-status-done");
+  expect(ids).toContain("agent-idle-x-t-new");
+});
+
+test("very first empty agent launched via New Agent starts in Done even after brief boot working state", () => {
+  const now = Date.now();
+  const sharedState: Record<string, unknown> = {
+    "agents.freshLaunch": { known: [], empty: true, at: now },
+  };
+  const list: any[] = [];
+  const { agents } = harness({ list, sharedState });
+
+  // Empty app initially.
+  expect(idsOf(agents.rows({}, false))).toEqual([]);
+
+  // New empty agent briefly reports working while CLI boots, then becomes idle while focused.
+  list.push({ ...agent("t-first", "working"), focused: true, since: now });
+  let ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-working");
+  expect(sharedState["agents.freshLaunch"]).toBeNull();
+
+  list[0].status = "idle";
+  ids = idsOf(agents.rows({}, false));
+  expect(ids).toContain("agent-section-status-done");
+  expect(ids).toContain("agent-done-x-t-first");
+  expect(ids).not.toContain("agent-section-status-idle");
+});
+
+
 
 
 

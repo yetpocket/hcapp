@@ -272,6 +272,8 @@ export class AgentList {
     this.restoringPins = new Set();
     this.seenStatuses = new Map();
     this.heldDone = new Set();
+    this.freshBooting = new Set();
+    this.seenInitialAgents = false;
     this.externalAgents = [];
     this.externalSig = "";
     this.hiddenChat = new Set();
@@ -761,20 +763,43 @@ export class AgentList {
     for (const addr of this.heldDone) {
       if (!liveAddresses.has(addr)) this.heldDone.delete(addr);
     }
+    for (const addr of this.freshBooting) {
+      if (!liveAddresses.has(addr)) this.freshBooting.delete(addr);
+    }
     for (const addr of this.seenStatuses.keys()) {
       if (!liveAddresses.has(addr)) this.seenStatuses.delete(addr);
     }
-    // Keep a Done agent in the Done section while it remains focused; release it to Idle once focus moves elsewhere.
+    const freshLaunch = typeof shared === "function" ? shared("agents.freshLaunch") : null;
+    const freshActive = Boolean(
+      freshLaunch && typeof freshLaunch === "object"
+      && (!freshLaunch.at || Date.now() - freshLaunch.at < 30000),
+    );
+    const freshKnown = freshActive && Array.isArray(freshLaunch.known) ? freshLaunch.known : null;
+    let claimedFresh = false;
+    // Keep a Done agent in the Done section while it remains focused, and place a
+    // newly launched empty agent in Done first until focus moves elsewhere (or it starts working).
     const list = rawList.map(agent => {
       const prev = this.seenStatuses.get(agent.address);
       this.seenStatuses.set(agent.address, agent.status);
+      const isFreshLaunch = Boolean(freshKnown && !freshKnown.includes(agent.address));
+      if (isFreshLaunch) claimedFresh = true;
+      if (prev === undefined && isFreshLaunch && freshLaunch.empty && agent.status === "working" && agent.focused) {
+        this.freshBooting.add(agent.address);
+      }
       if (agent.status === "idle" && agent.focused) {
-        if (prev === "done") this.heldDone.add(agent.address);
+        const bootedEmpty = this.freshBooting.delete(agent.address);
+        const isNewIdle = prev === undefined && (this.seenInitialAgents || isFreshLaunch);
+        if (prev === "done" || isNewIdle || bootedEmpty) this.heldDone.add(agent.address);
       } else {
+        if (!agent.focused) this.freshBooting.delete(agent.address);
         this.heldDone.delete(agent.address);
       }
       return this.heldDone.has(agent.address) ? { ...agent, status: "done" } : agent;
     });
+    if (rawList.length > 0) this.seenInitialAgents = true;
+    if (claimedFresh && typeof setShared === "function") {
+      setShared("agents.freshLaunch", null);
+    }
     const listed = new Map(list.map(a => [a.address, a.status]));
     const families = new Map();
     for (const k of all) {

@@ -803,9 +803,15 @@ export class NewAgentDialog {
 
         // Claude Code and Codex open in Chat view by default (users can toggle to Terminal
         // in the top-right tab bar anytime); other agents open directly in Terminal view.
+        const launchedAt = Date.now();
+        const knownTerminals = ps.map(p => p.terminal).filter(Boolean);
+        setShared("agents.freshLaunch", {
+          known: knownTerminals,
+          empty: !task,
+          at: launchedAt,
+        });
         const wantChat = isClaudeAgent(agent) || isCodexAgent(agent);
         if (wantChat) {
-          const launchedAt = Date.now();
           setShared("chat.preferNextTab", {
             spaceId: existingSpace?.id ?? null,
             machine: on ?? null,
@@ -821,7 +827,7 @@ export class NewAgentDialog {
               spaceId: existingSpace?.id ?? null,
               machine: on ?? null,
               cwd: targetFolder || "",
-              knownTerminals: ps.map(p => p.terminal).filter(Boolean),
+              knownTerminals,
               at: launchedAt,
             });
           }
