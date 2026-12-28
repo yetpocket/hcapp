@@ -13,14 +13,15 @@ import {
 } from "herdr";
 import {
   DEFAULT_EFFORTS, PERMISSION_MODES, formatEffort, stripAnsi, isImagePath,
-  parseCodexToml, buildCatalog, findModelInfo, buildTurnInvocation,
-  createTurnState, applyStreamLine, finalizeTurnState, classifyProviderError, formatRetryStatus,
+  parseClaudeSettings, hasClaudeGatewayConfig, fetchClaudeGatewayModels,
+  parseCodexToml, buildCatalog, findModelInfo,
+  classifyProviderError, formatRetryStatus,
 } from "./providers.js";
 import {
   isFishShell, detectTerminalProvider, formatPromptForTerminal, terminalLaunchPermissionMode,
   buildInteractiveLaunchCommand, createTranscriptState,
   appendClaudeTranscriptLines, appendCodexTranscriptLines,
-  prependTranscriptLines, formatByteSize, SESSION_POLL_SCRIPT, SESSION_PAGE_SCRIPT,
+  prependTranscriptLines, SESSION_POLL_SCRIPT, SESSION_PAGE_SCRIPT,
   reconcilePendingPrompts, reconcilePendingPromptsDetailed, hasAssistantReplyAfter,
   observePendingPromptsStatus, pruneSettledPendingPrompts,
 } from "./terminal-sync.js";
@@ -31,7 +32,7 @@ import {
 import {
   BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
   buildPromptHistoryStep, findTimelineMatches, proposedPlanTitle, collapsedPlanPreview,
-  formatTokenCount, computeContextMeter,
+  computeContextMeter,
 } from "./commands.js";
 import { timelineScrollStep } from "./scroll.js";
 import {
@@ -167,8 +168,8 @@ export default class Chat extends View {
     this.catalog = buildCatalog();
     this.catalogLoadedFor = null;
     this.catalogSeq = 0;
+    this.gatewayModelsCache = new Map(); // machineKey -> raw /v1/models JSON
     this.remoteHomes = new Map(); // machine -> remote $HOME
-    this.activeStreams = new Map(); // threadId -> streamId (fallback when no terminal)
     this.termSync = new Map(); // terminalId -> live transcript & screen sync state
     this.externalSync = new Map(); // externalAgent.key -> live transcript sync state
     this.lastExternalKey = null;
@@ -417,17 +418,13 @@ export default class Chat extends View {
         this.preloadAgentTranscript(cx, ctx.terminalId);
       }
       // Keep live elapsed working timer and voice recording clock ticking smoothly.
-      if (this.isTerminalBusy(ctx.terminalId, termInfo) || this.activeStreams.size > 0 || this.voiceActive) {
+      if (this.isTerminalBusy(ctx.terminalId, termInfo) || this.voiceActive) {
         cx.notify();
       }
     });
   }
 
   async close() {
-    for (const streamId of this.activeStreams.values()) {
-      streamStop(streamId);
-    }
-    this.activeStreams.clear();
     if (this.voiceStreamId) {
       streamStop(this.voiceStreamId);
       this.voiceStreamId = null;
@@ -1528,36 +1525,74 @@ export default class Chat extends View {
       // If a remote machine wasn't reachable yet, allow retrying later.
       if (machine && !h) this.catalogLoadedFor = null;
 
-      this.catalog = buildCatalog({
-        claudeSettingsRaw: claudeRaw,
-        claudeExtraSettingsRaws: [claudeLocalRaw, projClaudeRaw, projClaudeLocalRaw],
-        codexConfigRaw: codexTomlRaw,
-        codexCatalogRaw,
-        knownAgentsList: agentsRes,
-      });
+      const machineKey = machine ?? "";
+      const extraRaws = [claudeLocalRaw, projClaudeRaw, projClaudeLocalRaw];
+      const applyCatalog = (gatewayRaw) => {
+        this.catalog = buildCatalog({
+          claudeSettingsRaw: claudeRaw,
+          claudeExtraSettingsRaws: extraRaws,
+          claudeGatewayModelsRaw: gatewayRaw,
+          codexConfigRaw: codexTomlRaw,
+          codexCatalogRaw,
+          knownAgentsList: agentsRes,
+        });
 
-      // Fill missing preference fields from discovered defaults.
-      const def = this.catalog.defaultSelection;
-      if (!this.prefs.provider) this.prefs.provider = def.provider;
-      const prov = this.catalog.providers.find(p => p.id === this.prefs.provider);
-      if (!this.prefs.model) {
-        this.prefs.model = prov?.defaultModel || def.model;
-      }
-      if (!this.prefs.effort) {
-        this.prefs.effort = prov?.defaultEffort || def.effort;
-      }
-      this.pickerProvider = this.prefs.provider;
-
-      // Update any untouched empty thread so it picks up the discovered default model.
-      for (const th of this.threads) {
-        if (!th.messages.length && !th.model) {
-          th.provider = this.prefs.provider;
-          th.model = this.prefs.model;
-          th.effort = this.prefs.effort;
-          th.permissionMode = this.prefs.permissionMode;
+        // Fill missing preference fields from discovered defaults.
+        const def = this.catalog.defaultSelection;
+        if (!this.prefs.provider) this.prefs.provider = def.provider;
+        const prov = this.catalog.providers.find(p => p.id === this.prefs.provider);
+        if (!this.prefs.model) {
+          this.prefs.model = prov?.defaultModel || def.model;
         }
+        if (!this.prefs.effort) {
+          this.prefs.effort = prov?.defaultEffort || def.effort;
+        }
+        if (!this.pickerOpen || !this.pickerProvider) this.pickerProvider = this.prefs.provider;
+
+        // Update any untouched empty thread so it picks up the discovered default model.
+        for (const th of this.threads) {
+          if (!th.messages.length && !th.model) {
+            th.provider = this.prefs.provider;
+            th.model = this.prefs.model;
+            th.effort = this.prefs.effort;
+            th.permissionMode = this.prefs.permissionMode;
+          }
+        }
+        cx.notify();
+      };
+
+      const cachedGatewayRaw = this.gatewayModelsCache.get(machineKey) ?? null;
+      applyCatalog(cachedGatewayRaw);
+
+      if (checking()) return;
+      const claudeCfg = parseClaudeSettings(claudeRaw, extraRaws);
+      if (!hasClaudeGatewayConfig(claudeCfg.gateway)) return;
+
+      const withTimeout = (promise, ms) => new Promise((resolve, reject) => {
+        let settled = false;
+        let sync = true;
+        cx.timer.after(ms, () => {
+          if (sync || settled) return;
+          settled = true;
+          reject(new Error("gateway request timed out"));
+        });
+        sync = false;
+        Promise.resolve(promise).then(
+          val => { if (!settled) { settled = true; resolve(val); } },
+          err => { if (!settled) { settled = true; reject(err); } },
+        );
+      });
+      const liveGatewayRaw = await fetchClaudeGatewayModels(claudeCfg.gateway, {
+        machine,
+        execFn: exec,
+        platform: window()?.platform ?? "",
+        withTimeout,
+      });
+      if (seq !== this.catalogSeq) return;
+      if (liveGatewayRaw && liveGatewayRaw !== cachedGatewayRaw) {
+        this.gatewayModelsCache.set(machineKey, liveGatewayRaw);
+        applyCatalog(liveGatewayRaw);
       }
-      cx.notify();
     });
   }
 
@@ -2359,6 +2394,8 @@ export default class Chat extends View {
       this.historyOpen = false;
       this.modeOpen = false;
       this.pickerProvider = thread.provider || this.prefs.provider;
+      this.loadCatalog(cx, ctx.machine, ctx.cwd, true);
+      try { this.pickerInput.focus(); } catch {}
       cx.notify();
       return;
     }
@@ -2565,24 +2602,6 @@ export default class Chat extends View {
         }
       }
     }
-    const sid = this.activeStreams.get(threadId);
-    if (!sid) return;
-    this.activeStreams.delete(threadId);
-    streamStop(sid);
-    if (thread) {
-      const last = thread.messages[thread.messages.length - 1];
-      if (last && last.role === "assistant" && last.streaming) {
-        last.streaming = false;
-        for (const w of last.work ?? []) {
-          if (w.status === "running") w.status = "done";
-        }
-        if (!last.text && !last.error) {
-          last.text = "*Stopped.*";
-        }
-      }
-      this.persist();
-    }
-    cx?.notify();
   }
 
   formatCitationsPrefix(citations) {
@@ -2647,14 +2666,7 @@ export default class Chat extends View {
       }
     }
 
-    const streamBusy = this.activeStreams.has(thread.id);
     const termBusy = Boolean(ctx.terminalId && this.isTerminalBusy(ctx.terminalId, this.getTerminalInfo(ctx.terminalId)));
-    // Every message is sent now: a local stream that is still running is
-    // stopped so the new turn can start, and a busy agent is steered below.
-    if (streamBusy && !ctx.terminalId) {
-      this.stopThread(thread.id, cx);
-    }
-
     const prefs = this.effectivePrefs();
     const provider = thread.provider || prefs.provider;
     const model = thread.model || prefs.model;
@@ -3022,6 +3034,7 @@ export default class Chat extends View {
       this.stashOpen = false;
       if (this.pickerOpen) {
         this.pickerProvider = thread.provider || this.prefs.provider;
+        this.loadCatalog(cx, ctx.machine, ctx.cwd, true);
         try { this.pickerInput.focus(); } catch {}
       }
       cx.stop_propagation();
@@ -3142,7 +3155,7 @@ export default class Chat extends View {
         cx.stop_propagation();
         return;
       }
-      if (this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo)) {
+      if (this.isTerminalBusy(ctx.terminalId, termInfo)) {
         this.stopThread(thread.id, cx);
         cx.stop_propagation();
       }
@@ -4746,6 +4759,17 @@ export default class Chat extends View {
     return { content, viewport, offsetY, restored: false };
   }
 
+  notifyTimelineDrag(e, cx) {
+    if (e.pressed_button !== "left") return;
+    const offset = this.timelineScroll.offset().y;
+    const content = this.timelineScroll.content_size().height;
+    const viewport = this.timelineScroll.viewport_size().height;
+    const moved = this.timeline.lastOffset !== null && Math.abs(offset - this.timeline.lastOffset) > 0.5;
+    const leftBottom = this.timeline.following && content > viewport && offset + viewport < content - 1;
+    // Window mouse observers run after the native scrollbar's drag, even if it stops bubbling.
+    if (moved || leftBottom) cx.notify();
+  }
+
   jumpToMinimapItem(item, cx, rowOffset = 0) {
     if (!item) return;
     this.shouldScrollBottom = false;
@@ -5490,6 +5514,9 @@ export default class Chat extends View {
       .track_focus(this.handle)
       .child(this.renderExternalHeader(t, ext, sync, cx))
       .child(div().relative().flex_1().min_h(0).w_full()
+        // Notify after the native child scroller moves, without consuming its wheel event.
+        .on_scroll_wheel((_e, cx) => cx.notify())
+        .on_window_mouse_move((e, cx) => this.notifyTimelineDrag(e, cx))
         .child(v_flex().id("chat-timeline").size_full().pl(20).pr(extMinimap !== null ? 48 : 20).py(12).items_center()
           .overflow_y_scroll().track_scroll(this.timelineScroll)
           .when(Boolean(loading), el => el.child(this.renderTerminalLoading(t, loading)))
@@ -5567,7 +5594,7 @@ export default class Chat extends View {
     const activePrompt = this.activeTerminalPrompt(ctx, termInfo);
     this.syncPromptUiState(activePrompt);
     this.syncAutoChatTerminal(ctx, activePrompt);
-    const running = this.activeStreams.has(thread.id) || this.isTerminalBusy(ctx.terminalId, termInfo);
+    const running = this.isTerminalBusy(ctx.terminalId, termInfo);
 
     // Track working elapsed time per scope for live WorkingTimer display.
     if (running) {
@@ -5653,6 +5680,9 @@ export default class Chat extends View {
       .when(banner !== null, el => el.child(banner))
       // Scrollable timeline
       .child(div().relative().flex_1().min_h(0).w_full()
+        // Notify after the native child scroller moves, without consuming its wheel event.
+        .on_scroll_wheel((_e, cx) => cx.notify())
+        .on_window_mouse_move((e, cx) => this.notifyTimelineDrag(e, cx))
         .child(v_flex().id("chat-timeline").size_full().pl(20).pr(minimap !== null ? 48 : 20).py(12).items_center()
           .overflow_y_scroll().track_scroll(this.timelineScroll)
           .when(Boolean(loading), el => el.child(this.renderTerminalLoading(t, loading)))

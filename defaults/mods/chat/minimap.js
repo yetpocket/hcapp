@@ -127,7 +127,8 @@ export function estimateCurrentMinimapIndex(items, totalMessages, {
   }
   const scrollable = contentHeight - viewportHeight;
   if (scrollable <= 0 || totalMessages <= 1) return items.length - 1;
-  const progress = Math.max(0, Math.min(1, (-offsetY) / scrollable));
+  // ScrollHandle.offset() is a positive distance from the top, not GPUI's raw negative offset.
+  const progress = Math.max(0, Math.min(1, offsetY / scrollable));
   const targetRow = Math.round(progress * (totalMessages - 1));
   let best = 0;
   for (let i = 0; i < items.length; i++) {

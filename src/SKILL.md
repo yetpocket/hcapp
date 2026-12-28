@@ -140,7 +140,8 @@ todos and context usage, sends prompts via `hc send`, interrupts via
 `terminalRows` / `hc read` to answer them via `hc keys`. Each tab remembers its
 preferred Chat/Terminal view in `work.tabModes`, and Agents sidebar, Spaces,
 Tab bar, Picker, Needs you, Pin/Unpin, sub-agents and restarts all work natively
-through `hc`.
+through `hc`. Chat's right-side timeline minimap follows scrolling; clicking a
+mark jumps to that conversation turn.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

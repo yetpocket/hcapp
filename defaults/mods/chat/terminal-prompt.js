@@ -5,14 +5,15 @@
 import { stripAnsi, categorizeToolName } from "./providers.js";
 
 const BOX_BORDER_RE = /^[─━═┄┅┈┉┌┐└┘├┤┬┴┼╭╮╰╯+\-=\s]+$/;
-const STATUS_CHROME_RE = /^(?:⏵⏵|▶▶|>>)\s*(?:bypass|accept|auto-accept|plan mode|shift\+tab)|^(?:esc to interrupt|ctrl\+c to|ctrl\+o to|\?\s+for shortcuts)/i;
+const STATUS_CHROME_RE = /^(?:[⏵▶▸›>]{2}|»|⏸)\s*(?:bypass|accept|auto-accept|plan mode|shift\+tab)|(?:\bshift\+tab\s+to\s+cycle\b|\besc\s+to\s+interrupt\b)|^(?:ctrl\+c\s+to\s+(?:interrupt|clear)|ctrl\+o\s+to|\?\s+for\s+shortcuts)/i;
 const CURSOR_RE = /^([❯›▸▶>])\s+(.*)$/;
 const NUMBERED_OPT_RE = /^(?:([❯›▸▶>])\s+)?(\d{1,2})[.)]\s+(.*)$/;
 const CHECKBOX_RE = /^(\[[ xX✓✔]\]|[☐☑☒◯◉○●])\s+(.*)$/;
-const FOOTER_HINT_RE = /(?:esc(?:ape)?\s+to\s+cancel|enter\s+to\s+(?:confirm|select|submit)|tab\s+to\s+amend|space\s+to\s+(?:select|toggle)|ctrl\+c\s+to\s+(?:exit|cancel)|↑\/↓|↑↓|up\/down|arrow\s+keys|shift\+tab)/i;
+const FOOTER_HINT_RE = /(?:esc(?:ape)?\s+to\s+cancel|enter\s+to\s+(?:confirm|select|submit)|tab\s+to\s+amend|space\s+to\s+(?:select|toggle)|ctrl\+c\s+to\s+(?:exit|cancel)|↑\/↓|↑↓|up\/down|arrow\s+keys)/i;
 const PROMPT_QUESTION_RE = /(?:\?\s*$|do you want to proceed|do you trust|quick safety check|is this a project you created|would you like to|ready to code|allow\b.*\?|approve\b|confirm\b|select an? option|choose an? option|what should|how would you like)/i;
 const NON_OPTION_PREFIX_RE = /^(?:[└├│⎿╭╰•·\-–—\*:]|::|✗|✘|✖|✓|✔|⚠|\/)/;
-const BARE_SHELL_PROMPT_RE = /^(?:[\$#%>❯λ]|[\w.-]+@[\w.-]+[:\s].*[\$#%>❯]?)$/;
+const ELAPSED_SUMMARY_RE = /^[A-Z][a-z]+\s+for\s+\d+(?:m\s+\d+s|[smh])\b/;
+const BARE_SHELL_PROMPT_RE = /^(?:[\$#%>❯›λ]|[\w.-]+@[\w.-]+[:\s].*[\$#%>❯›]?)$/;
 
 function isUnnumberedSiblingCandidate(text, indentLen, cursorIndentLen) {
   if (!text) return false;
@@ -20,7 +21,65 @@ function isUnnumberedSiblingCandidate(text, indentLen, cursorIndentLen) {
   if (text.length > 72) return false;
   if (PROMPT_QUESTION_RE.test(text)) return false;
   if (NON_OPTION_PREFIX_RE.test(text)) return false;
+  if (ELAPSED_SUMMARY_RE.test(text)) return false;
   return indentLen >= 1 && indentLen <= cursorIndentLen + 4;
+}
+
+function hasActiveRunningOrIdleComposer(tailLines) {
+  const effective = [...tailLines];
+  let sawStatusChrome = false;
+  let sawBottomBorder = false;
+
+  while (effective.length) {
+    const last = effective[effective.length - 1].trim();
+    if (!last) {
+      effective.pop();
+      continue;
+    }
+    if (BOX_BORDER_RE.test(last)) {
+      sawBottomBorder = true;
+      effective.pop();
+      continue;
+    }
+    if (STATUS_CHROME_RE.test(last)) {
+      if (/\besc\s+to\s+interrupt\b/i.test(last)) return true;
+      sawStatusChrome = true;
+      effective.pop();
+      continue;
+    }
+    break;
+  }
+
+  if (!effective.length) return false;
+  const last = effective[effective.length - 1].trim();
+
+  // Bare shell or agent composer prompt (`❯`, `›`, `$`, `#`, etc.) at the bottom of the screen.
+  if (BARE_SHELL_PROMPT_RE.test(last)) return true;
+
+  // Claude Code / Codex composer box with draft or placeholder text enclosed by
+  // horizontal dividers above the normal mode status bar.
+  if (sawStatusChrome && sawBottomBorder && !FOOTER_HINT_RE.test(last)) {
+    let sawComposerPrompt = CURSOR_RE.test(last);
+    for (let i = effective.length - 2; i >= Math.max(0, effective.length - 8); i--) {
+      const t = effective[i].trim();
+      if (!t) continue;
+      if (NUMBERED_OPT_RE.test(t) || CHECKBOX_RE.test(t) || FOOTER_HINT_RE.test(t)) break;
+      if (BOX_BORDER_RE.test(t)) {
+        if (sawComposerPrompt) return true;
+        break;
+      }
+      if (BARE_SHELL_PROMPT_RE.test(t) || CURSOR_RE.test(t)) {
+        sawComposerPrompt = true;
+      }
+    }
+  }
+
+  // Active spinner/status line near the bottom explicitly indicating an in-flight turn.
+  for (let i = effective.length - 1; i >= Math.max(0, effective.length - 3); i--) {
+    if (/\besc\s+to\s+interrupt\b/i.test(effective[i])) return true;
+  }
+
+  return false;
 }
 
 export function lastMeaningfulTerminalLine(rawScreen) {
@@ -145,8 +204,8 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
   if (!effective.length) return null;
 
   // Scan bottom-up for the lowest option block (numbered or cursor-driven).
-  // Allow skipping up to 6 unrecognized trailing lines (e.g. disclaimers, tips, or
-  // wrapped footer chrome) before finding the bottom of the option list.
+  // Allow skipping up to 2 unrecognized trailing lines (e.g. a disclaimer or
+  // link beneath the footer hint) before finding the bottom of the option list.
   const rawOptions = [];
   let blockStart = effective.length;
   let sawCursor = false;
@@ -160,7 +219,13 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
     const trimmed = line.trim();
     if (!trimmed || BOX_BORDER_RE.test(trimmed)) {
       if (rawOptions.length > 0) break;
+      pendingDescriptions = [];
+      pendingTrailing = [];
+      if (BOX_BORDER_RE.test(trimmed) && skippedTrailing > 0 && !footerHint) break;
       continue;
+    }
+    if (rawOptions.length === 0 && BARE_SHELL_PROMPT_RE.test(trimmed)) {
+      break;
     }
 
     const numMatch = trimmed.match(NUMBERED_OPT_RE);
@@ -203,7 +268,7 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
       if (!text || text.length > 140 || (!CHECKBOX_RE.test(text) && text.startsWith("/"))) {
         if (rawOptions.length > 0) break;
         pendingTrailing = [];
-        if (++skippedTrailing > 6) break;
+        if (++skippedTrailing > 2) break;
         continue;
       }
       sawCursor = true;
@@ -297,7 +362,8 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
         rawOptions.every(o => o.number === null) &&
         indentText.length <= 72 &&
         !PROMPT_QUESTION_RE.test(indentText) &&
-        !NON_OPTION_PREFIX_RE.test(indentText)
+        !NON_OPTION_PREFIX_RE.test(indentText) &&
+        !ELAPSED_SUMMARY_RE.test(indentText)
       ) {
         rawOptions.unshift({
           number: null,
@@ -318,17 +384,23 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
 
     // Handle trailing sibling options, descriptions, or footer lines beneath the lowest matched option
     if (rawOptions.length === 0) {
-      if (indentMatch && pendingTrailing.length < 8 && indentMatch[2].trim().length <= 140) {
-        pendingTrailing.push({ text: indentMatch[2].trim(), indent: indentMatch[1].length });
-        continue;
-      }
       if (FOOTER_HINT_RE.test(trimmed)) {
         footerHint = footerHint ? `${trimmed} · ${footerHint}` : trimmed;
         pendingDescriptions = [];
         pendingTrailing = [];
         continue;
       }
-      if (++skippedTrailing <= 6) {
+      if (
+        indentMatch &&
+        !NON_OPTION_PREFIX_RE.test(indentMatch[2].trim()) &&
+        !ELAPSED_SUMMARY_RE.test(indentMatch[2].trim()) &&
+        pendingTrailing.length < 8 &&
+        indentMatch[2].trim().length <= 140
+      ) {
+        pendingTrailing.push({ text: indentMatch[2].trim(), indent: indentMatch[1].length });
+        continue;
+      }
+      if (++skippedTrailing <= 2) {
         pendingDescriptions = [];
         pendingTrailing = [];
         continue;
@@ -381,12 +453,16 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
     meta.isApprove || meta.isDecline || meta.isCustomInput || meta.isAlwaysAllow);
   const looksLikeQueuedMessage = rawOptions.some((opt) =>
     /^\[Attached (?:image|file|screenshot)/i.test(String(opt.label ?? "").trim()));
-  const hasInteractiveSignal =
-    sawCursor ||
+  const hasCorroboratingSignal =
     sawCheckbox ||
     Boolean(footerHint) ||
     PROMPT_QUESTION_RE.test(questionLine) ||
     looksLikeMenuOption;
+  // For unnumbered non-checkbox blocks, `❯ ` / `› ` alone is ambiguous with echoed
+  // user chat messages in Claude Code / Codex, so require a corroborating prompt signal.
+  const hasInteractiveSignal = numbered.length > 0
+    ? (sawCursor || hasCorroboratingSignal)
+    : hasCorroboratingSignal;
 
   if (!hasInteractiveSignal) return null;
   if (looksLikeQueuedMessage && !sawCursor && !sawCheckbox && !footerHint) return null;
@@ -563,6 +639,8 @@ export function parseTerminalScreenPrompt(rawScreen, { isBlocked = false, provid
   const lines = normalizeScreenLines(rawScreen);
   if (!lines.length) return null;
   const tail = lines.slice(-40);
+
+  if (hasActiveRunningOrIdleComposer(tail)) return null;
 
   const optionPrompt = parseOptionBlock(tail, { isBlocked, provider });
   if (optionPrompt) return optionPrompt;

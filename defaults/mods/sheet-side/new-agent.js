@@ -73,12 +73,246 @@ export function removeSetup(before, setup) {
   return (before ?? []).filter(e => !sameSetup(e, setup));
 }
 
+const FORBIDDEN_FETCH_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+]);
+
+function parseCustomHeaders(raw) {
+  const out = {};
+  if (typeof raw !== "string" || !raw.trim()) return out;
+  for (const line of raw.split(/\r?\n/)) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const name = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (!name || !val || FORBIDDEN_FETCH_HEADERS.has(name.toLowerCase())) continue;
+    out[name] = val;
+  }
+  return out;
+}
+
+export function buildGatewayModelsUrl(baseUrl) {
+  const clean = String(baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(clean)) return "";
+  return clean.endsWith("/v1")
+    ? `${clean}/models?limit=1000`
+    : `${clean}/v1/models?limit=1000`;
+}
+
+export function hasClaudeGatewayConfig(gateway) {
+  if (!gateway || typeof gateway !== "object") return false;
+  return Boolean(gateway.baseUrl || gateway.apiKeyHelper || gateway.authToken || gateway.apiKey);
+}
+
+export function parseGatewayModels(raw) {
+  if (!raw) return [];
+  let data = raw;
+  if (typeof raw === "string") {
+    if (!raw.trim()) return [];
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.models)
+        ? data.models
+        : [];
+  const models = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item === "string") {
+      const model = item.trim();
+      if (!model || seen.has(model)) continue;
+      seen.add(model);
+      models.push({ model, label: model, description: "" });
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+    const model = String(item.id ?? item.model ?? item.slug ?? "").trim();
+    if (!model || seen.has(model)) continue;
+    seen.add(model);
+    const label = String(item.display_name ?? item.label ?? item.name ?? model).trim() || model;
+    const rawDesc = String(item.description ?? "").trim();
+    const ownedBy = String(item.owned_by ?? "").trim();
+    const description = rawDesc || (ownedBy ? `${ownedBy} · ${model}` : "");
+    models.push({ model, label, description });
+  }
+  return models;
+}
+
+export function mergeClaudeGatewayModels(info, gatewayRaw) {
+  const base = info && typeof info === "object" ? info : { defaultModel: "", defaultMode: "", models: [] };
+  const gw = parseGatewayModels(gatewayRaw);
+  if (!gw.length) return base;
+  const byModel = new Map((base.models ?? []).map(m => [m.model, m]));
+  const merged = gw.map(gm => {
+    const cfg = byModel.get(gm.model);
+    if (!cfg) return gm;
+    const label = gm.label !== gm.model ? gm.label : (cfg.label || gm.label);
+    const genericDesc = gm.description && gm.description.endsWith(` · ${gm.model}`);
+    const description = (!genericDesc && gm.description) ? gm.description : (cfg.description || gm.description);
+    return { model: gm.model, label, description };
+  });
+  return { ...base, models: merged };
+}
+
+const REMOTE_GATEWAY_MODELS_SCRIPT = `
+base="$1"
+[ -n "$base" ] || base="\${ANTHROPIC_BASE_URL:-}"
+[ -n "$base" ] || exit 0
+base="\${base%/}"
+case "$base" in
+  http://*|https://*) ;;
+  *) exit 0 ;;
+esac
+case "$base" in
+  */v1) url="\${base}/models?limit=1000" ;;
+  *) url="\${base}/v1/models?limit=1000" ;;
+esac
+token="$3"
+[ -n "$token" ] || token="\${ANTHROPIC_AUTH_TOKEN:-}"
+apikey="$4"
+[ -n "$apikey" ] || apikey="\${ANTHROPIC_API_KEY:-}"
+helper_key=""
+if [ -z "$token" ] && [ -z "$apikey" ] && [ -n "$2" ]; then
+  helper_key="$(sh -c "$2" 2>/dev/null | tr -d '\\r\\n')"
+fi
+esc() { printf '%s' "$1" | tr -d '\\r\\n' | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
+{
+  printf 'url = "%s"\\n' "$(esc "$url")"
+  printf 'header = "anthropic-version: 2023-06-01"\\n'
+  printf 'header = "Accept: application/json"\\n'
+  if [ -n "$token" ]; then
+    printf 'header = "Authorization: Bearer %s"\\n' "$(esc "$token")"
+  fi
+  if [ -n "$apikey" ]; then
+    printf 'header = "x-api-key: %s"\\n' "$(esc "$apikey")"
+  fi
+  if [ -n "$helper_key" ]; then
+    printf 'header = "x-api-key: %s"\\n' "$(esc "$helper_key")"
+    case "$url" in
+      https://api.anthropic.com/*) ;;
+      *) printf 'header = "Authorization: Bearer %s"\\n' "$(esc "$helper_key")" ;;
+    esac
+  fi
+  if [ -n "$5" ]; then
+    printf '%s\\n' "$5" | while IFS= read -r hline; do
+      [ -n "$hline" ] || continue
+      printf 'header = "%s"\\n' "$(esc "$hline")"
+    done
+  fi
+} | curl -fsS --max-time 4 -K - 2>/dev/null
+`;
+
+export async function fetchClaudeGatewayModels(gateway, {
+  machine = null,
+  execFn = exec,
+  fetchFn = typeof fetch === "function" ? fetch : null,
+  platform = "",
+  withTimeout = null,
+} = {}) {
+  if (!hasClaudeGatewayConfig(gateway)) return null;
+  const customHeaders = gateway.customHeaders && typeof gateway.customHeaders === "object"
+    ? gateway.customHeaders
+    : {};
+  const customLines = Object.entries(customHeaders)
+    .map(([k, v]) => `${String(k).replace(/[\r\n]/g, "")}: ${String(v).replace(/[\r\n]/g, "")}`)
+    .join("\n");
+
+  if (machine) {
+    if (typeof execFn !== "function") return null;
+    try {
+      const r = await execFn("sh", [
+        "-lc",
+        REMOTE_GATEWAY_MODELS_SCRIPT,
+        "herdr-gw",
+        gateway.baseUrl || "",
+        gateway.apiKeyHelper || "",
+        gateway.authToken || "",
+        gateway.apiKey || "",
+        customLines,
+      ], { on: machine, timeout: 6000 });
+      if (r?.code === 0 && typeof r.stdout === "string" && r.stdout.trim()) return r.stdout;
+    } catch {}
+    return null;
+  }
+
+  let baseUrl = gateway.baseUrl || "";
+  if (!baseUrl && platform !== "windows" && typeof execFn === "function") {
+    try {
+      const envRes = await execFn("sh", ["-lc", 'printf "%s" "${ANTHROPIC_BASE_URL:-}"'], { timeout: 2500 });
+      if (envRes?.code === 0 && typeof envRes.stdout === "string" && envRes.stdout.trim()) {
+        baseUrl = envRes.stdout.trim();
+      }
+    } catch {}
+  }
+  const url = buildGatewayModelsUrl(baseUrl);
+  if (!url || typeof fetchFn !== "function") return null;
+
+  const authToken = String(gateway.authToken || "").replace(/[\r\n]/g, "").trim();
+  const apiKey = String(gateway.apiKey || "").replace(/[\r\n]/g, "").trim();
+  let helperKey = "";
+  if (!authToken && !apiKey && gateway.apiKeyHelper && typeof execFn === "function") {
+    try {
+      const keyRes = await execFn("sh", ["-c", gateway.apiKeyHelper], { timeout: 4000 });
+      if (keyRes?.code === 0 && typeof keyRes.stdout === "string") {
+        helperKey = keyRes.stdout.replace(/[\r\n]/g, "").trim();
+      }
+    } catch {}
+  }
+
+  const headers = {
+    "anthropic-version": "2023-06-01",
+    Accept: "application/json",
+  };
+  for (const [k, v] of Object.entries(customHeaders)) {
+    if (!FORBIDDEN_FETCH_HEADERS.has(k.toLowerCase())) {
+      headers[k] = String(v).replace(/[\r\n]/g, "").trim();
+    }
+  }
+  const hasHeader = (name) => Object.keys(headers).some(k => k.toLowerCase() === name);
+  if (authToken && !hasHeader("authorization")) headers.Authorization = `Bearer ${authToken}`;
+  if (apiKey && !hasHeader("x-api-key")) headers["x-api-key"] = apiKey;
+  if (helperKey) {
+    if (!hasHeader("x-api-key")) headers["x-api-key"] = helperKey;
+    if (!hasHeader("authorization") && !/^https:\/\/api\.anthropic\.com\b/i.test(url)) {
+      headers.Authorization = `Bearer ${helperKey}`;
+    }
+  }
+
+  try {
+    const req = fetchFn(url, { method: "GET", headers });
+    const resp = typeof withTimeout === "function" ? await withTimeout(req, 4000) : await req;
+    if (!resp?.ok) return null;
+    const text = typeof resp.text === "function" ? await resp.text() : "";
+    return typeof text === "string" && text.trim() ? text : null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseClaudeSettings(raw) {
-  if (!raw) return { defaultModel: "", defaultMode: "", models: [] };
+  const emptyGateway = { baseUrl: "", apiKeyHelper: "", authToken: "", apiKey: "", customHeaders: {} };
+  if (!raw) return { defaultModel: "", defaultMode: "", models: [], gateway: emptyGateway };
   try {
     const data = JSON.parse(raw);
     const defaultModel = typeof data?.model === "string" ? data.model : "";
     const defaultMode = typeof data?.permissions?.defaultMode === "string" ? data.permissions.defaultMode : "";
+    const gateway = {
+      baseUrl: typeof data?.env?.ANTHROPIC_BASE_URL === "string" ? data.env.ANTHROPIC_BASE_URL.trim().replace(/\/+$/, "") : "",
+      apiKeyHelper: typeof data?.apiKeyHelper === "string" ? data.apiKeyHelper.trim() : "",
+      authToken: typeof data?.env?.ANTHROPIC_AUTH_TOKEN === "string" ? data.env.ANTHROPIC_AUTH_TOKEN.trim() : "",
+      apiKey: typeof data?.env?.ANTHROPIC_API_KEY === "string" ? data.env.ANTHROPIC_API_KEY.trim() : "",
+      customHeaders: typeof data?.env?.ANTHROPIC_CUSTOM_HEADERS === "string" ? parseCustomHeaders(data.env.ANTHROPIC_CUSTOM_HEADERS) : {},
+    };
     const models = [];
     const seen = new Set();
     const push = (model, label, description = "") => {
@@ -100,9 +334,9 @@ export function parseClaudeSettings(raw) {
       }
     }
     if (defaultModel && !seen.has(defaultModel)) push(defaultModel, defaultModel);
-    return { defaultModel, defaultMode, models };
+    return { defaultModel, defaultMode, models, gateway };
   } catch {
-    return { defaultModel: "", defaultMode: "", models: [] };
+    return { defaultModel: "", defaultMode: "", models: [], gateway: emptyGateway };
   }
 }
 
@@ -538,8 +772,35 @@ export class NewAgentDialog {
         }
         if (!homeDir) return;
         const raw = await readTextFile(joinPath(homeDir, ".claude/settings.json"), { on });
-        this.claudeByMachine[key] = parseClaudeSettings(raw);
+        const info = parseClaudeSettings(raw);
+        this.claudeByMachine[key] = info;
         cx.notify();
+        if (!checking() && hasClaudeGatewayConfig(info.gateway)) {
+          const withTimeout = (promise, ms) => new Promise((resolve, reject) => {
+            let settled = false;
+            let sync = true;
+            cx.timer.after(ms, () => {
+              if (sync || settled) return;
+              settled = true;
+              reject(new Error("gateway request timed out"));
+            });
+            sync = false;
+            Promise.resolve(promise).then(
+              val => { if (!settled) { settled = true; resolve(val); } },
+              err => { if (!settled) { settled = true; reject(err); } },
+            );
+          });
+          const liveRaw = await fetchClaudeGatewayModels(info.gateway, {
+            machine: on,
+            execFn: exec,
+            platform: window()?.platform ?? "",
+            withTimeout,
+          });
+          if (liveRaw) {
+            this.claudeByMachine[key] = mergeClaudeGatewayModels(info, liveRaw);
+            cx.notify();
+          }
+        }
       } catch {}
     });
   }

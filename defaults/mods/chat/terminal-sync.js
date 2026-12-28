@@ -6,7 +6,6 @@ import {
   categorizeToolName,
   computeDiffSummary,
   extractProposedPlan,
-  estimateContextLimit,
   cleanProviderError,
   claudeRetryInfo,
 } from "./providers.js";

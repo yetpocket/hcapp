@@ -1098,6 +1098,154 @@ export default class extends View {
 }
 
 #[gpui::test]
+fn chat_minimap_updates_after_scrolling_without_clicking(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px};
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import Chat from "./mods/chat/main.js";
+import { nextTestCmd, reportScroll } from "test-cmd";
+export default class extends Chat {
+  init(props, cx) {
+    // checking() skips Chat's real polling, discovery, and persistence.
+    super.init(props, cx);
+    const thread = this.activeThread(this.currentContext());
+    thread.messages = Array.from({ length: 12 }, (_, i) => [
+      { id: `user-${i}`, role: "user", text: `Question ${i}`, at: 1700000000000 + i },
+      { id: `assistant-${i}`, role: "assistant", at: 1700000000000 + i,
+        text: Array.from({ length: 10 }, (_, line) => `Response ${i}, paragraph ${line}.`).join("\n\n") },
+    ]).flat();
+    cx.spawn(async () => {
+      for (;;) {
+        await nextTestCmd();
+        // Read native geometry without notifying or rebuilding the Chat snapshot.
+        reportScroll(this.timelineScroll.offset().y,
+          this.timelineScroll.content_size().height,
+          this.timelineScroll.viewport_size().height);
+      }
+    });
+  }
+}
+"#).unwrap();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    values.get_mut("terminals").unwrap()[0]["status"] = json!("done");
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<()>();
+    let geometry = Rc::new(RefCell::new(Vec::<Vec<Value>>::new()));
+    let reported = geometry.clone();
+    let test_cmd = HostModule::new("test-cmd")
+        .async_function("nextTestCmd", move |_| {
+            let rx = cmd_rx.clone();
+            Ok(async move {
+                match rx.recv().await {
+                    Ok(()) => Ok(HostValue::Null),
+                    Err(_) => std::future::pending().await,
+                }
+            })
+        })
+        .function("reportScroll", move |a| {
+            reported.borrow_mut().push((0..3).map(|i| from_host(a.value(i).unwrap())).collect());
+            Ok(HostValue::Null)
+        });
+    herdr_shell::policy::set_default(Policy::new()
+        .with_storage_path(staged.0.join("chat-test-storage.json"))
+        .with_host_module(module(values, calls.clone())).unwrap()
+        .with_host_module(test_cmd).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| {
+        RootedView(runtime.try_load(&staged.0, window, cx).unwrap())
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let view: gpui::Entity<herdr_shell::ScriptView> = window.root(&mut visual).unwrap()
+        .read_with(&visual, |root, cx| root.0.read(cx).content().clone().downcast().unwrap());
+    let settle = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let snapshot = |visual: &VisualTestContext| {
+        view.read_with(visual, |view, _| view.snapshot().unwrap().debug_tree())
+    };
+    let current_mark = |tree: &str| {
+        let lines = tree.lines().collect::<Vec<_>>();
+        let marks = lines.windows(2).filter_map(|pair| {
+            let index = pair[0].split("minimap-mark-").nth(1)?
+                .split('"').next()?.parse::<usize>().ok()?;
+            pair[1].contains(".w[Number(12.0)]").then_some((index, pair[1].to_string()))
+        }).collect::<Vec<_>>();
+        assert_eq!(marks.len(), 1, "expected exactly one current minimap bar:\n{tree}");
+        marks.into_iter().next().unwrap()
+    };
+    let probe = |visual: &mut VisualTestContext| {
+        cmd_tx.try_send(()).unwrap();
+        visual.run_until_parked();
+        let report = geometry.borrow().last().unwrap().clone();
+        (report[0].as_f64().unwrap(), report[1].as_f64().unwrap(), report[2].as_f64().unwrap())
+    };
+
+    settle(&mut visual);
+    let before = snapshot(&visual);
+    let before_mark = current_mark(&before);
+    assert_eq!(before_mark.0, 11, "initially following the newest turn");
+    let (offset_before, content, viewport) = probe(&mut visual);
+    assert!(content > viewport && offset_before > 500.,
+        "fixture must start at the bottom of an overflowing timeline: {offset_before}, {content}, {viewport}");
+
+    // Pointer stays in the message column, never hovering or clicking the minimap.
+    let position = point(px(200.), px(200.));
+    visual.simulate_mouse_move(position, None, Modifiers::default());
+    settle(&mut visual);
+    visual.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(100000.))),
+        ..Default::default()
+    });
+    // Drawing alone must update the bar; do not invalidate the script or notify it here.
+    settle(&mut visual);
+    let after = snapshot(&visual);
+    let (offset_after, _, _) = probe(&mut visual);
+    assert!(offset_after < offset_before - 500.,
+        "native timeline must scroll without the wrapper consuming the wheel: {offset_before} -> {offset_after}");
+    let after_mark = current_mark(&after);
+    assert_ne!(after_mark.0, before_mark.0,
+        "current minimap mark must update after scrolling without a click: {} -> {}",
+        before_mark.0, after_mark.0);
+    assert_eq!(after_mark.0, 0, "scrolling to the top selects the first turn");
+    assert!(!after.contains("chat-minimap-preview"), "must not hover the minimap");
+
+    // A downward wheel move from the top gives a positive script offset. This
+    // also catches a regression to negating offsetY in minimap.js.
+    visual.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-((content - viewport) / 2.) as f32))),
+        ..Default::default()
+    });
+    settle(&mut visual);
+    let middle = snapshot(&visual);
+    let (offset_middle, _, _) = probe(&mut visual);
+    assert!(offset_middle > offset_after + 500.,
+        "native timeline must scroll down: {offset_after} -> {offset_middle}");
+    let middle_mark = current_mark(&middle);
+    assert!(middle_mark.0 > 0 && middle_mark.0 < before_mark.0,
+        "current minimap mark must advance into the conversation, got {}", middle_mark.0);
+    let bar = |tree: &str, index: usize| {
+        tree.lines().collect::<Vec<_>>().windows(2)
+            .find(|pair| pair[0].contains(&format!("\"minimap-mark-{index}\"")))
+            .unwrap()[1].to_string()
+    };
+    assert_ne!(bar(&middle, 0), after_mark.1, "previous current bar must lose its highlight");
+    assert_ne!(middle_mark.1, bar(&after, middle_mark.0), "new current bar must gain its highlight");
+    assert!(!middle.contains("chat-minimap-preview"), "must not hover the minimap");
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+    herdr_shell::policy::set_default(Policy::new());
+}
+
+#[gpui::test]
 fn chat_displays_new_agent_launch_prompt_immediately_while_booting(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

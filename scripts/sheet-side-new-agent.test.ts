@@ -53,6 +53,7 @@ function harness({
   initialShared = {} as Record<string, unknown>,
   initialStorage = {} as Record<string, string>,
   execImpl = async (_cmd: string, _args: string[], _opts?: any) => ({ code: 0, stdout: `${homeDir}\0exact\0${homeDir}\0codes\0`, stderr: "" }),
+  fetchImpl = undefined as ((url: string, opts?: any) => Promise<any>) | undefined,
 } = {}) {
   const calls: unknown[][] = [];
   const closed: unknown[] = [];
@@ -123,6 +124,7 @@ function harness({
       setItem: (k: string, v: string) => storage.set(k, v),
       removeItem: (k: string) => storage.delete(k),
     },
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
   };
   const mod = new Function(
     ...Object.keys(values),
@@ -564,4 +566,49 @@ test("non-Claude/Codex agents launch directly into Terminal view", async () => {
   expect(h.sharedStore.get("work.mode")).toBe("main");
   expect(h.sharedStore.get("chat.preferNextTab")).toBeUndefined();
   expect(h.sharedStore.get("chat.pendingLaunch")).toBeUndefined();
+});
+
+test("new agent dynamically fetches GET /v1/models when Claude settings configure a gateway", async () => {
+  const fetched: { url: string; headers: Record<string, string> }[] = [];
+  const h = harness({
+    claudeSettings: JSON.stringify({
+      model: "cjadk/gemini-4-neon",
+      apiKeyHelper: "cat astergate.key",
+      env: { ANTHROPIC_BASE_URL: "http://10.37.127.89:8080" },
+      modelPicker: {
+        options: [
+          { model: "cjadk/gemini-4-neon", label: "Gemini 4 Neon", description: "AsterGate · cjadk/gemini-4-neon" },
+          { model: "cjadk/old-model", label: "Old Model" },
+        ],
+      },
+    }),
+    execImpl: async (cmd, args) => {
+      if (cmd === "sh" && args[0] === "-c" && args[1] === "cat astergate.key") {
+        return { code: 0, stdout: "gw-key-xyz\n", stderr: "" };
+      }
+      return { code: 0, stdout: "/Users/dev\0exact\0/Users/dev\0codes\0", stderr: "" };
+    },
+    fetchImpl: async (url, opts) => {
+      fetched.push({ url, headers: opts?.headers ?? {} });
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          data: [
+            { id: "cjadk/gemini-4-helium", display_name: "cjadk/gemini-4-helium", owned_by: "astergate" },
+            { id: "cjadk/gemini-4-neon", display_name: "cjadk/gemini-4-neon", owned_by: "astergate" },
+          ],
+        }),
+      };
+    },
+  });
+  await h.settled();
+
+  expect(fetched).toHaveLength(1);
+  expect(fetched[0].url).toBe("http://10.37.127.89:8080/v1/models?limit=1000");
+  expect(fetched[0].headers["x-api-key"]).toBe("gw-key-xyz");
+  expect(h.dialog.modelOptions().map((o: any) => o.model)).toEqual([
+    "cjadk/gemini-4-helium",
+    "cjadk/gemini-4-neon",
+  ]);
+  expect(h.dialog.modelOptions()[1].label).toBe("Gemini 4 Neon");
 });

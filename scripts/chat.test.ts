@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 const providersSrc = (await readFile(new URL("../defaults/mods/chat/providers.js", import.meta.url), "utf8"))
   .replace(/^export /gm, "");
 const providers = new Function(
-  `${providersSrc}\nreturn { isImagePath, categorizeToolName, computeDiffSummary, extractProposedPlan, estimateContextLimit, cleanProviderError, claudeRetryInfo, formatRetryStatus, createTurnState, applyStreamLine, applyCodexAppServerNotification, usageContextTokens, extractClaudeModelContextWindow };`,
+  `${providersSrc}\nreturn { isImagePath, categorizeToolName, computeDiffSummary, extractProposedPlan, estimateContextLimit, cleanProviderError, claudeRetryInfo, formatRetryStatus, parseClaudeSettings, buildGatewayModelsUrl, hasClaudeGatewayConfig, parseGatewayModels, fetchClaudeGatewayModels, buildCatalog };`,
 )() as any;
 
 const commandsSrc = (await readFile(new URL("../defaults/mods/chat/commands.js", import.meta.url), "utf8"))
@@ -33,6 +33,51 @@ test("chat mod files avoid browser-only globals missing from QuickJS", async () 
     const src = await readFile(new URL(`../defaults/mods/chat/${file}`, import.meta.url), "utf8");
     expect(src, file).not.toMatch(/\bTextEncoder\b|\bTextDecoder\b|\bbtoa\b|\batob\b|\bstructuredClone\b/);
   }
+});
+
+test("Chat keeps only native hc execution while retaining voice streams", async () => {
+  const main = await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8");
+  expect(main).not.toContain("activeStreams");
+  for (const oldEntry of ["buildTurnInvocation", "createTurnState", "applyStreamLine", "applyCodexAppServerNotification", "finalizeTurnState"]) {
+    expect(providersSrc).not.toContain(oldEntry);
+  }
+  expect(main).toContain('hc(["send", "--force", terminalId, toSend])');
+  expect(main).toContain('run("space.new", {');
+  expect(main).toContain("this.voiceStreamId");
+  expect(main).toContain("this.ttsStreamId");
+  expect(main).toContain("streamStart(inv.command");
+});
+
+test("timeline drag notifies only after the scrollbar changes the reader's position", async () => {
+  const main = await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8");
+  const body = main.match(/  notifyTimelineDrag\(e, cx\) \{([\s\S]*?)\n  \}/)?.[1];
+  expect(body).toBeDefined();
+  const notifyDrag = new Function("e", "cx", body!);
+  let offset = 100;
+  let notifications = 0;
+  const chat = {
+    timeline: { following: false, lastOffset: 100 },
+    timelineScroll: {
+      offset: () => ({ y: offset }),
+      content_size: () => ({ height: 1000 }),
+      viewport_size: () => ({ height: 400 }),
+    },
+  };
+  const cx = { notify: () => notifications++ };
+  notifyDrag.call(chat, {}, cx);
+  notifyDrag.call(chat, { pressed_button: "left" }, cx);
+  expect(notifications).toBe(0);
+  offset = 200;
+  notifyDrag.call(chat, {}, cx);
+  expect(notifications).toBe(0);
+  notifyDrag.call(chat, { pressed_button: "left" }, cx);
+  expect(notifications).toBe(1);
+  chat.timeline = { following: true, lastOffset: null as any };
+  notifyDrag.call(chat, { pressed_button: "left" }, cx);
+  expect(notifications).toBe(2);
+  offset = 600;
+  notifyDrag.call(chat, { pressed_button: "left" }, cx);
+  expect(notifications).toBe(2);
 });
 
 test("Claude native transcript ignores subagent sidechains, preserves CLAUDE_CODE_MAX_CONTEXT_TOKENS, and tracks API retries", () => {
@@ -277,4 +322,118 @@ test("multi-line Bash tool commands collapse to a single-line summary detail wit
   expect(work.command).toBe(cmd);
 });
 
+test("parseClaudeSettings extracts gateway config and buildCatalog prefers live /v1/models", () => {
+  const settingsRaw = JSON.stringify({
+    model: "cjadk/deepseek-v4.1-flash-1214",
+    apiKeyHelper: 'cat "$HOME/.config/claude/astergate.key"',
+    env: {
+      ANTHROPIC_BASE_URL: "http://10.37.127.89:8080/",
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "936000",
+      ANTHROPIC_CUSTOM_HEADERS: "X-Custom: ok\nHost: evil.example\nContent-Length: 99",
+    },
+    modelPicker: {
+      replaceBuiltInOptions: true,
+      options: [
+        { model: "cjadk/gemini-4-neon", label: "Neon Custom", description: "AsterGate · cjadk/gemini-4-neon" },
+        { model: "cjadk/stale-removed-model", label: "Stale Model", description: "Removed" },
+      ],
+    },
+  });
+  const parsed = providers.parseClaudeSettings(settingsRaw);
+  expect(parsed.gateway).toEqual({
+    baseUrl: "http://10.37.127.89:8080",
+    apiKeyHelper: 'cat "$HOME/.config/claude/astergate.key"',
+    authToken: "",
+    apiKey: "",
+    customHeaders: { "X-Custom": "ok" },
+  });
+  expect(providers.buildGatewayModelsUrl("http://10.37.127.89:8080/")).toBe("http://10.37.127.89:8080/v1/models?limit=1000");
+  expect(providers.buildGatewayModelsUrl("https://proxy.example.com/v1/")).toBe("https://proxy.example.com/v1/models?limit=1000");
+  expect(providers.buildGatewayModelsUrl("file:///etc/passwd")).toBe("");
 
+  const gatewayRaw = JSON.stringify({
+    data: [
+      { id: "cjadk/gemini-4-helium", display_name: "cjadk/gemini-4-helium", owned_by: "astergate", max_input_tokens: 200000 },
+      { id: "cjadk/gemini-4-neon", display_name: "cjadk/gemini-4-neon", owned_by: "astergate", max_input_tokens: 200000 },
+      { id: "traex/GPT-6.2-Astra[1m]", display_name: "traex/GPT-6.2-Astra[1m]", owned_by: "astergate", max_input_tokens: 200000 },
+    ],
+  });
+  const catalog = providers.buildCatalog({
+    claudeSettingsRaw: settingsRaw,
+    claudeGatewayModelsRaw: gatewayRaw,
+  });
+  const claude = catalog.providers.find((p: any) => p.id === "claude");
+  expect(claude.models.map((m: any) => m.id)).toEqual([
+    "cjadk/gemini-4-helium",
+    "cjadk/gemini-4-neon",
+    "traex/GPT-6.2-Astra[1m]",
+  ]);
+  // Enriched label/description from settings.json preserved for matching ID; generic 200K max_input_tokens does NOT clobber 936K provider maxContextTokens.
+  expect(claude.models[1].label).toBe("Neon Custom");
+  expect(claude.models[1].description).toBe("AsterGate · cjadk/gemini-4-neon");
+  expect(claude.models[1].contextWindow).toBeUndefined();
+  expect(claude.models[2].contextWindow).toBe(1_000_000);
+  expect(claude.maxContextTokens).toBe(936000);
+
+  // When gateway fetch fails / returns null, cleanly falls back to settings.json list.
+  const fallbackCatalog = providers.buildCatalog({
+    claudeSettingsRaw: settingsRaw,
+    claudeGatewayModelsRaw: null,
+  });
+  expect(fallbackCatalog.providers.find((p: any) => p.id === "claude").models.map((m: any) => m.id)).toContain("cjadk/stale-removed-model");
+});
+
+test("fetchClaudeGatewayModels queries local fetch with apiKeyHelper and remote machines via single sh exec", async () => {
+  // No gateway config -> no exec or fetch calls.
+  let called = false;
+  expect(await providers.fetchClaudeGatewayModels(
+    { baseUrl: "", apiKeyHelper: "", authToken: "", apiKey: "", customHeaders: {} },
+    { execFn: async () => { called = true; return { code: 0, stdout: "", stderr: "" }; }, fetchFn: async () => { called = true; return null; } },
+  )).toBeNull();
+  expect(called).toBe(false);
+
+  // Local custom gateway with apiKeyHelper.
+  const fetchCalls: any[] = [];
+  const localBody = JSON.stringify({ data: [{ id: "cjadk/gemini-4-helium" }] });
+  const localRaw = await providers.fetchClaudeGatewayModels(
+    { baseUrl: "http://10.37.127.89:8080", apiKeyHelper: "cat key", authToken: "", apiKey: "", customHeaders: { "X-Env": "dev" } },
+    {
+      execFn: async (cmd: string, args: string[]) => {
+        expect(cmd).toBe("sh");
+        expect(args).toEqual(["-c", "cat key"]);
+        return { code: 0, stdout: "secret-key-123\n", stderr: "" };
+      },
+      fetchFn: async (url: string, opts: any) => {
+        fetchCalls.push({ url, opts });
+        return { ok: true, text: async () => localBody };
+      },
+    },
+  );
+  expect(localRaw).toBe(localBody);
+  expect(fetchCalls).toHaveLength(1);
+  expect(fetchCalls[0].url).toBe("http://10.37.127.89:8080/v1/models?limit=1000");
+  expect(fetchCalls[0].opts.headers["x-api-key"]).toBe("secret-key-123");
+  expect(fetchCalls[0].opts.headers.Authorization).toBe("Bearer secret-key-123");
+  expect(fetchCalls[0].opts.headers["anthropic-version"]).toBe("2023-06-01");
+  expect(fetchCalls[0].opts.headers["X-Env"]).toBe("dev");
+
+  // Remote machine runs via sh -lc on the remote host.
+  const execCalls: any[] = [];
+  const remoteRaw = await providers.fetchClaudeGatewayModels(
+    { baseUrl: "", apiKeyHelper: "echo remote-key", authToken: "", apiKey: "", customHeaders: {} },
+    {
+      machine: "devbox",
+      execFn: async (cmd: string, args: string[], opts: any) => {
+        execCalls.push({ cmd, args, opts });
+        return { code: 0, stdout: localBody, stderr: "" };
+      },
+    },
+  );
+  expect(remoteRaw).toBe(localBody);
+  expect(execCalls).toHaveLength(1);
+  expect(execCalls[0].cmd).toBe("sh");
+  expect(execCalls[0].args[0]).toBe("-lc");
+  expect(execCalls[0].args[2]).toBe("herdr-gw");
+  expect(execCalls[0].args[4]).toBe("echo remote-key");
+  expect(execCalls[0].opts).toEqual({ on: "devbox", timeout: 6000 });
+});

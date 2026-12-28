@@ -192,9 +192,13 @@ machines, plus the system picker locally), and the sidebar's New Agent button
 opens the New Agent dialog (first message, engine/model/effort, recent setups,
 computer switcher, directory breadcrumbs/browser/recent folders, permission mode
 and optional worktree). When the model list overflows, scrolling over it
-moves only that list. Clicking the Spaces or Agents heading collapses that
-section independently to its header (so the other takes the remaining sidebar,
-or both stay collapsed).
+moves only that list. Chat and New Agent discover gateway models with
+`GET /v1/models?limit=1000` using the selected machine's Claude gateway settings
+and credentials; remote requests run on that machine. If discovery fails, the
+pickers retain their configured model list. Opening Chat's model picker refreshes
+its catalog. Clicking the Spaces or Agents heading collapses that section
+independently to its header (so the other takes the remaining sidebar, or both
+stay collapsed).
 New Agent launches the native interactive Claude Code or Codex TUI inside an `hc` terminal tab (`tab.new` / `space.new` with the chosen engine, model, effort, permission mode and optional first message), opens Claude/Codex tabs in Chat view by default (`work.tabModes`, switching `work-mode` to `chat`; users can switch to Terminal view anytime from the top-right toggle), and opens other agents directly in Terminal view. Because every Chat agent runs as a genuine native TUI process in `hc`, `hc ls`, `hc attach`, Persona, Agents sidebar, Spaces working tabs, Tab bar, Picker, Needs you, Pin/Unpin, sub-agents and restarts all work natively with zero duplicate rows.
 External terminal agents found outside Herdr appear under `终端 Agent`; clicking
 an external row previews its read-only conversation in `external-preview`, and
@@ -266,7 +270,9 @@ sends/steers, Esc cancels/stops). Model/effort/permission pickers, `@` files,
 `$` skills, `#` git refs, `/` commands, attachments, find, minimap, fork/retry,
 plan saving, voice and artifact export all work on top of the native `hc` TUI
 session, so switching to Terminal or attaching from Persona / another Herdr
-client shows the exact same interactive Claude/Codex TUI.
+client shows the exact same interactive Claude/Codex TUI. The right-side timeline
+minimap updates its current-turn highlight as the conversation scrolls; click a
+mark to jump to that turn.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows

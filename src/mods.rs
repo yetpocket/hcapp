@@ -1418,7 +1418,6 @@ fn stream_start(
         StreamEntry { rx, stop: stop.clone(), pid: pid_slot.clone() },
     );
 
-    let id_for_thread = id.clone();
     std::thread::spawn(move || {
         use std::io::Write;
         let wrap_shell = |cmd: String, a: Vec<String>| -> (String, Vec<String>) {
@@ -1554,7 +1553,6 @@ fn stream_start(
         if !stop.load(Ordering::Relaxed) {
             let _ = tx.send_blocking(StreamEvent::Exit(code));
         }
-        let _ = id_for_thread;
     });
 
     id

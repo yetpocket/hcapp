@@ -12,6 +12,8 @@ import {
   createTranscriptState,
   appendClaudeTranscriptLines,
   appendCodexTranscriptLines,
+  SESSION_POLL_SCRIPT,
+  SESSION_PAGE_SCRIPT,
 } from "../defaults/mods/chat/terminal-sync.js";
 import {
   classifyProviderError,
@@ -523,7 +525,10 @@ test("timeline minimap derives turn pairs, groups long threads, computes fisheye
   expect(estimateCurrentMinimapIndex(items, messages.length, { following: true })).toBe(2);
   expect(estimateCurrentMinimapIndex(items, messages.length, { following: false, pinnedIndex: 1 })).toBe(1);
   expect(estimateCurrentMinimapIndex(items, messages.length, { following: false, offsetY: 0, contentHeight: 1000, viewportHeight: 400 })).toBe(0);
-  expect(estimateCurrentMinimapIndex(items, messages.length, { following: false, offsetY: -300, contentHeight: 1000, viewportHeight: 400 })).toBe(1);
+  expect(estimateCurrentMinimapIndex(items, messages.length, { following: false, offsetY: 300, contentHeight: 1000, viewportHeight: 400 })).toBe(1);
+  expect(estimateCurrentMinimapIndex(items, messages.length, { following: false, offsetY: 600, contentHeight: 1000, viewportHeight: 400 })).toBe(2);
+  expect(estimateCurrentMinimapIndex(items, messages.length, { following: false, offsetY: 1000, contentHeight: 1000, viewportHeight: 400 })).toBe(2);
+  expect(estimateCurrentMinimapIndex(items, messages.length, { following: false, offsetY: -10, contentHeight: 1000, viewportHeight: 400 })).toBe(0);
 
   // Vertical preview offset clamping
   expect(minimapPreviewOffsetPx(0, 5)).toBe(-16);
@@ -680,4 +685,120 @@ test("stale transcript pending prompts require a live blocked screen", () => {
     pendingQuestion: { toolUseId: "q-1", questions: [{ question: "Which?", options: [{ label: "A" }] }] },
   };
   expect(mergeTerminalPrompt(null, state, { status: "idle" }, "")).toBeNull();
+});
+
+test("does not false-positive on normal Claude Code working or idle TUI screens", () => {
+  // Exact regression: active Claude Code turn with echoed `❯ <user prompt>`, indented
+  // `Thought for 6s...`, hook notices, tool call, composer box, and `▸▸ ... (shift+tab to cycle) · esc to interrupt`.
+  const workingClaudeScreen = [
+    "  ▐▛███▜▌   Claude Code v2.1.337",
+    " ▝▜█████▛▘  cjadk/gemini 4 neon · API Usage Billing",
+    "   ▘▘ ▝▝    ~/codes/hcapp",
+    "",
+    "❯ 右侧的Files点击文件后和Changes一样，在中间展开，而不是在file的右侧边栏打开",
+    "",
+    "  Thought for 6s, listed 1 directory",
+    "",
+    ':: persona: its classic.PreToolUse hook was skipped. "cc-plugin-sec-default" runs first and sent the event on past it.',
+    "",
+    ':: persona: its classic.PostToolUse hook was skipped. "cc-plugin-sec-default" runs first and sent the event on past it.',
+    "",
+    "• Reading defaults/layouts/win98.json",
+    "  └ defaults/layouts/win98.json",
+    "",
+    "+ Actualizing... (running PostToolUse hook · 1m 30s · ↓ 4.2k tokens)",
+    "  └ Tip: Use /btw to ask a side question without interrupting Claude",
+    "",
+    "────────────────────────────────────────────",
+    "❯ ",
+    "────────────────────────────────────────────",
+    "▸▸ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 1 agent",
+  ].join("\n");
+  expect(parseTerminalScreenPrompt(workingClaudeScreen, { isBlocked: false, provider: "claude" })).toBeNull();
+  expect(parseTerminalScreenPrompt(workingClaudeScreen, { isBlocked: true, provider: "claude" })).toBeNull();
+
+  // Idle Claude Code composer with a question + numbered list in the conversation above it
+  const idleWithListScreen = [
+    "Would you like me to proceed?",
+    "1. Yes, update the layout",
+    "2. No, keep the sidebar",
+    "",
+    "────────────────────────────────────────────",
+    "❯ ",
+    "────────────────────────────────────────────",
+    "▸▸ bypass permissions on (shift+tab to cycle)",
+  ].join("\n");
+  expect(parseTerminalScreenPrompt(idleWithListScreen, { isBlocked: false, provider: "claude" })).toBeNull();
+
+  // Idle Claude Code composer with multi-line draft text inside dividers
+  const idleWithDraftScreen = [
+    "❯ Previous user prompt",
+    "  Thought for 4s",
+    "────────────────────────────────────────────",
+    "❯ first line of draft",
+    "  second line of draft",
+    "────────────────────────────────────────────",
+    "▸▸ bypass permissions on (shift+tab to cycle)",
+  ].join("\n");
+  expect(parseTerminalScreenPrompt(idleWithDraftScreen, { isBlocked: false, provider: "claude" })).toBeNull();
+
+  // Partial capture right after sending a prompt (no composer rendered yet)
+  const midTurnPartialScreen = [
+    "  ▐▛███▜▌   Claude Code v2.1.337",
+    "   ▘▘ ▝▝    ~/codes/hcapp",
+    "",
+    "❯ 右侧的Files点击文件后和Changes一样，在中间展开，而不是在file的右侧边栏打开",
+    "",
+    "  Thought for 6s, listed 1 directory",
+  ].join("\n");
+  expect(parseTerminalScreenPrompt(midTurnPartialScreen, { isBlocked: false, provider: "claude" })).toBeNull();
+
+  // Even without a blank line, an echoed user message + indented non-menu line without a question/footer is not a menu
+  const noBlankLineEcho = [
+    "~/codes/hcapp",
+    "❯ Inspect the files panel",
+    "  Checking layout files now",
+  ].join("\n");
+  expect(parseTerminalScreenPrompt(noBlankLineEcho, { isBlocked: false, provider: "claude" })).toBeNull();
+});
+
+test("parses Claude Code away_summary recap into system recap message and hides /config hint", () => {
+  const claude = createTranscriptState("claude");
+  appendClaudeTranscriptLines(claude, [
+    JSON.stringify({
+      uuid: "u1",
+      type: "user",
+      timestamp: "2026-12-25T08:40:00Z",
+      message: { role: "user", content: "Fix the false-positive prompt" },
+    }),
+    JSON.stringify({
+      uuid: "a1",
+      type: "assistant",
+      timestamp: "2026-12-25T08:41:00Z",
+      message: { role: "assistant", model: "claude-opus-4-6", content: [{ type: "text", text: "Fixed and installed." }] },
+    }),
+    JSON.stringify({
+      uuid: "r1",
+      type: "system",
+      subtype: "away_summary",
+      timestamp: "2026-12-25T08:44:39Z",
+      content: "已修复 Chat 模式误显示 Choose an option 卡片的问题，测试已全部通过并重新安装了 /Applications/Herdr.app。 (turn off recaps in /config)",
+    }),
+  ].join("\n") + "\n");
+
+  expect(claude.messages).toHaveLength(3);
+  expect(claude.messages[2]).toMatchObject({
+    id: "r1",
+    role: "system",
+    kind: "recap",
+    title: "Recap",
+    text: "已修复 Chat 模式误显示 Choose an option 卡片的问题，测试已全部通过并重新安装了 /Applications/Herdr.app。",
+  });
+  expect(claude.messages[2].text).not.toContain("/config");
+  expect(findTimelineMatches(claude.messages, "Choose an option")).toEqual([
+    { messageIndex: 2, messageId: "r1", inWorkLog: false, inPlan: false },
+  ]);
+  expect(deriveMinimapItems(claude.messages)).toHaveLength(1);
+  expect(SESSION_POLL_SCRIPT).toContain('"away_summary"');
+  expect(SESSION_PAGE_SCRIPT).toContain('"away_summary"');
 });
