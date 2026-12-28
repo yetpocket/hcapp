@@ -1351,17 +1351,22 @@ function candidateStartIndex(messages, pending) {
   return -1;
 }
 
-// Filters out optimistic prompts that have already appeared in the synced transcript.
+// Matches optimistic prompts against the synced transcript.
 // Each transcript user message can satisfy at most one pending prompt, and only
 // messages recorded after the prompt's baseline (`baseLastMsgId` / `baseMsgCount`)
 // are eligible — so repeating a short message ("ok") never falsely matches an older turn.
-export function reconcilePendingPrompts(pendingPrompts, transcriptMessages) {
-  if (!Array.isArray(pendingPrompts) || !pendingPrompts.length) return [];
+export function reconcilePendingPromptsDetailed(pendingPrompts, transcriptMessages) {
+  if (!Array.isArray(pendingPrompts) || !pendingPrompts.length) {
+    return { remaining: [], matched: [] };
+  }
   const messages = Array.isArray(transcriptMessages) ? transcriptMessages : [];
-  if (!messages.length) return pendingPrompts.slice();
+  if (!messages.length) {
+    return { remaining: pendingPrompts.slice(), matched: [] };
+  }
 
   const consumed = new Set();
   const remaining = [];
+  const matched = [];
   for (const p of pendingPrompts) {
     if (!p) continue;
     const pText = normPromptText(p.text);
@@ -1381,11 +1386,26 @@ export function reconcilePendingPrompts(pendingPrompts, transcriptMessages) {
     }
     if (matchedIdx >= 0) {
       consumed.add(matchedIdx);
+      matched.push({ pending: p, message: messages[matchedIdx], index: matchedIdx });
     } else {
       remaining.push(p);
     }
   }
-  return remaining;
+  return { remaining, matched };
+}
+
+export function reconcilePendingPrompts(pendingPrompts, transcriptMessages) {
+  return reconcilePendingPromptsDetailed(pendingPrompts, transcriptMessages).remaining;
+}
+
+export function hasAssistantReplyAfter(transcriptMessages, userMsgId) {
+  if (!userMsgId || !Array.isArray(transcriptMessages) || !transcriptMessages.length) return false;
+  const idx = transcriptMessages.findIndex(m => m && m.id === userMsgId);
+  if (idx < 0) return false;
+  for (let i = idx + 1; i < transcriptMessages.length; i++) {
+    if (transcriptMessages[i]?.role === "assistant") return true;
+  }
+  return false;
 }
 
 // Tracks status transitions for optimistic prompts after they were submitted.

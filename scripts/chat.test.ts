@@ -17,7 +17,7 @@ const syncSrc = (await readFile(new URL("../defaults/mods/chat/terminal-sync.js"
   .replace(/^export /gm, "");
 const sync = new Function(
   "isImagePath", "categorizeToolName", "computeDiffSummary", "extractProposedPlan", "estimateContextLimit", "cleanProviderError", "claudeRetryInfo",
-  `${syncSrc}\nreturn { createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines, buildInteractiveLaunchCommand, reconcilePendingPrompts, observePendingPromptsStatus, pruneSettledPendingPrompts };`,
+  `${syncSrc}\nreturn { createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines, buildInteractiveLaunchCommand, reconcilePendingPrompts, reconcilePendingPromptsDetailed, hasAssistantReplyAfter, observePendingPromptsStatus, pruneSettledPendingPrompts };`,
 )(
   providers.isImagePath,
   providers.categorizeToolName,
@@ -204,4 +204,35 @@ test("optimistic pending prompt sent while working survives brief gap before ste
   // If still not working 2.5s after send and transcript never got it (e.g. TUI command), prune it.
   expect(sync.pruneSettledPendingPrompts(pending, { status: "done", turn: 5 }, t0 + 2500, { allowSettled: true })).toHaveLength(0);
 });
+
+test("reconcilePendingPromptsDetailed and hasAssistantReplyAfter detect user-only JSONL flush before assistant starts", () => {
+  const t0 = 1_700_000_000_000;
+  const p = {
+    id: "p-1",
+    text: "帮我看一下",
+    formattedText: "帮我看一下",
+    at: t0,
+    baseMsgCount: 2,
+    baseLastMsgId: "ta-2",
+  };
+  const userOnlyTranscript = [
+    { id: "tu-1", role: "user", text: "hi", at: t0 - 5000 },
+    { id: "ta-2", role: "assistant", text: "hello", at: t0 - 4000 },
+    { id: "tu-3", role: "user", text: "帮我看一下", at: t0 + 200 },
+    { id: "sys-4", role: "system", text: "retrying", at: t0 + 250 },
+  ];
+
+  const { remaining, matched } = sync.reconcilePendingPromptsDetailed([p], userOnlyTranscript);
+  expect(remaining).toEqual([]);
+  expect(matched).toHaveLength(1);
+  expect(matched[0].message.id).toBe("tu-3");
+  expect(sync.hasAssistantReplyAfter(userOnlyTranscript, "tu-3")).toBe(false);
+
+  const withReply = [
+    ...userOnlyTranscript,
+    { id: "ta-5", role: "assistant", text: "", work: [{ id: "t1", kind: "thinking", status: "running" }], at: t0 + 1200 },
+  ];
+  expect(sync.hasAssistantReplyAfter(withReply, "tu-3")).toBe(true);
+});
+
 

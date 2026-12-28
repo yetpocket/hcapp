@@ -21,7 +21,8 @@ import {
   buildInteractiveLaunchCommand, createTranscriptState,
   appendClaudeTranscriptLines, appendCodexTranscriptLines,
   prependTranscriptLines, formatByteSize, SESSION_POLL_SCRIPT, SESSION_PAGE_SCRIPT,
-  reconcilePendingPrompts, observePendingPromptsStatus, pruneSettledPendingPrompts,
+  reconcilePendingPrompts, reconcilePendingPromptsDetailed, hasAssistantReplyAfter,
+  observePendingPromptsStatus, pruneSettledPendingPrompts,
 } from "./terminal-sync.js";
 import {
   rowsToPlainText, parseTerminalScreenPrompt, extractTerminalScreenError,
@@ -599,6 +600,7 @@ export default class Chat extends View {
         activePrompt: null,
         screenError: null,
         pendingPrompts: [],
+        awaitingReply: null,
         repoll: false,
         lastPollAt: 0,
       };
@@ -628,6 +630,7 @@ export default class Chat extends View {
     sync.transcript = null;
     sync.sawSession ||= Boolean(provider);
     sync.screenPreview = "";
+    sync.awaitingReply = null;
     // An optimistic prompt belongs to the session it was sent to. A prompt
     // that launched an agent has no session yet; keep it for the first poll.
     if (sync.pendingPrompts?.length) {
@@ -640,6 +643,8 @@ export default class Chat extends View {
       }
       sync.pendingPrompts = kept;
       if (!kept.length) this.setWorkingHint(ctx.terminalId, false);
+    } else {
+      this.setWorkingHint(ctx.terminalId, false);
     }
 
     const thread = this.findThread(ctx);
@@ -661,7 +666,7 @@ export default class Chat extends View {
     const status = termInfo?.status;
     if (status === "blocked" || status === "error") return false;
     if (sync?.activePrompt) return false;
-    if (sync?.pendingPrompts?.length) return true;
+    if (sync?.pendingPrompts?.length || sync?.awaitingReply) return true;
     return status === "working";
   }
 
@@ -941,49 +946,76 @@ export default class Chat extends View {
     if (!sync) return thread.messages;
 
     const busy = termInfo?.status === "working";
+    const blocked = termInfo?.status === "blocked" || termInfo?.status === "error" || Boolean(sync.activePrompt);
+    const activeTurn = busy || (!blocked && Boolean(sync.pendingPrompts?.length || sync.awaitingReply));
+    let lastDialogueIdx = -1;
+    if (sync.transcript?.messages) {
+      for (let i = sync.transcript.messages.length - 1; i >= 0; i--) {
+        const role = sync.transcript.messages[i]?.role;
+        if (role === "user" || role === "assistant") {
+          lastDialogueIdx = i;
+          break;
+        }
+      }
+    }
     let base = sync.transcript
-      ? sync.transcript.messages.map((m, idx, arr) => {
-          const isLastAssistant = idx === arr.length - 1 && m.role === "assistant";
+      ? sync.transcript.messages.map((m, idx) => {
+          const isLastAssistant = idx === lastDialogueIdx && m.role === "assistant";
           const work = Array.isArray(m.work)
             ? m.work.map(w => ({
                 ...w,
-                status: (!busy && w.status === "running") ? "done" : w.status,
+                status: (!activeTurn && w.status === "running") ? "done" : w.status,
               }))
             : [];
           return {
             ...m,
             work,
-            streaming: isLastAssistant && busy,
+            streaming: isLastAssistant && activeTurn,
           };
         })
       : sync.sawSession ? [] : thread.messages;
 
-    if (sync.pendingPrompts?.length) {
-      const unmatched = reconcilePendingPrompts(sync.pendingPrompts, base);
-      if (unmatched.length) {
-        const last = unmatched[unmatched.length - 1];
-        base = [
-          ...base,
-          ...unmatched.map(p => ({
-            id: p.id,
-            role: "user",
-            text: p.text,
-            attachments: p.attachments ?? [],
-            at: p.at,
-          })),
-          {
-            id: `${last.id}-wait`,
-            role: "assistant",
-            text: "",
-            work: [],
-            error: null,
-            streaming: true,
-            provider: sync.provider || thread.provider,
-            model: sync.provider ? (sync.transcript?.model || "") : thread.model,
-            at: last.at,
-            durationMs: 0,
-          },
-        ];
+    const makeWaitMessage = (idPrefix, at) => ({
+      id: `${idPrefix}-wait`,
+      role: "assistant",
+      text: "",
+      work: [],
+      error: null,
+      streaming: true,
+      provider: sync.provider || thread.provider,
+      model: sync.provider ? (sync.transcript?.model || "") : thread.model,
+      at: at ?? Date.now(),
+      durationMs: 0,
+    });
+
+    const unmatched = sync.pendingPrompts?.length
+      ? reconcilePendingPrompts(sync.pendingPrompts, base)
+      : [];
+    if (unmatched.length) {
+      const last = unmatched[unmatched.length - 1];
+      base = [
+        ...base,
+        ...unmatched.map(p => ({
+          id: p.id,
+          role: "user",
+          text: p.text,
+          attachments: p.attachments ?? [],
+          at: p.at,
+        })),
+        makeWaitMessage(last.id, last.at),
+      ];
+    } else if (activeTurn) {
+      // User message has already flushed into JSONL, but the first assistant
+      // chunk has not arrived yet: keep the Thinking… row visible seamlessly.
+      let lastDialogue = null;
+      for (let i = base.length - 1; i >= 0; i--) {
+        if (base[i]?.role === "user" || base[i]?.role === "assistant") {
+          lastDialogue = base[i];
+          break;
+        }
+      }
+      if (lastDialogue?.role === "user") {
+        base = [...base, makeWaitMessage(lastDialogue.id, lastDialogue.at)];
       }
     }
 
@@ -1103,10 +1135,23 @@ export default class Chat extends View {
           }
 
           if (sync.pendingPrompts?.length && sync.transcript.messages.length > 0) {
-            const remaining = reconcilePendingPrompts(sync.pendingPrompts, sync.transcript.messages);
-            if (remaining.length !== sync.pendingPrompts.length) {
+            const { remaining, matched } = reconcilePendingPromptsDetailed(sync.pendingPrompts, sync.transcript.messages);
+            if (matched.length) {
               sync.pendingPrompts = remaining;
-              if (!remaining.length) this.setWorkingHint(ctx.terminalId, false);
+              const latestMatch = matched[matched.length - 1];
+              const latestInfo = this.getTerminalInfo(terminalId) ?? termInfo;
+              const hasReply = hasAssistantReplyAfter(sync.transcript.messages, latestMatch.message.id);
+              if (!hasReply || latestInfo?.status !== "working") {
+                sync.awaitingReply = {
+                  userMsgId: latestMatch.message.id,
+                  at: latestMatch.pending.at,
+                  sentAt: latestMatch.pending.sentAt ?? Date.now(),
+                  sentStatus: latestMatch.pending.sentStatus,
+                  sentTurn: latestMatch.pending.sentTurn,
+                  sawCoreWorking: Boolean(latestMatch.pending.sawCoreWorking),
+                  sawNonWorkingAfterSend: Boolean(latestMatch.pending.sawNonWorkingAfterSend),
+                };
+              }
               changed = true;
             }
           }
@@ -1192,16 +1237,32 @@ export default class Chat extends View {
           changed = true;
         }
 
-        if (sync.pendingPrompts?.length) {
+        const tracking = [
+          ...(sync.pendingPrompts ?? []),
+          ...(sync.awaitingReply ? [sync.awaitingReply] : []),
+        ];
+        if (tracking.length) {
           const latestTermInfo = this.getTerminalInfo(terminalId) ?? termInfo;
-          if (observePendingPromptsStatus(sync.pendingPrompts, latestTermInfo)) {
-            this.setWorkingHint(ctx.terminalId, false);
+          const coreWorking = observePendingPromptsStatus(tracking, latestTermInfo);
+          if (coreWorking) this.setWorkingHint(ctx.terminalId, false);
+          if (sync.pendingPrompts?.length) {
+            const kept = pruneSettledPendingPrompts(sync.pendingPrompts, latestTermInfo, Date.now(), { allowSettled: loaded });
+            if (kept.length !== sync.pendingPrompts.length) {
+              sync.pendingPrompts = kept;
+              changed = true;
+            }
           }
-          const kept = pruneSettledPendingPrompts(sync.pendingPrompts, latestTermInfo, Date.now(), { allowSettled: loaded });
-          if (kept.length !== sync.pendingPrompts.length) {
-            sync.pendingPrompts = kept;
-            if (!kept.length) this.setWorkingHint(ctx.terminalId, false);
-            changed = true;
+          if (sync.awaitingReply) {
+            const hasReply = hasAssistantReplyAfter(sync.transcript?.messages, sync.awaitingReply.userMsgId);
+            const blockedNow = latestTermInfo?.status === "blocked" || latestTermInfo?.status === "error" || Boolean(sync.activePrompt);
+            const keptAwait = pruneSettledPendingPrompts([sync.awaitingReply], latestTermInfo, Date.now(), { allowSettled: loaded });
+            if ((hasReply && coreWorking) || blockedNow || !keptAwait.length) {
+              sync.awaitingReply = null;
+              changed = true;
+            }
+          }
+          if (!sync.pendingPrompts?.length && !sync.awaitingReply) {
+            this.setWorkingHint(ctx.terminalId, false);
           }
         }
 
@@ -2209,6 +2270,7 @@ export default class Chat extends View {
         const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
         if (sync) {
           sync.pendingPrompts = [];
+          sync.awaitingReply = null;
           sync.filePath = "";
           sync.byteOffset = 0;
           sync.transcript = null;
@@ -2421,11 +2483,12 @@ export default class Chat extends View {
     if (terminalId && activeId === threadId) {
       const sync = this.termSync.get(terminalId);
       const termInfo = this.getTerminalInfo(terminalId);
-      const hasInFlight = Boolean(sync?.pendingPrompts?.length || (sync?.inFlightSends ?? 0) > 0);
+      const hasInFlight = Boolean(sync?.pendingPrompts?.length || sync?.awaitingReply || (sync?.inFlightSends ?? 0) > 0);
       if (hasInFlight || termInfo?.status === "working") {
         if (sync) {
           sync.stopEpoch = (sync.stopEpoch ?? 0) + 1;
           sync.pendingPrompts = [];
+          sync.awaitingReply = null;
           sync.inFlightSends = 0;
           this.setWorkingHint(terminalId, false);
         }
@@ -2594,9 +2657,10 @@ export default class Chat extends View {
       };
       const dropPending = () => {
         sync.pendingPrompts = (sync.pendingPrompts ?? []).filter(p => p !== pending);
-        if (!sync.pendingPrompts.length) this.setWorkingHint(terminalId, false);
+        if (!sync.pendingPrompts.length && !sync.awaitingReply) this.setWorkingHint(terminalId, false);
       };
       if (!Array.isArray(sync.pendingPrompts)) sync.pendingPrompts = [];
+      sync.awaitingReply = null;
       sync.pendingPrompts.push(pending);
       sync.inFlightSends = (sync.inFlightSends ?? 0) + 1;
       this.setWorkingHint(terminalId, true);
@@ -3847,7 +3911,7 @@ export default class Chat extends View {
     if (word === "blocked" || word === "error" || activePrompt) {
       return { kind: "blocked", label: "Needs you" };
     }
-    if (sync?.pendingPrompts?.length || word === "working") {
+    if (sync?.pendingPrompts?.length || sync?.awaitingReply || word === "working") {
       const retry = sync?.transcript?.retry;
       if (retry) {
         return { kind: "working", label: formatRetryStatus(retry, true) + (workingElapsed ? ` · ${workingElapsed}` : "") };
@@ -5385,14 +5449,27 @@ export default class Chat extends View {
     const thread = this.activeThread(ctx);
     const allScopeThreads = this.scopeThreads(ctx.scopeKey);
     const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
-    if (sync?.pendingPrompts?.length) {
-      if (observePendingPromptsStatus(sync.pendingPrompts, termInfo) && !checking()) {
-        this.setWorkingHint(ctx.terminalId, false);
+    if (sync?.pendingPrompts?.length || sync?.awaitingReply) {
+      const tracking = [
+        ...(sync.pendingPrompts ?? []),
+        ...(sync.awaitingReply ? [sync.awaitingReply] : []),
+      ];
+      const coreWorking = observePendingPromptsStatus(tracking, termInfo);
+      if (coreWorking && !checking()) this.setWorkingHint(ctx.terminalId, false);
+      if (sync.pendingPrompts?.length) {
+        const kept = pruneSettledPendingPrompts(sync.pendingPrompts, termInfo, Date.now(), { allowSettled: false });
+        if (kept.length !== sync.pendingPrompts.length) sync.pendingPrompts = kept;
       }
-      const kept = pruneSettledPendingPrompts(sync.pendingPrompts, termInfo, Date.now(), { allowSettled: false });
-      if (kept.length !== sync.pendingPrompts.length) {
-        sync.pendingPrompts = kept;
-        if (!kept.length && !checking()) this.setWorkingHint(ctx.terminalId, false);
+      if (sync.awaitingReply) {
+        const hasReply = hasAssistantReplyAfter(sync.transcript?.messages, sync.awaitingReply.userMsgId);
+        const blockedNow = termInfo?.status === "blocked" || termInfo?.status === "error" || Boolean(sync.activePrompt);
+        const keptAwait = pruneSettledPendingPrompts([sync.awaitingReply], termInfo, Date.now(), { allowSettled: false });
+        if ((hasReply && coreWorking) || blockedNow || !keptAwait.length) {
+          sync.awaitingReply = null;
+        }
+      }
+      if (!sync.pendingPrompts?.length && !sync.awaitingReply && !checking()) {
+        this.setWorkingHint(ctx.terminalId, false);
       }
     }
     const messages = this.displayedMessages(ctx, thread, termInfo);

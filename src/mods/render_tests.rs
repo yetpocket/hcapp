@@ -993,6 +993,8 @@ export default class extends View {
         const cmd = await nextTestCmd();
         if (cmd === "send") {
           this.chat.sendCurrent(cx, "你好，立即显示");
+        } else if (cmd === "poll") {
+          this.chat.pollActiveTerminal(cx, true);
         }
       }
     });
@@ -1001,6 +1003,9 @@ export default class extends View {
 }
 "#).unwrap();
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<String>();
+    let (send_tx, send_rx) = async_channel::unbounded::<()>();
+    let poll_phase = Rc::new(Cell::new(0u8));
+    let poll_phase_exec = poll_phase.clone();
     let calls = Rc::new(RefCell::new(Calls::default()));
     let mut values = fixture(true, Value::Null, updates("current", "current"));
     // Active terminal finished its previous turn (`status: "done"`).
@@ -1025,16 +1030,30 @@ export default class extends View {
         .async_function("hc", move |a| {
             let args = strings(a.get(0));
             let is_send = args.first().map(String::as_str) == Some("send");
+            let rx = send_rx.clone();
             Ok(async move {
                 if is_send {
-                    // Simulate slow `hc send` / CLI JSONL flush: still pending when the first frame paints!
-                    std::future::pending::<()>().await;
+                    // Hold `hc send` until the test checks frame 0.
+                    let _ = rx.recv().await;
                 }
                 Ok(to_host(&json!({"code": 0, "stdout": "", "stderr": ""})))
             })
         })
         .async_function("exec", move |_| {
-            Ok(std::future::ready(Ok(to_host(&json!({"code": 0, "stdout": "UNCHANGED\tclaude\tsess-1\t0\t/tmp/s.jsonl\n", "stderr": ""})))))
+            let phase = poll_phase_exec.get();
+            let stdout = if phase == 0 {
+                "UNCHANGED\tclaude\tsess-1\t0\t/tmp/s.jsonl\n".to_string()
+            } else {
+                // Phase 1: JSONL flushed ONLY the new user message; no assistant reply yet!
+                let user_line = json!({
+                    "type": "user",
+                    "uuid": "u-synced-1",
+                    "timestamp": "2026-12-28T00:00:01.000Z",
+                    "message": { "role": "user", "content": "你好，立即显示" }
+                });
+                format!("FULL\tclaude\tsess-1\t128\t/tmp/s.jsonl\t0\n{user_line}\n")
+            };
+            Ok(std::future::ready(Ok(to_host(&json!({"code": 0, "stdout": stdout, "stderr": ""})))))
         });
     herdr_shell::policy::set_default(
         Policy::new()
@@ -1059,11 +1078,21 @@ export default class extends View {
         })
     };
 
-    // Send while terminal is still "done" and `hc send` has not even returned yet.
+    // Phase 1: Send while terminal is still "done" and `hc send` has not even returned yet.
     cmd_tx.try_send("send".into()).unwrap();
     visual.run_until_parked();
     let tree = draw(&mut visual);
     assert!(tree.contains("你好，立即显示"), "expected optimistic user message immediately on frame 0:\n{tree}");
+    assert!(tree.contains("Thinking…"), "expected Thinking indicator immediately on frame 0:\n{tree}");
+
+    // Phase 2: `hc send` finishes and JSONL flushes the user message BEFORE any assistant reply arrives.
+    // The Thinking… indicator must stay continuously visible without disappearing!
+    poll_phase.set(1);
+    send_tx.try_send(()).unwrap();
+    visual.run_until_parked();
+    let tree2 = draw(&mut visual);
+    assert!(tree2.contains("你好，立即显示"), "expected synced user message:\n{tree2}");
+    assert!(tree2.contains("Thinking…"), "expected Thinking indicator to stay visible after user-only JSONL flush:\n{tree2}");
 
     visual.update(|window, _| window.remove_window());
 }
