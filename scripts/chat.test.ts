@@ -235,4 +235,26 @@ test("reconcilePendingPromptsDetailed and hasAssistantReplyAfter detect user-onl
   expect(sync.hasAssistantReplyAfter(withReply, "tu-3")).toBe(true);
 });
 
+test("fresh New Agent launch prompt honors extended launchTimeoutMs while CLI boots", () => {
+  const t0 = 1_700_000_000_000;
+  const launchPending = [{
+    id: "u-launch",
+    text: "分析性能瓶颈",
+    formattedText: "分析性能瓶颈",
+    at: t0,
+    sentAt: t0,
+    sentStatus: "idle",
+    sentTurn: null,
+    sawCoreWorking: false,
+    sawNonWorkingAfterSend: false,
+    launchTimeoutMs: 60000,
+    baseMsgCount: 0,
+    baseLastMsgId: null,
+  }];
+  // After 25s of cold-start boot (beyond normal 20s timeout), still kept until 60s.
+  expect(sync.pruneSettledPendingPrompts(launchPending, { status: "idle" }, t0 + 25000, { allowSettled: true })).toHaveLength(1);
+  // After 61s without working, safely pruned.
+  expect(sync.pruneSettledPendingPrompts(launchPending, { status: "idle" }, t0 + 61000, { allowSettled: true })).toHaveLength(0);
+});
+
 

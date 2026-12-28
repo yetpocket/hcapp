@@ -532,6 +532,15 @@ test("new agent opens Claude/Codex in Chat view by default without a dialog Chat
     spaceId: "s1",
     machine: null,
   });
+  expect(h.sharedStore.get("chat.pendingLaunch")).toMatchObject({
+    text: "Fix spacing",
+    formattedText: "Fix spacing\n\n/tmp/a.png",
+    attachments: ["/tmp/a.png"],
+    provider: "claude",
+    spaceId: "s1",
+    machine: null,
+    knownTerminals: [],
+  });
 });
 
 test("non-Claude/Codex agents launch directly into Terminal view", async () => {
@@ -554,4 +563,5 @@ test("non-Claude/Codex agents launch directly into Terminal view", async () => {
   ]);
   expect(h.sharedStore.get("work.mode")).toBe("main");
   expect(h.sharedStore.get("chat.preferNextTab")).toBeUndefined();
+  expect(h.sharedStore.get("chat.pendingLaunch")).toBeUndefined();
 });

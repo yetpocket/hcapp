@@ -805,11 +805,26 @@ export class NewAgentDialog {
         // in the top-right tab bar anytime); other agents open directly in Terminal view.
         const wantChat = isClaudeAgent(agent) || isCodexAgent(agent);
         if (wantChat) {
+          const launchedAt = Date.now();
           setShared("chat.preferNextTab", {
             spaceId: existingSpace?.id ?? null,
             machine: on ?? null,
-            at: Date.now(),
+            at: launchedAt,
           });
+          if (task) {
+            setShared("chat.pendingLaunch", {
+              text: (this.prompt ?? "").trim(),
+              formattedText: task,
+              attachments: (this.attachments ?? []).filter(Boolean),
+              provider: isCodexAgent(agent) ? "codex" : "claude",
+              model: launchedModel || "",
+              spaceId: existingSpace?.id ?? null,
+              machine: on ?? null,
+              cwd: targetFolder || "",
+              knownTerminals: ps.map(p => p.terminal).filter(Boolean),
+              at: launchedAt,
+            });
+          }
         }
 
         if (existingSpace) {

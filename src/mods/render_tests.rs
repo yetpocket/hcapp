@@ -1098,6 +1098,72 @@ export default class extends View {
 }
 
 #[gpui::test]
+fn chat_displays_new_agent_launch_prompt_immediately_while_booting(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View } from "gpui-kit";
+import { setShared } from "herdr";
+import Chat from "./mods/chat/main.js";
+export default class extends View {
+  init(_props, cx) {
+    setShared("chat.pendingLaunch", {
+      text: "帮我重构这个模块",
+      formattedText: "帮我重构这个模块",
+      attachments: [],
+      provider: "claude",
+      model: "",
+      spaceId: "s1",
+      machine: null,
+      cwd: "/fixture/project",
+      knownTerminals: ["t-old"],
+      at: Date.now(),
+    });
+    this.chat = new Chat();
+    this.chat.init({}, cx);
+  }
+  render(cx) { return this.chat.render(cx); }
+}
+"#).unwrap();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    // Freshly launched agent terminal: still idle and has no session/JSONL yet (`NONE`).
+    values.get_mut("spaces").unwrap()[0]["status"] = json!("idle");
+    values.get_mut("spaces").unwrap()[0]["tabs"][0]["status"] = json!("idle");
+    values.get_mut("panes").unwrap()[0]["status"] = json!("idle");
+    values.get_mut("terminals").unwrap()[0]["status"] = json!("idle");
+    values.get_mut("terminals").unwrap()[0]["program"] = json!({"key": "claude", "name": "Claude", "agent": true});
+    values.get_mut("agents").unwrap()[0]["status"] = json!("idle");
+    let herdr = module(values, calls.clone())
+        .async_function("exec", move |_| {
+            Ok(std::future::ready(Ok(to_host(&json!({"code": 0, "stdout": "NONE\t\t\t0\t\n", "stderr": ""})))))
+        });
+    herdr_shell::policy::set_default(Policy::new().with_host_module(herdr).unwrap());
+
+    let window = cx.add_window(|_, _| Empty);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let view = visual.update(|window, cx| {
+        let root = runtime.try_load(staged.0.clone(), window, cx).unwrap();
+        let view: gpui::Entity<herdr_shell::ScriptView> = root.read(cx).content().clone().downcast().unwrap();
+        window.replace_root(cx, |_, _| RootedView(root));
+        view
+    });
+    visual.run_until_parked();
+
+    let tree = visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.read(cx).snapshot().unwrap().debug_tree()
+    });
+    assert!(tree.contains("帮我重构这个模块"), "expected New Agent prompt immediately while CLI boots:\n{tree}");
+    assert!(tree.contains("Thinking…"), "expected Thinking indicator immediately while CLI boots:\n{tree}");
+    assert!(!tree.contains("Loading conversation…"), "should not show loading placeholder once launch prompt is claimed:\n{tree}");
+    assert_eq!(calls.borrow().shared.get("chat.pendingLaunch"), Some(&Value::Null));
+
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
 fn mod_code_revisions_share_successes_and_failures_without_poisoning_old_copies(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

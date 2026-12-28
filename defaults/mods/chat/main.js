@@ -609,6 +609,68 @@ export default class Chat extends View {
     return sync;
   }
 
+  // Claims an initial prompt submitted from New Agent (or an empty Chat launch)
+  // so it renders immediately in the new terminal's Chat view while Claude/Codex boots.
+  consumePendingLaunch(ctx, thread, termInfo) {
+    if (checking() || typeof shared !== "function") return;
+    const launch = shared("chat.pendingLaunch");
+    if (!launch || typeof launch !== "object") return;
+    const now = Date.now();
+    if (launch.at && now - launch.at > 30000) {
+      try { setShared?.("chat.pendingLaunch", null); } catch {}
+      return;
+    }
+    const terminalId = ctx?.terminalId;
+    if (!terminalId) return;
+    const known = Array.isArray(launch.knownTerminals) ? launch.knownTerminals : [];
+    if (known.includes(terminalId)) return;
+    if ((launch.machine ?? null) !== (ctx.machine ?? null)) return;
+    if (launch.spaceId && launch.spaceId !== ctx.spaceId) return;
+
+    try { setShared?.("chat.pendingLaunch", null); } catch {}
+
+    const normalizedAtts = Array.isArray(launch.attachments)
+      ? launch.attachments
+          .map(a => normalizeAttachment(typeof a === "string" ? { path: a } : a))
+          .filter(Boolean)
+      : [];
+    const rawText = String(launch.text ?? "").trim();
+    const formattedText = String(launch.formattedText ?? rawText).trim();
+    const text = rawText || (normalizedAtts.length ? "" : formattedText);
+    if (!text && !formattedText && !normalizedAtts.length) return;
+
+    const sync = this.ensureTermSync(terminalId);
+    const existingMsgs = sync.transcript?.messages ?? [];
+    const lastExisting = existingMsgs.length ? existingMsgs[existingMsgs.length - 1] : null;
+    const pending = {
+      id: makeId("u"),
+      text,
+      formattedText: formattedText || text,
+      attachments: normalizedAtts,
+      at: launch.at || now,
+      sentAt: launch.at || now,
+      sessionId: sync.sessionId,
+      sentStatus: termInfo?.status ?? "idle",
+      sentTurn: typeof termInfo?.turn === "number" ? termInfo.turn : null,
+      sawCoreWorking: false,
+      sawNonWorkingAfterSend: false,
+      launchTimeoutMs: 60000,
+      baseMsgCount: existingMsgs.length,
+      baseLastMsgId: lastExisting?.id ?? null,
+    };
+    const unmatched = reconcilePendingPrompts([pending], existingMsgs);
+    if (!unmatched.length) return;
+    if (!Array.isArray(sync.pendingPrompts)) sync.pendingPrompts = [];
+    sync.pendingPrompts.push(pending);
+    if (launch.provider && !thread.provider) thread.provider = launch.provider;
+    if (launch.model && !thread.model) thread.model = launch.model;
+    if (!thread.title || thread.title === "New chat") {
+      thread.title = deriveThreadTitle(text || normalizedAtts[0]?.name || baseName(normalizedAtts[0]?.path));
+    }
+    this.setWorkingHint(terminalId, true);
+    this.requestScrollBottom(true);
+  }
+
   updateThreadFromTerminal(thread, sync) {
     thread.sessionId = sync.sessionId;
     thread.bannerError = null;
@@ -2761,7 +2823,23 @@ export default class Chat extends View {
     this.historyOpen = false;
     this.modeOpen = false;
     if (typeof setShared === "function") {
-      setShared("chat.preferNextTab", { spaceId: null, machine: ctx.machine ?? null, at: Date.now() });
+      const launchedAt = Date.now();
+      setShared("chat.preferNextTab", { spaceId: null, machine: ctx.machine ?? null, at: launchedAt });
+      if (task) {
+        const knownTerminals = (typeof panes === "function" ? panes() : []).map(p => p.terminal).filter(Boolean);
+        setShared("chat.pendingLaunch", {
+          text,
+          formattedText: task,
+          attachments: files,
+          provider,
+          model: model || "",
+          spaceId: null,
+          machine: ctx.machine ?? null,
+          cwd: thread.cwd || "",
+          knownTerminals,
+          at: launchedAt,
+        });
+      }
     }
     run("space.new", {
       machine: ctx.machine ?? "",
@@ -5433,6 +5511,8 @@ export default class Chat extends View {
     }
     this.syncScope(ctx);
     const termInfo = this.getTerminalInfo(ctx.terminalId);
+    const thread = this.activeThread(ctx);
+    this.consumePendingLaunch(ctx, thread, termInfo);
     if (!checking()) {
       const signal = `${ctx.terminalId ?? ""}:${termInfo?.status ?? ""}:${termInfo?.turn ?? ""}:${termInfo?.program?.key ?? ""}:${termInfo?.foreground?.pid ?? ""}`;
       if (signal !== this.lastTermSignal) {
@@ -5446,7 +5526,6 @@ export default class Chat extends View {
       }
     }
 
-    const thread = this.activeThread(ctx);
     const allScopeThreads = this.scopeThreads(ctx.scopeKey);
     const sync = ctx.terminalId ? this.termSync.get(ctx.terminalId) : null;
     if (sync?.pendingPrompts?.length || sync?.awaitingReply) {

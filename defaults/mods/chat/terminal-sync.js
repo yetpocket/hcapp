@@ -1439,7 +1439,8 @@ export function pruneSettledPendingPrompts(pendingPrompts, termInfo, now = Date.
   const curTurn = typeof termInfo?.turn === "number" ? termInfo.turn : null;
   return pendingPrompts.filter(p => {
     if (!p) return false;
-    if (now - (p.at ?? 0) > 20000 && st !== "working") return false;
+    const timeoutMs = typeof p.launchTimeoutMs === "number" ? p.launchTimeoutMs : 20000;
+    if (now - (p.at ?? 0) > timeoutMs && st !== "working") return false;
     if (!allowSettled || p.sentAt === null || p.sentAt === undefined) return true;
     if (p.sentStatus === "working") {
       const settledAfterSteer = st !== "working" && (p.sawCoreWorking || now - p.sentAt >= 2000);
