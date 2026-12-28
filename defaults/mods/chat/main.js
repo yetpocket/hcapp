@@ -48,7 +48,7 @@ import {
 } from "./artifacts.js";
 import {
   makeId, loadPrefs, savePrefs, loadThreads, saveThreads,
-  loadActiveMap, saveActiveMap, loadStash, saveStash,
+  loadActiveMap, saveActiveMap,
   createThread, deriveThreadTitle, threadScopeKey,
 } from "./storage.js";
 
@@ -185,7 +185,6 @@ export default class Chat extends View {
     this.draft = "";
     this.attachments = [];
     this.citations = []; // [{ id, label, text, kind: "quote" | "terminal" }]
-    this.stashByScope = new Map(Object.entries(loadStash())); // scopeKey -> [{ id, text, attachments, at }]
     this.promptHistoryNav = { index: -1, savedDraft: "" };
     this.workingSinceByScope = new Map();
     this.previewCache = new Map(); // local or remote path -> staged relative preview | null
@@ -199,7 +198,6 @@ export default class Chat extends View {
     this.historyFilter = "";
     this.modeOpen = false;
     this.detailsOpen = false;
-    this.stashOpen = false;
     this.renamingThread = false;
 
     // Find in thread
@@ -508,7 +506,6 @@ export default class Chat extends View {
       this.historyOpen = false;
       this.modeOpen = false;
       this.detailsOpen = false;
-      this.stashOpen = false;
       this.findOpen = false;
       this.renamingThread = false;
       this.savingPlanFor = null;
@@ -1829,7 +1826,6 @@ export default class Chat extends View {
     this.historyOpen = false;
     this.modeOpen = false;
     this.detailsOpen = false;
-    this.stashOpen = false;
     try { this.findInput?.focus(); } catch {}
     cx.notify();
   }
@@ -1901,59 +1897,6 @@ export default class Chat extends View {
       thread.updatedAt = Date.now();
       this.persist();
     }
-    cx.notify();
-  }
-
-  scopeStash(scopeKey) {
-    return this.stashByScope?.get(scopeKey) ?? [];
-  }
-
-  stashCurrentDraft(cx) {
-    const ctx = this.currentContext();
-    const text = this.draft.trim();
-    const files = this.attachments.map(normalizeAttachment).filter(Boolean);
-    const cites = [...(this.citations ?? [])];
-    if (!text && !files.length && !cites.length) {
-      this.stashOpen = !this.stashOpen;
-      cx.notify();
-      return;
-    }
-    if (!this.stashByScope) this.stashByScope = new Map();
-    const list = this.stashByScope.get(ctx.scopeKey) ?? [];
-    list.unshift({ id: makeId("stash"), text, attachments: files, citations: cites, at: Date.now() });
-    this.stashByScope.set(ctx.scopeKey, list.slice(0, 15));
-    saveStash(this.stashByScope);
-    this.clearComposer();
-    this.stashOpen = false;
-    notify({ title: "Draft stashed", body: "Restore it anytime from the bookmark button.", level: "info" });
-    cx.notify();
-  }
-
-  popStashedDraft(scopeKey, id, cx, removeAfter = true) {
-    const list = this.stashByScope?.get(scopeKey) ?? [];
-    const item = list.find(s => s.id === id);
-    if (!item) return;
-    this.draft = item.text || "";
-    this.attachments = Array.isArray(item.attachments) ? [...item.attachments] : [];
-    this.citations = Array.isArray(item.citations) ? [...item.citations] : [];
-    try { this.input.set_value(this.draft); } catch {}
-    if (removeAfter) {
-      const next = list.filter(s => s.id !== id);
-      if (next.length) this.stashByScope.set(scopeKey, next);
-      else this.stashByScope.delete(scopeKey);
-      saveStash(this.stashByScope);
-    }
-    this.stashOpen = false;
-    try { this.input.focus(); } catch {}
-    cx.notify();
-  }
-
-  deleteStashedDraft(scopeKey, id, cx) {
-    const list = this.stashByScope?.get(scopeKey) ?? [];
-    const next = list.filter(s => s.id !== id);
-    if (next.length) this.stashByScope.set(scopeKey, next);
-    else this.stashByScope.delete(scopeKey);
-    saveStash(this.stashByScope);
     cx.notify();
   }
 
@@ -2448,10 +2391,6 @@ export default class Chat extends View {
       this.openFindBar(cx);
       return;
     }
-    if (cmdId === "stash") {
-      this.stashCurrentDraft(cx);
-      return;
-    }
     if (cmdId === "terminal") {
       this.openFullTerminal();
       return;
@@ -2466,9 +2405,9 @@ export default class Chat extends View {
           "- **`@`** — mention workspace files, threads, or models",
           "- **`$`** — insert Claude/Codex skills",
           "- **`#`** — mention recent git commits or branches",
-          "- **`/`** — `/new`, `/clear`, `/model`, `/effort`, `/mode`, `/plan`, `/compact`, `/find`, `/stash`, `/terminal`, `/help`",
+          "- **`/`** — `/new`, `/clear`, `/model`, `/effort`, `/mode`, `/plan`, `/compact`, `/find`, `/terminal`, `/help`",
           "- **`Enter`** to send · **`Shift+Enter`** for newline",
-          "- **`Cmd/Ctrl+F`** find in thread · **`Cmd/Ctrl+K`** model picker · **`Cmd/Ctrl+Shift+M`** cycle mode · **`Cmd/Ctrl+Shift+E`** cycle effort · **`Cmd/Ctrl+Shift+S`** stash draft",
+          "- **`Cmd/Ctrl+F`** find in thread · **`Cmd/Ctrl+K`** model picker · **`Cmd/Ctrl+Shift+M`** cycle mode · **`Cmd/Ctrl+Shift+E`** cycle effort",
           "- **`↑`/`↓`** recall prompt history when input is empty · **`1`–`9`** answer active terminal approval/question prompts · **`Esc`** close popups / cancel prompt / stop",
         ].join("\n"),
         work: [],
@@ -2655,7 +2594,8 @@ export default class Chat extends View {
           this.submitQuestionAnswers(activePrompt, cx);
           return;
         }
-        if (activePrompt.kind === "approval" || activePrompt.kind === "plan-approval" || activePrompt.kind === "trust") {
+        if (activePrompt.kind === "approval" || activePrompt.kind === "plan-approval" || activePrompt.kind === "trust"
+          || (activePrompt.kind === "choice" && activePrompt.options?.some(o => o.isCustomInput))) {
           this.clearComposer();
           this.respondToTerminalPrompt(cx, activePrompt, { type: "feedback", text });
           return;
@@ -3031,7 +2971,6 @@ export default class Chat extends View {
       this.historyOpen = false;
       this.modeOpen = false;
       this.detailsOpen = false;
-      this.stashOpen = false;
       if (this.pickerOpen) {
         this.pickerProvider = thread.provider || this.prefs.provider;
         this.loadCatalog(cx, ctx.machine, ctx.cwd, true);
@@ -3048,11 +2987,6 @@ export default class Chat extends View {
     }
     if (mod && shift && e.key === "e") {
       this.runBuiltinCommand("effort", cx);
-      cx.stop_propagation();
-      return;
-    }
-    if (mod && shift && e.key === "s") {
-      this.stashCurrentDraft(cx);
       cx.stop_propagation();
       return;
     }
@@ -3136,12 +3070,11 @@ export default class Chat extends View {
         cx.stop_propagation();
         return;
       }
-      if (this.pickerOpen || this.historyOpen || this.modeOpen || this.detailsOpen || this.stashOpen) {
+      if (this.pickerOpen || this.historyOpen || this.modeOpen || this.detailsOpen) {
         this.pickerOpen = false;
         this.historyOpen = false;
         this.modeOpen = false;
         this.detailsOpen = false;
-        this.stashOpen = false;
         cx.stop_propagation();
         cx.notify();
         return;
@@ -3270,7 +3203,6 @@ export default class Chat extends View {
               this.historyOpen = false;
               this.pickerOpen = false;
               this.modeOpen = false;
-              this.stashOpen = false;
               if (this.detailsOpen) this.ensureGitStatus(cx, ctx, true);
               cx.notify();
             })
@@ -3285,7 +3217,6 @@ export default class Chat extends View {
               this.historyOpen = false;
               this.pickerOpen = false;
               this.modeOpen = false;
-              this.stashOpen = false;
               if (this.detailsOpen) this.ensureGitStatus(cx, ctx, true);
               cx.notify();
             })
@@ -3316,7 +3247,6 @@ export default class Chat extends View {
           this.historyOpen = false;
           this.pickerOpen = false;
           this.modeOpen = false;
-          this.stashOpen = false;
           if (this.detailsOpen) this.ensureGitStatus(cx, ctx, true);
           cx.notify();
         }))
@@ -3326,7 +3256,6 @@ export default class Chat extends View {
             this.detailsOpen = false;
             this.pickerOpen = false;
             this.modeOpen = false;
-            this.stashOpen = false;
             if (this.historyOpen) {
               this.historyFilter = "";
               try { this.historyInput.set_value(""); this.historyInput.focus(); } catch {}
@@ -4299,38 +4228,6 @@ export default class Chat extends View {
         })));
   }
 
-  renderStashPopover(t, ctx) {
-    if (!this.stashOpen) return null;
-    const list = this.scopeStash(ctx.scopeKey);
-    return div().id("chat-stash-popover").w_full().max_w(780).mb(8)
-      .child(v_flex().id("chat-stash-scroll").w(360).max_h(260).overflow_hidden().p(8).gap(4).rounded(12).bg(t.popover).border(1).border_color(t.border).shadow_md()
-        .on_scroll_wheel((_e, cx) => { cx.stop_propagation(); })
-        .overflow_y_scrollbar()
-        .child(h_flex().px(6).py(2).items_center().justify_between()
-          .child(div().text_size(11).font_medium().text_color(t.dim).child(`Stashed drafts (${list.length})`))
-          .when(Boolean(this.draft.trim() || this.attachments.length), el => el.child(
-            div().id("chat-stash-save-now").text_size(11).text_color(t.accent).cursor_pointer()
-              .on_click((_e, cx) => this.stashCurrentDraft(cx))
-              .child("+ Stash current")
-          )))
-        .when(list.length === 0, el => el.child(
-          div().px(8).py(10).text_size(12).text_color(t.dim).child("No stashed drafts yet. Use Cmd/Ctrl+Shift+S to save your draft.")
-        ))
-        .children(list.map(item => {
-          const preview = item.text || `${item.attachments?.length ?? 0} attachment(s)`;
-          return h_flex().id(`stash-${item.id}`).px(8).py(6).gap(8).rounded(7).items_center().cursor_pointer()
-            .hover(s => s.bg(t.hover))
-            .on_click((_e, cx) => this.popStashedDraft(ctx.scopeKey, item.id, cx, true))
-            .child(v_flex().flex_1().min_w(0).gap(1)
-              .child(div().truncate().text_size(12).text_color(t.foreground).child(preview))
-              .child(div().text_size(10.5).text_color(t.dim).child(formatClock(item.at))))
-            .child(div().id(`stash-del-${item.id}`).p(3).rounded(4).text_color(t.dim)
-              .hover(s => s.bg(t.hover).text_color(t.blocked))
-              .on_click((_e, cx) => { cx.stop_propagation(); this.deleteStashedDraft(ctx.scopeKey, item.id, cx); })
-              .child(svg("mods/workspace-chrome/x.svg").size(11)));
-        })));
-  }
-
   renderChildAgentAlerts(t, ctx) {
     const blocked = this.otherBlockedAgents(ctx);
     if (!blocked.length) return null;
@@ -4751,11 +4648,10 @@ export default class Chat extends View {
     this.shouldScrollBottom = false;
     if (pinBottom) {
       this.timelineScroll.scroll_to_bottom();
-    } else if (measurable && messagesLength > 0) {
-      // Hold the reader's current offset across transient layout shrinks
-      // (e.g. Chat -> Terminal -> Chat while >4 KiB TextViews re-parse).
-      this.timelineScroll.set_offset(0, offsetY);
     }
+    // Native scrolling already retains the reader's position. Re-issuing an
+    // offset measured during render can replay it after a later wheel event.
+    // Only explicit tab/history restoration above should request set_offset.
     return { content, viewport, offsetY, restored: false };
   }
 
@@ -5009,7 +4905,6 @@ export default class Chat extends View {
     const selectionBar = this.renderSelectionBar(t);
     const readAloudBar = this.renderReadAloudBar(t);
     const voiceBar = this.renderVoiceBar(t);
-    const stashCount = this.scopeStash(ctx.scopeKey).length;
 
     const promptHint = activePrompt && activePrompt.kind !== "raw-blocked"
       ? activePrompt.kind === "question"
@@ -5028,7 +4923,6 @@ export default class Chat extends View {
       .when(Boolean(this.trigger && this.currentMenuItems().length > 0), el => el.child(this.renderAutocompletePopup(t)))
       .when(this.pickerOpen, el => el.child(this.renderModelPicker(t, thread, model.live, model.provider)))
       .when(this.modeOpen, el => el.child(this.renderModePicker(t, thread, permission.live)))
-      .when(this.stashOpen, el => el.child(this.renderStashPopover(t, ctx)))
       // Composer card matching t3code
       .child(v_flex().id("chat-composer-card").w_full().max_w(780).px(14).pt(12).pb(10).gap(8)
         .rounded(16).bg(t.surface).border(1)
@@ -5103,7 +4997,7 @@ export default class Chat extends View {
         // Multi-line auto-growing textarea
         .child(div().w_full().text_size(13.5).text_color(t.foreground)
           .child(Textarea.new(this.input).w_full()))
-        // Bottom controls strip (paperclip + terminal snapshot + stash + permission mode left; model + effort pill + send/stop right)
+        // Bottom controls strip (paperclip + terminal snapshot + permission mode left; model + effort pill + send/stop right)
         .child(h_flex().items_center().justify_between().gap(8).pt(2)
           .child(h_flex().gap(4).items_center()
             .child(div().id("chat-attach-btn").size(28).flex().items_center().justify_center().rounded(7).cursor_pointer()
@@ -5118,27 +5012,6 @@ export default class Chat extends View {
                 .on_click((_e, cx) => this.attachTerminalSnapshot(cx))
                 .child(svg("mods/chat/terminal.svg").size(14))
             ))
-            .child(h_flex().id("chat-stash-btn").h(28)
-              .when(stashCount > 0, el => el.px(7))
-              .when(stashCount === 0, el => el.w(28))
-              .gap(4).items_center().justify_center().rounded(7).cursor_pointer()
-              .when(this.stashOpen, el => el.bg(t.selected).text_color(t.foreground))
-              .when(!this.stashOpen, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
-              .tooltip(stashCount > 0 ? `Stashed drafts (${stashCount}) · Cmd/Ctrl+Shift+S to stash` : "Stash current draft (Cmd/Ctrl+Shift+S)")
-              .on_click((_e, cx) => {
-                if (this.draft.trim() || this.attachments.length) {
-                  this.stashCurrentDraft(cx);
-                } else {
-                  this.stashOpen = !this.stashOpen;
-                  this.pickerOpen = false;
-                  this.modeOpen = false;
-                  this.historyOpen = false;
-                  this.detailsOpen = false;
-                  cx.notify();
-                }
-              })
-              .child(svg("mods/chat/bookmark.svg").size(14))
-              .when(stashCount > 0, el => el.child(div().text_size(11).font_medium().child(String(stashCount)))))
             .child(h_flex().id("chat-mode-pill").h(28).px(9).gap(5).items_center().rounded(8).cursor_pointer()
               .text_size(12)
               .when(this.modeOpen, el => el.bg(t.selected).text_color(dangerMode ? t.blocked : t.foreground))
@@ -5150,7 +5023,6 @@ export default class Chat extends View {
                 this.pickerOpen = false;
                 this.historyOpen = false;
                 this.detailsOpen = false;
-                this.stashOpen = false;
                 cx.notify();
               })
               .child(svg(dangerMode ? "mods/chat/alert-circle.svg" : "mods/chat/sliders.svg").size(12))
@@ -5168,7 +5040,6 @@ export default class Chat extends View {
                 this.historyOpen = false;
                 this.modeOpen = false;
                 this.detailsOpen = false;
-                this.stashOpen = false;
                 this.pickerProvider = thread.provider || this.prefs.provider;
                 if (this.pickerOpen) {
                   const ctx = this.currentContext();
@@ -5513,7 +5384,8 @@ export default class Chat extends View {
     return v_flex().id("chat-root").size_full().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
       .child(this.renderExternalHeader(t, ext, sync, cx))
-      .child(div().relative().flex_1().min_h(0).w_full()
+      .child(div().id("chat-timeline-frame").relative().flex_1().min_h(0).w_full()
+        // A stable frame id keeps long TextView state when the latest pill appears/disappears.
         // Notify after the native child scroller moves, without consuming its wheel event.
         .on_scroll_wheel((_e, cx) => cx.notify())
         .on_window_mouse_move((e, cx) => this.notifyTimelineDrag(e, cx))
@@ -5679,7 +5551,8 @@ export default class Chat extends View {
       .when(findBar !== null, el => el.child(findBar))
       .when(banner !== null, el => el.child(banner))
       // Scrollable timeline
-      .child(div().relative().flex_1().min_h(0).w_full()
+      .child(div().id("chat-timeline-frame").relative().flex_1().min_h(0).w_full()
+        // A stable frame id keeps long TextView state when the latest pill appears/disappears.
         // Notify after the native child scroller moves, without consuming its wheel event.
         .on_scroll_wheel((_e, cx) => cx.notify())
         .on_window_mouse_move((e, cx) => this.notifyTimelineDrag(e, cx))

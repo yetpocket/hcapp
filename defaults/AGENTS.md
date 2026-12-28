@@ -266,13 +266,19 @@ when none is running, or opening a new `hc` space when no tab exists), turns
 interrupt via `hc interrupt`, and live TUI approvals, trust prompts,
 `AskUserQuestion` forms and `ExitPlanMode` cards are parsed from `terminalRows`
 / `hc read` and answered via `hc keys` / `hc send` (1-9 picks options, Enter
-sends/steers, Esc cancels/stops). Model/effort/permission pickers, `@` files,
+sends/steers, Esc cancels/stops). Numbered terminal menus appear as clickable
+choices in Chat, including descriptions and options separated by a divider
+(such as “Chat about this”). For “Type something”, enter the custom answer in
+the composer; Chat selects that terminal option before sending the answer. Model/effort/permission pickers, `@` files,
 `$` skills, `#` git refs, `/` commands, attachments, find, minimap, fork/retry,
 plan saving, voice and artifact export all work on top of the native `hc` TUI
 session, so switching to Terminal or attaching from Persona / another Herdr
 client shows the exact same interactive Claude/Codex TUI. The right-side timeline
 minimap updates its current-turn highlight as the conversation scrolls; click a
-mark to jump to that turn.
+mark to jump to that turn. “Jump to latest” resumes following the newest output;
+scrolling upward afterwards starts from the latest position. Chat no longer has
+a draft-stash button, `/stash`, or Cmd/Ctrl+Shift+S shortcut. Older saved stash
+data is left untouched, but Chat no longer reads or writes it.
 `sheet-pane` draws pane headers. There is no status row; the agent count sits
 in the Agents heading (with how many need you when agents are grouped by
 space), and pane headers show their folder's git branch. Sidebar agent rows

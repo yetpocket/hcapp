@@ -137,11 +137,14 @@ from its live process tree (`~/.claude/sessions/<pid>.json` →
 and remote machines, renders structured replies, thinking, tool calls, diffs,
 todos and context usage, sends prompts via `hc send`, interrupts via
 `hc interrupt`, and parses live TUI approval/question/plan/trust prompts from
-`terminalRows` / `hc read` to answer them via `hc keys`. Each tab remembers its
+`terminalRows` / `hc read` to answer them via `hc keys`. Numbered menus, including
+choices separated by a divider, can be selected directly in Chat; custom answers
+select the terminal's “Type something” option before being sent. Each tab remembers its
 preferred Chat/Terminal view in `work.tabModes`, and Agents sidebar, Spaces,
 Tab bar, Picker, Needs you, Pin/Unpin, sub-agents and restarts all work natively
 through `hc`. Chat's right-side timeline minimap follows scrolling; clicking a
-mark jumps to that conversation turn.
+mark jumps to that conversation turn. Chat draft stashing is no longer available;
+its former button, `/stash`, and Cmd/Ctrl+Shift+S shortcut have been removed.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

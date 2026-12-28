@@ -1099,11 +1099,25 @@ export default class extends View {
 
 #[gpui::test]
 fn chat_minimap_updates_after_scrolling_without_clicking(cx: &mut TestAppContext) {
+    chat_timeline_scroll_regression(cx, false, false);
+}
+
+#[gpui::test]
+fn chat_jump_to_latest_then_scroll_up_stays_near_latest(cx: &mut TestAppContext) {
+    chat_timeline_scroll_regression(cx, true, false);
+}
+
+#[gpui::test]
+fn chat_jump_to_latest_long_messages_then_scroll_up(cx: &mut TestAppContext) {
+    chat_timeline_scroll_regression(cx, true, true);
+}
+
+fn chat_timeline_scroll_regression(cx: &mut TestAppContext, jump_to_latest: bool, long_messages: bool) {
     use gpui::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px};
 
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    std::fs::write(staged.0.join("main.js"), r#"
+    let source = r#"
 import Chat from "./mods/chat/main.js";
 import { nextTestCmd, reportScroll } from "test-cmd";
 export default class extends Chat {
@@ -1114,7 +1128,7 @@ export default class extends Chat {
     thread.messages = Array.from({ length: 12 }, (_, i) => [
       { id: `user-${i}`, role: "user", text: `Question ${i}`, at: 1700000000000 + i },
       { id: `assistant-${i}`, role: "assistant", at: 1700000000000 + i,
-        text: Array.from({ length: 10 }, (_, line) => `Response ${i}, paragraph ${line}.`).join("\n\n") },
+        text: Array.from({ length: __PARAGRAPHS__ }, (_, line) => `Response ${i}, paragraph ${line}. ${"A long paragraph with some **markdown**, a [link](https://example.com), and enough text to wrap across the message column. ".repeat(__REPEAT__)}`).join("\n\n") },
     ]).flat();
     cx.spawn(async () => {
       for (;;) {
@@ -1127,7 +1141,10 @@ export default class extends Chat {
     });
   }
 }
-"#).unwrap();
+"#;
+    let source = source.replace("__PARAGRAPHS__", if long_messages { "36" } else { "10" })
+        .replace("__REPEAT__", if long_messages { "3" } else { "0" });
+    std::fs::write(staged.0.join("main.js"), source).unwrap();
     let calls = Rc::new(RefCell::new(Calls::default()));
     let mut values = fixture(true, Value::Null, updates("current", "current"));
     values.insert("checking".into(), json!(true));
@@ -1167,7 +1184,8 @@ export default class extends Chat {
         visual.update(|window, cx| window.draw(cx).clear(cx));
     };
     let snapshot = |visual: &VisualTestContext| {
-        view.read_with(visual, |view, _| view.snapshot().unwrap().debug_tree())
+        view.read_with(visual, |view, _| view.snapshot()
+            .unwrap_or_else(|| panic!("Chat render failed: {:?}", view.build_error())).debug_tree())
     };
     let current_mark = |tree: &str| {
         let lines = tree.lines().collect::<Vec<_>>();
@@ -1239,6 +1257,86 @@ export default class extends Chat {
     assert_ne!(bar(&middle, 0), after_mark.1, "previous current bar must lose its highlight");
     assert_ne!(middle_mark.1, bar(&after, middle_mark.0), "new current bar must gain its highlight");
     assert!(!middle.contains("chat-minimap-preview"), "must not hover the minimap");
+
+    if jump_to_latest {
+        assert!(middle.contains("chat-scroll-to-end") && middle.contains("Jump to latest"),
+            "a done terminal at a middle offset must offer Jump to latest");
+        let window_width = visual.update(|window, _| f32::from(window.viewport_size().width));
+        // The real pill is bottom(12), h(28), right(52) in the timeline,
+        // below the 36px header. Click its right-hand text, not the minimap.
+        let pill_position = point(px(window_width - 72.), px((36. + viewport - 26.) as f32));
+        visual.simulate_mouse_move(pill_position, None, Modifiers::default());
+        settle(&mut visual);
+        visual.simulate_click(pill_position, Modifiers::default());
+        // One native draw lands the jump; do not hide a stale request behind
+        // extra settled frames before the next wheel event.
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let (offset_latest, content_latest, viewport_latest) = probe(&mut visual);
+        let max_offset = content_latest - viewport_latest;
+        assert!((offset_latest - max_offset).abs() <= 1.,
+            "clicking the real Jump to latest pill must land at the native bottom: \
+             middle={offset_middle}, latest={offset_latest}, max={max_offset}");
+        assert!(!snapshot(&visual).contains("chat-scroll-to-end"),
+            "Jump to latest must resume following");
+
+        visual.simulate_mouse_move(position, None, Modifiers::default());
+        let (offset_before_wheel, _, _) = probe(&mut visual);
+        assert!((offset_before_wheel - offset_latest).abs() <= 1.,
+            "moving the pointer back to the timeline must not restore the old offset");
+        let wheel_up = 36.;
+        visual.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(wheel_up))),
+            ..Default::default()
+        });
+        let (offset_before_draw, content_before_draw, viewport_before_draw) = probe(&mut visual);
+        settle(&mut visual);
+        let (offset_after_draw, content_after_draw, viewport_after_draw) = probe(&mut visual);
+        let expected = offset_latest - f64::from(wheel_up);
+        if long_messages {
+            // The pill reappearing must not recreate the >4 KiB Markdown states
+            // and temporarily clamp the timeline to its empty-document height.
+            assert!((content_before_draw - content_latest).abs() <= 1.
+                && (content_after_draw - content_latest).abs() <= 1.,
+                "long Markdown content height must survive pill appearance: \
+                 {content_latest} -> {content_before_draw} -> {content_after_draw}");
+            assert_eq!(viewport_before_draw, viewport_latest);
+            assert_eq!(viewport_after_draw, viewport_latest);
+        }
+        assert!((offset_before_draw - expected).abs() <= 1.,
+            "the first wheel after Jump to latest must start at latest, not the old middle: \
+             middle={offset_middle}, latest={offset_latest}, before_draw={offset_before_draw}, expected={expected}");
+        assert!((offset_after_draw - expected).abs() <= 1.,
+            "delayed native drawing must not replay a stale offset after Jump to latest: \
+             middle={offset_middle}, latest={offset_latest}, before_draw={offset_before_draw}, \
+             after_draw={offset_after_draw}, expected={expected}");
+        assert!(offset_after_draw > offset_middle + 500.,
+            "a small upward wheel must stay near latest, not return to the pre-click position");
+        assert!(snapshot(&visual).contains("chat-scroll-to-end"),
+            "scrolling away from latest must stop following and show the pill again");
+
+        // Two small wheel events with only one native draw between them catch
+        // requests that outlive the frame that measured their offset.
+        for _ in 0..2 {
+            visual.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(wheel_up))),
+                ..Default::default()
+            });
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let (offset_two_wheels, _, _) = probe(&mut visual);
+        settle(&mut visual);
+        let (offset_settled, _, _) = probe(&mut visual);
+        let expected = offset_latest - 3. * f64::from(wheel_up);
+        assert!((offset_two_wheels - expected).abs() <= 1.
+            && (offset_settled - expected).abs() <= 1.,
+            "consecutive wheels and delayed draws must not replay the old offset: \
+             middle={offset_middle}, latest={offset_latest}, before_settle={offset_two_wheels}, \
+             after_settle={offset_settled}, expected={expected}");
+    }
+
     assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
     visual.update(|window, _| window.remove_window());
     visual.run_until_parked();

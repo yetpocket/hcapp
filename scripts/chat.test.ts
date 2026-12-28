@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
+import { parseTerminalScreenPrompt, buildTerminalPromptResponseActions } from "../defaults/mods/chat/terminal-prompt.js";
 
 const providersSrc = (await readFile(new URL("../defaults/mods/chat/providers.js", import.meta.url), "utf8"))
   .replace(/^export /gm, "");
@@ -46,6 +47,176 @@ test("Chat keeps only native hc execution while retaining voice streams", async 
   expect(main).toContain("this.voiceStreamId");
   expect(main).toContain("this.ttsStreamId");
   expect(main).toContain("streamStart(inv.command");
+});
+
+test("Chat removes draft stash UI, command and shortcut without clearing old local data", async () => {
+  const mainSource = await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8");
+  const storageSource = await readFile(new URL("../defaults/mods/chat/storage.js", import.meta.url), "utf8");
+  expect(mainSource).not.toMatch(/stash|bookmark/i);
+  expect(storageSource).not.toMatch(/stash/i);
+  const builtin = new Function("estimateContextLimit", commandsSrc + "\nreturn BUILTIN_COMMANDS;")(providers.estimateContextLimit);
+  expect(builtin.some((command: any) => command.id === "stash")).toBe(false);
+  for (const command of ["new", "clear", "model", "effort", "mode", "find", "terminal", "help"]) {
+    expect(builtin.some((item: any) => item.id === command)).toBe(true);
+  }
+  for (const control of ["chat-attach-btn", "chat-term-ctx-btn", "chat-mode-pill", "chat-model-pill", "chat-send-btn"]) {
+    expect(mainSource).toContain(`id("${control}")`);
+  }
+
+  const main = mainSource.replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace("export default class Chat", "class Chat");
+  const Chat = new Function("View", main + "\nreturn Chat;")(class {});
+  const chat = new Chat();
+  chat.currentMenuItems = () => [];
+  chat.draft = "unsent draft";
+  chat.attachments = [{ path: "/tmp/attachment.pdf" }];
+  chat.citations = [{ text: "quoted text" }];
+  chat.trigger = null;
+  const cx = {
+    notify: () => { throw new Error("removed shortcut must not redraw"); },
+    stop_propagation: () => { throw new Error("removed shortcut must not consume input"); },
+  };
+  for (const modifiers of [{ platform: true, shift: true }, { control: true, shift: true }]) {
+    chat.onKeyDown({ key: "s", modifiers }, cx);
+    expect(chat.draft).toBe("unsent draft");
+    expect(chat.attachments).toEqual([{ path: "/tmp/attachment.pdf" }]);
+    expect(chat.citations).toEqual([{ text: "quoted text" }]);
+  }
+
+  const oldStash = JSON.stringify({ "terminal:t1": [{ id: "saved", text: "keep this data" }] });
+  const saved = new Map([["chat.stash.v1", oldStash]]);
+  const localStorage = {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => saved.set(key, value),
+  };
+  const storage = new Function("localStorage", storageSource.replace(/^export /gm, "")
+    + "\nreturn { loadThreads, saveThreads, loadPrefs, savePrefs, loadActiveMap, saveActiveMap };")(localStorage);
+  expect(storage.loadThreads()).toEqual([]);
+  expect(storage.loadPrefs()).toBeNull();
+  expect(storage.loadActiveMap()).toEqual({});
+  storage.saveThreads([]);
+  storage.savePrefs({ provider: "claude", model: "cjadk/gemini-4-helium" });
+  storage.saveActiveMap({});
+  expect(saved.get("chat.stash.v1")).toBe(oldStash);
+});
+
+test("Chat renders separated terminal choices and sends selection to the linked hc terminal", async () => {
+  const main = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace("export default class Chat", "class Chat");
+  const states = new WeakMap<object, any>();
+  const element = (): any => {
+    const state = { id: "", children: [] as any[], clicks: [] as Function[] };
+    let proxy: any;
+    proxy = new Proxy({}, { get: (_, key) => (...args: any[]) => {
+      if (key === "id") state.id = args[0];
+      if (key === "child") state.children.push(args[0]);
+      if (key === "children") state.children.push(...args[0]);
+      if (key === "when" && args[0]) args[1](proxy);
+      if (key === "on_click") state.clicks.push(args[0]);
+      return proxy;
+    } });
+    states.set(proxy, state);
+    return proxy;
+  };
+  const Chat = new Function("View", "div", "svg", "h_flex", "v_flex", "TextView", "buildTerminalPromptResponseActions", "hc",
+    main + "\nreturn Chat;");
+  const sent: any[] = [];
+  const Type = Chat(class {}, element, element, element, element, { html: element }, buildTerminalPromptResponseActions,
+    async (argv: any) => { sent.push(argv); return { code: 0, stdout: "", stderr: "" }; });
+  const chat = new Type();
+  const prompt = parseTerminalScreenPrompt([
+    "发布权限", "只提交代码还是发布？", "❯ 1. 只提交代码", "  2. 发布", "  3. Type something.",
+    "──────────────────", "  4. Chat about this", "Enter to select · ↑/↓ to navigate · Esc to cancel",
+  ].join("\n"), { isBlocked: true, provider: "claude" });
+  const tasks: Promise<void>[] = [];
+  const cx = { notify() {}, spawn: (fn: Function) => tasks.push(fn(cx)), stop_propagation() {} };
+  chat.currentContext = () => ({ terminalId: "devbox/t1" });
+  chat.ensureTermSync = () => ({});
+  chat.pollActiveTerminal = () => {};
+  chat.chatTerminalNode = () => null;
+  chat.isChatTerminalOpen = () => false;
+  chat.promptCollapsed = false;
+  chat.input = { focus() {} };
+  const theme = new Proxy({}, { get: () => "#ffffff" });
+  const find = (node: any, id: string): any => {
+    if (!node || typeof node !== "object") return null;
+    const s = states.get(node);
+    if (!s) return null;
+    if (s.id === id) return s;
+    for (const child of s.children) { const found = find(child, id); if (found) return found; }
+    return null;
+  };
+  const tree = chat.renderTerminalPromptDock(theme, chat.currentContext(), prompt);
+  expect(find(tree, "chat-prompt-body")).not.toBeNull();
+  for (let i = 0; i < 4; i++) expect(find(tree, `prompt-opt-${i}`)).not.toBeNull();
+  find(tree, "prompt-opt-1").clicks[0]({}, cx);
+  await Promise.all(tasks.splice(0));
+  expect(sent).toEqual([["keys", "devbox/t1", "down", "enter"]]);
+  find(tree, "prompt-opt-3").clicks[0]({}, cx);
+  await Promise.all(tasks.splice(0));
+  expect(sent[1]).toEqual(["keys", "devbox/t1", "down", "down", "down", "enter"]);
+  find(tree, "prompt-opt-2").clicks[0]({}, cx);
+  expect(sent).toHaveLength(2); // Custom answer focuses the composer; text is sent separately.
+  chat.activeThread = () => ({ messages: [] });
+  chat.activeTerminalPrompt = () => prompt;
+  chat.getTerminalInfo = () => ({ status: "blocked" });
+  chat.clearComposer = () => {};
+  chat.draft = "仅提交";
+  chat.citations = [];
+  chat.attachments = [];
+  chat.sendCurrent(cx);
+  await Promise.all(tasks.splice(0));
+  expect(sent.slice(2)).toEqual([
+    ["keys", "devbox/t1", "down", "down", "enter"],
+    ["send", "--force", "devbox/t1", "仅提交"],
+  ]);
+});
+
+test("jump to latest does not queue the old reader offset on the next scroll", async () => {
+  const main = await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8");
+  const body = main.match(/  syncTimelineScroll\(messagesLength\) \{([\s\S]*?)\n  \}/)?.[1];
+  const scrollSrc = (await readFile(new URL("../defaults/mods/chat/scroll.js", import.meta.url), "utf8"))
+    .replace(/^export /gm, "");
+  const syncScroll = new Function("messagesLength", scrollSrc + body);
+  let offset = 500;
+  const calls: any[] = [];
+  const chat = {
+    timeline: { following: true, lastOffset: null as number | null, expectBottom: false },
+    shouldScrollBottom: true,
+    pendingScrollOffset: null,
+    pendingItemJump: false,
+    restoringOffset: null,
+    timelineScroll: {
+      content_size: () => ({ height: 2000 }),
+      viewport_size: () => ({ height: 400 }),
+      offset: () => ({ y: offset }),
+      scroll_to_bottom: () => calls.push(["bottom"]),
+      set_offset: (x: number, y: number) => calls.push(["offset", x, y]),
+    },
+  };
+  syncScroll.call(chat, 10);
+  expect(calls).toEqual([["bottom"]]);
+  // Native layout consumes the bottom request, then a wheel moves up 80 px.
+  offset = 1520;
+  calls.length = 0;
+  syncScroll.call(chat, 10);
+  expect(chat.timeline.following).toBe(false);
+  expect(chat.timeline.lastOffset).toBe(1520);
+  // A script redraw must not enqueue set_offset from its stale measurement:
+  // native wheel events can continue moving before the next layout consumes it.
+  expect(calls).toEqual([]);
+  offset = 1440;
+  syncScroll.call(chat, 10);
+  expect(chat.timeline.lastOffset).toBe(1440);
+  expect(calls).toEqual([]);
+
+  // Explicit tab/history restoration must still request its saved position.
+  const restored = { ...chat, pendingScrollOffset: 700, restoringOffset: null as number | null };
+  const result = syncScroll.call(restored, 10);
+  expect(result.restored).toBe(true);
+  expect(restored.restoringOffset).toBe(700);
+  expect(calls).toEqual([["offset", 0, 700]]);
 });
 
 test("timeline drag notifies only after the scrollbar changes the reader's position", async () => {

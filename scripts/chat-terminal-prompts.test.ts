@@ -110,6 +110,55 @@ test("parses Claude Code Bash approval prompt and builds exact keystroke respons
     ]);
 });
 
+test("parses numbered terminal choices across separators with wrapped descriptions", () => {
+  const screen = [
+    "────────────────────────────────────────",
+    "□ 发布权限",
+    "",
+    "│ 仓库 AGENTS.md 规定只有 Can 能创建 v* 标签发布；当前版本是 0.1.21。你希望只提交代码，还是授权发布？",
+    "",
+    "❯ 1. 只提交代码（Recommended）",
+    "     提交并推送 origin/master，不创建版本标签；正式发布仍由 Can 执行。",
+    "  2. 授权发布 v0.1.22",
+    `     ${"明确覆盖此次发布限制，更新版本、发布说明并完成预发布检查。".repeat(8)}`,
+    "  3. Type something.",
+    "────────────────────────────────────────",
+    "",
+    "  4. Chat about this",
+    "",
+    "Enter to select · ↑/↓ to navigate · Esc to cancel",
+  ].join("\n");
+  const prompt = parseTerminalScreenPrompt(screen, { isBlocked: true, provider: "claude" });
+  expect(prompt?.kind).toBe("choice");
+  expect(prompt?.options.map(o => o.label)).toEqual([
+    "只提交代码（Recommended）", "授权发布 v0.1.22", "Type something.", "Chat about this",
+  ]);
+  expect(prompt?.options[0].description).toContain("origin/master");
+  expect(prompt?.options[1].description).toContain("预发布检查");
+  expect(prompt?.selectedIndex).toBe(0);
+  expect(prompt?.allowCancel).toBe(true);
+  expect(buildTerminalPromptResponseActions(prompt, { type: "option", optionIndex: 1 }))
+    .toEqual([{ type: "keys", keys: ["down", "enter"] }]);
+  expect(buildTerminalPromptResponseActions(prompt, { type: "option", optionIndex: 3 }))
+    .toEqual([{ type: "keys", keys: ["down", "down", "down", "enter"] }]);
+  expect(buildTerminalPromptResponseActions(prompt, { type: "feedback", text: "暂不发布" }))
+    .toEqual([{ type: "keys", keys: ["down", "down", "enter"] }, { type: "send", text: "暂不发布" }]);
+  const moved = parseTerminalScreenPrompt(screen.replace("❯ 1.", "  1.").replace("  2.", "❯ 2."), { isBlocked: true, provider: "claude" });
+  expect(moved?.selectedIndex).toBe(1);
+  expect(buildTerminalPromptResponseActions(moved, { type: "option", optionIndex: 0 }))
+    .toEqual([{ type: "keys", keys: ["up", "enter"] }]);
+});
+
+test("does not join unrelated numbered lists across terminal separators", () => {
+  for (const screen of [
+    "1. Earlier result\n2. Earlier result\n──────────────────\n3. Later result\n4. Later result",
+    "1. Earlier result\n2. Earlier result\n──────────────────\n❯ 4. Chat about this\nEnter to select · Esc to cancel",
+    "1. Earlier result\n2. Earlier result\n──────────────────\nOrdinary output\n❯ 3. Choice\n4. Choice\nEnter to select · Esc to cancel",
+  ]) {
+    expect(parseTerminalScreenPrompt(screen, { isBlocked: true, provider: "claude" })).toBeNull();
+  }
+});
+
 test("parses Codex CLI approval dialog with explicit shortcut keys (y)/(p)/(esc)", () => {
   const screen = [
     "Would you like to run the following command?",

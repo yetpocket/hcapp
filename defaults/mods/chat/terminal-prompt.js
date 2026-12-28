@@ -218,7 +218,17 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
     const line = effective[i];
     const trimmed = line.trim();
     if (!trimmed || BOX_BORDER_RE.test(trimmed)) {
-      if (rawOptions.length > 0) break;
+      if (rawOptions.length > 0) {
+        // Claude's question picker separates “Chat about this” from the other
+        // numbered choices. Cross a gap only when the footer confirms a live
+        // menu and the preceding row continues that same numbering.
+        let previous = i - 1;
+        while (previous >= 0 && (!effective[previous].trim() || BOX_BORDER_RE.test(effective[previous].trim()))) previous--;
+        const precedingOption = effective[previous]?.trim().match(NUMBERED_OPT_RE);
+        const continuesMenu = footerHint && rawOptions.every(o => o.number !== null)
+          && precedingOption && Number(precedingOption[2]) === rawOptions[0].number - 1;
+        if (!continuesMenu) break;
+      }
       pendingDescriptions = [];
       pendingTrailing = [];
       if (BOX_BORDER_RE.test(trimmed) && skippedTrailing > 0 && !footerHint) break;
@@ -375,9 +385,10 @@ function parseOptionBlock(tailLines, { isBlocked = false, provider = null } = {}
         blockStart = i;
         continue;
       }
-      // Otherwise treat indented line beneath an option as its description (max 2 lines)
-      if (pendingDescriptions.length < 2 && indentText.length <= 140) {
-        pendingDescriptions.push(indentText);
+      // Wrapped VT rows are rejoined by rowsToPlainText; numbered-choice
+      // descriptions can therefore exceed one terminal line. Keep them bounded.
+      if (pendingDescriptions.length < 2 && (indentText.length <= 140 || rawOptions.every(o => o.number !== null))) {
+        pendingDescriptions.push(indentText.slice(0, 2000));
         continue;
       }
     }

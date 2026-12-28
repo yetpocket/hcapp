@@ -12,7 +12,6 @@ export const BUILTIN_COMMANDS = [
   { id: "plan", label: "/plan", description: "Switch to Plan mode" },
   { id: "compact", label: "/compact", description: "Compact conversation context in the running agent" },
   { id: "find", label: "/find", description: "Search messages in this thread (Cmd/Ctrl+F)" },
-  { id: "stash", label: "/stash", description: "Stash the current draft or open stashed drafts" },
   { id: "fork", label: "/fork", description: "Fork a new thread from the latest response" },
   { id: "terminal", label: "/terminal", description: "Switch right workspace to Terminal view" },
   { id: "help", label: "/help", description: "Show available chat commands and shortcuts" },
