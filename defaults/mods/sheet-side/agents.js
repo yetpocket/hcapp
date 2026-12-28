@@ -606,7 +606,7 @@ export class AgentList {
     if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
   }
 
-  // Permanently closes a Working, Done, or Idle agent's pane (ending its terminal, and its tab or space if sole).
+  // Permanently closes a Needs you, Working, Done, or Idle agent's pane (ending its terminal, and its tab or space if sole).
   remove(agent, cx) {
     if (this.hovered === agent.address) this.hovered = null;
     if (agent.chat) {
@@ -687,7 +687,8 @@ export class AgentList {
         .child(mark(t, status, byPriority && !a.pinned))
         .when(Boolean(removableSection), el => el.child(div().id(`agent-${removableSection}-x-${a.address}`)
           .flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
-          .tooltip("Delete agent").on_click((_e, cx) => { cx.stop_propagation(); this.remove(a, cx); })
+          .tooltip(removableSection === "blocked" ? "Stop and delete agent" : "Delete agent")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.remove(a, cx); })
           .child(svg("mods/workspace-chrome/x.svg").size(11)))))
       .when(Boolean(pathText), el => el.child(
         div().id(`agent-path-${a.address}`).pl(pic ? 22 : 0).min_w(0).truncate()
@@ -695,8 +696,9 @@ export class AgentList {
       ));
   }
 
-  subRow(t, parent, { terminal: k, status, lines }, shown, listed, byPriority) {
+  subRow(t, parent, { terminal: k, status, lines }, shown, listed, byPriority, paneByAddress = null) {
     const pic = appIcon(k.program, 14, t);
+    const pane = paneByAddress?.get(k.address) ?? null;
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
       .on_click(() => { clearExternalSelection(); ensureTerminalView(); run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }); })
@@ -705,7 +707,17 @@ export class AgentList {
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().min_w(0).truncate().text_color(k.address === shown ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
-      .child(mark(t, status, byPriority));
+      .child(mark(t, status, byPriority))
+      .when(status === "blocked", el => el.child(div().id(`helper-blocked-x-${parent}-${k.address}`)
+        .flex_none().ml(4).p(2).rounded(4).text_color(t.dim).cursor_pointer().hover(s => s.text_color(t.foreground))
+        .tooltip("Stop and delete agent")
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (pane) run("pane.close", { pane });
+          else run("terminal.kill", { terminal: k.address });
+          cx.notify();
+        })
+        .child(svg("mods/workspace-chrome/x.svg").size(11))));
   }
 
   rows(t, rail, cx = null, sidebarWidth = 268) {
@@ -903,15 +915,16 @@ export class AgentList {
         .child(div().flex_1())
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || isIdle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
+      const paneByAddress = new Map(rawList.filter(x => x.pane).map(x => [x.address, x.pane]));
       const sectionRows = open ? members.flatMap(({ agent: a }) => {
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
-        const removableSection = state === "idle" || state === "done" || state === "working" ? state : null;
+        const removableSection = state === "blocked" || state === "idle" || state === "done" || state === "working" ? state : null;
         const row = this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, removableSection, shownStatus(a), maxPathChars);
         return [row,
-          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
+          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority, paneByAddress)))];
       }) : [];
       if (byPriority && isIdle) {
         dockedIdle = { header, rows: sectionRows, open, count: members.length };

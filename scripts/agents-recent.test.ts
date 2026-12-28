@@ -34,14 +34,14 @@ const TIPS = new WeakMap<object, string>();
 const CLICKS = new WeakMap<object, (e: unknown, cx: unknown) => void>();
 const element = () => new Element();
 
-function harness({ list = [] as any[], changed = {} as Record<string, { s: string; at: number }>, dismissed = {}, tabs = [{ id: "tab1", name: "Project", named: true }] as any[], paneCwds = {} as Record<string, string>, homeDir = "/Users/dev", sharedState = {} as Record<string, unknown> } = {}) {
+function harness({ list = [] as any[], terminals: customTerminals = null as any[] | null, changed = {} as Record<string, { s: string; at: number }>, dismissed = {}, tabs = [{ id: "tab1", name: "Project", named: true }] as any[], paneCwds = {} as Record<string, string>, homeDir = "/Users/dev", sharedState = {} as Record<string, unknown> } = {}) {
   const storage = new Map<string, string>();
   const runs: Array<{ name: string; args: unknown }> = [];
   if (Object.keys(changed).length) storage.set("agents.changed", JSON.stringify(changed));
   if (Object.keys(dismissed).length) storage.set("recent.dismissed", JSON.stringify(dismissed));
   const values = {
     View: class {}, div: element, image: element, svg: element, h_flex: element, v_flex: element,
-    agents: () => list, terminals: () => list.map((a) => ({ address: a.address, state: "live", labels: {} })),
+    agents: () => list, terminals: () => customTerminals ?? list.map((a) => ({ address: a.address, state: "live", labels: {} })),
     panes: () => list.map((a) => ({ pane: a.pane, tab: a.tab, terminal: a.address, program: a.program, title: a.title, cwd: paneCwds[a.pane] ?? "/Users/dev/codes/project" })),
     focused: () => null, spaces: () => [{ id: "s1", folder: "/Users/dev/codes/project", tabs }],
     home: () => homeDir,
@@ -202,17 +202,28 @@ test("agent row aligns identically with tab bar label, shows machine on the same
   expect(textOf(tree, "agent-name-t1")).toEqual(["Renamed tab"]);
 });
 
-test("Working, Done, and Idle rows show an x button that permanently deletes the agent", () => {
+test("Needs you, Working, Done, and Idle rows show an x button that permanently stops and deletes the agent", () => {
   const now = Date.now();
   const { agents, runs } = harness({
     list: [
+      agent("t-blocked", "blocked"),
       agent("t-recent", "idle"),
       agent("t-idle", "idle"),
       agent("t-done", "done"),
       { ...agent("t-pinned", "idle"), pinned: true },
       agent("t-working", "working"),
     ],
+    terminals: [
+      { address: "t-blocked", state: "live", status: "blocked", labels: {} },
+      { address: "t-blocked-kid", parent: "t-blocked", state: "live", status: "blocked", name: "sub", labels: {} },
+      { address: "t-recent", state: "live", status: "idle", labels: {} },
+      { address: "t-idle", state: "live", status: "idle", labels: {} },
+      { address: "t-done", state: "live", status: "done", labels: {} },
+      { address: "t-pinned", state: "live", status: "idle", labels: { "herdr.pinned": "1" } },
+      { address: "t-working", state: "live", status: "working", labels: {} },
+    ],
     changed: {
+      "t-blocked": { s: "blocked", at: now - 60 * 1000 },
       "t-recent": { s: "idle", at: now - 30 * 60 * 1000 },
       "t-idle": { s: "idle", at: now - 3 * 60 * 60 * 1000 },
       "t-done": { s: "idle", at: now - 2 * 60 * 1000 },
@@ -222,13 +233,39 @@ test("Working, Done, and Idle rows show an x button that permanently deletes the
   });
   const tree = agents.rows({}, false);
   const ids = idsOf(tree);
+  expect(ids).toContain("agent-blocked-x-t-blocked");
+  expect(ids).toContain("helper-blocked-x-t-blocked-t-blocked-kid");
   expect(ids).toContain("agent-idle-x-t-idle");
   expect(ids).toContain("agent-idle-x-t-recent");
   expect(ids).toContain("agent-done-x-t-done");
   expect(ids).toContain("agent-working-x-t-working");
+  expect(ids).not.toContain("agent-blocked-x-t-pinned");
   expect(ids).not.toContain("agent-idle-x-t-pinned");
   expect(ids).not.toContain("agent-done-x-t-pinned");
   expect(ids).not.toContain("agent-working-x-t-pinned");
+
+  let blockedBtn: object | null = null;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "agent-blocked-x-t-blocked") blockedBtn = el; });
+  expect(blockedBtn).not.toBeNull();
+  expect(TIPS.get(blockedBtn!)).toBe("Stop and delete agent");
+
+  agents.hovered = "t-blocked";
+  let stopped = false;
+  let notified = false;
+  CLICKS.get(blockedBtn!)!({}, { stop_propagation: () => { stopped = true; }, notify: () => { notified = true; } });
+  expect(stopped).toBe(true);
+  expect(notified).toBe(true);
+  expect(agents.hovered).toBeNull();
+
+  let helperBtn: object | null = null;
+  walk(tree, (el) => { if (STATES.get(el)!.id === "helper-blocked-x-t-blocked-t-blocked-kid") helperBtn = el; });
+  expect(helperBtn).not.toBeNull();
+  expect(TIPS.get(helperBtn!)).toBe("Stop and delete agent");
+  stopped = false;
+  notified = false;
+  CLICKS.get(helperBtn!)!({}, { stop_propagation: () => { stopped = true; }, notify: () => { notified = true; } });
+  expect(stopped).toBe(true);
+  expect(notified).toBe(true);
 
   let btn: object | null = null;
   walk(tree, (el) => { if (STATES.get(el)!.id === "agent-idle-x-t-idle") btn = el; });
@@ -236,13 +273,12 @@ test("Working, Done, and Idle rows show an x button that permanently deletes the
   expect(TIPS.get(btn!)).toBe("Delete agent");
 
   agents.hovered = "t-idle";
-  let stopped = false;
-  let notified = false;
+  stopped = false;
+  notified = false;
   CLICKS.get(btn!)!({}, { stop_propagation: () => { stopped = true; }, notify: () => { notified = true; } });
   expect(stopped).toBe(true);
   expect(notified).toBe(true);
   expect(agents.hovered).toBeNull();
-  expect(runs).toEqual([{ name: "pane.close", args: { pane: "p-t-idle" } }]);
 
   let doneBtn: object | null = null;
   walk(tree, (el) => { if (STATES.get(el)!.id === "agent-done-x-t-done") doneBtn = el; });
@@ -270,6 +306,8 @@ test("Working, Done, and Idle rows show an x button that permanently deletes the
   expect(notified).toBe(true);
   expect(agents.hovered).toBeNull();
   expect(runs).toEqual([
+    { name: "pane.close", args: { pane: "p-t-blocked" } },
+    { name: "terminal.kill", args: { terminal: "t-blocked-kid" } },
     { name: "pane.close", args: { pane: "p-t-idle" } },
     { name: "pane.close", args: { pane: "p-t-done" } },
     { name: "pane.close", args: { pane: "p-t-working" } },
