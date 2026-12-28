@@ -976,6 +976,99 @@ export default class extends View {
 }
 
 #[gpui::test]
+fn chat_displays_sent_message_immediately_when_terminal_is_done(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View } from "gpui-kit";
+import { nextTestCmd } from "test-cmd";
+import Chat from "./mods/chat/main.js";
+export default class extends View {
+  init(_props, cx) {
+    this.chat = new Chat();
+    this.chat.init({}, cx);
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextTestCmd();
+        if (cmd === "send") {
+          this.chat.sendCurrent(cx, "你好，立即显示");
+        }
+      }
+    });
+  }
+  render(cx) { return this.chat.render(cx); }
+}
+"#).unwrap();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<String>();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    // Active terminal finished its previous turn (`status: "done"`).
+    values.get_mut("spaces").unwrap()[0]["status"] = json!("done");
+    values.get_mut("spaces").unwrap()[0]["tabs"][0]["status"] = json!("done");
+    values.get_mut("panes").unwrap()[0]["status"] = json!("done");
+    values.get_mut("terminals").unwrap()[0]["status"] = json!("done");
+    values.get_mut("terminals").unwrap()[0]["turn"] = json!(2);
+    values.get_mut("terminals").unwrap()[0]["program"] = json!({"key": "claude", "name": "Claude", "agent": true});
+    values.get_mut("agents").unwrap()[0]["status"] = json!("done");
+    let rx_for_mod = cmd_rx.clone();
+    let test_cmd = HostModule::new("test-cmd").async_function("nextTestCmd", move |_| {
+        let rx = rx_for_mod.clone();
+        Ok(async move {
+            match rx.recv().await {
+                Ok(cmd) => Ok(cmd.into()),
+                Err(_) => std::future::pending().await,
+            }
+        })
+    });
+    let herdr = module(values, calls.clone())
+        .async_function("hc", move |a| {
+            let args = strings(a.get(0));
+            let is_send = args.first().map(String::as_str) == Some("send");
+            Ok(async move {
+                if is_send {
+                    // Simulate slow `hc send` / CLI JSONL flush: still pending when the first frame paints!
+                    std::future::pending::<()>().await;
+                }
+                Ok(to_host(&json!({"code": 0, "stdout": "", "stderr": ""})))
+            })
+        })
+        .async_function("exec", move |_| {
+            Ok(std::future::ready(Ok(to_host(&json!({"code": 0, "stdout": "UNCHANGED\tclaude\tsess-1\t0\t/tmp/s.jsonl\n", "stderr": ""})))))
+        });
+    herdr_shell::policy::set_default(
+        Policy::new()
+            .with_host_module(herdr).unwrap()
+            .with_host_module(test_cmd).unwrap(),
+    );
+
+    let window = cx.add_window(|_, _| Empty);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let view = visual.update(|window, cx| {
+        let root = runtime.try_load(staged.0.clone(), window, cx).unwrap();
+        let view: gpui::Entity<herdr_shell::ScriptView> = root.read(cx).content().clone().downcast().unwrap();
+        window.replace_root(cx, |_, _| RootedView(root));
+        view
+    });
+    visual.run_until_parked();
+
+    let draw = |visual: &mut gpui::VisualTestContext| {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.read(cx).snapshot().unwrap().debug_tree()
+        })
+    };
+
+    // Send while terminal is still "done" and `hc send` has not even returned yet.
+    cmd_tx.try_send("send".into()).unwrap();
+    visual.run_until_parked();
+    let tree = draw(&mut visual);
+    assert!(tree.contains("你好，立即显示"), "expected optimistic user message immediately on frame 0:\n{tree}");
+
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
 fn mod_code_revisions_share_successes_and_failures_without_poisoning_old_copies(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

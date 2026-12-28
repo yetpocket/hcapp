@@ -17,7 +17,7 @@ const syncSrc = (await readFile(new URL("../defaults/mods/chat/terminal-sync.js"
   .replace(/^export /gm, "");
 const sync = new Function(
   "isImagePath", "categorizeToolName", "computeDiffSummary", "extractProposedPlan", "estimateContextLimit", "cleanProviderError", "claudeRetryInfo",
-  `${syncSrc}\nreturn { createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines, buildInteractiveLaunchCommand };`,
+  `${syncSrc}\nreturn { createTranscriptState, appendClaudeTranscriptLines, appendCodexTranscriptLines, buildInteractiveLaunchCommand, reconcilePendingPrompts, observePendingPromptsStatus, pruneSettledPendingPrompts };`,
 )(
   providers.isImagePath,
   providers.categorizeToolName,
@@ -111,3 +111,97 @@ test("Codex native transcript records model_context_window when present", () => 
   const meter = commands.computeContextMeter(state.usage, "gpt-5.3-codex", { configuredMaxContext: 936000 });
   expect(meter).toMatchObject({ used: 50000, max: 272000, percent: 18 });
 });
+
+test("optimistic pending prompt stays visible immediately when sent while terminal status is done", () => {
+  const t0 = 1_700_000_000_000;
+  const pending = [{
+    id: "u-1",
+    text: "你好",
+    formattedText: "你好",
+    at: t0,
+    sentAt: null as number | null,
+    sentStatus: "done",
+    sentTurn: 2,
+    sawCoreWorking: false,
+    sawNonWorkingAfterSend: false,
+    baseMsgCount: 2,
+    baseLastMsgId: "ta-2",
+  }];
+  const doneTerm = { status: "done", turn: 2 };
+
+  // Frame 0 in render() right after pressing Enter: must NOT clear because status is still "done" from previous turn.
+  expect(sync.observePendingPromptsStatus(pending, doneTerm)).toBe(false);
+  expect(sync.pruneSettledPendingPrompts(pending, doneTerm, t0, { allowSettled: false })).toHaveLength(1);
+
+  // Immediately after `hc send` completes (before CLI transitions status to working or writes JSONL): must stay visible.
+  pending[0].sentAt = t0 + 80;
+  expect(sync.pruneSettledPendingPrompts(pending, doneTerm, t0 + 100, { allowSettled: true })).toHaveLength(1);
+
+  // Once core reports working, sawCoreWorking flips true and prompt remains visible until transcript matches.
+  expect(sync.observePendingPromptsStatus(pending, { status: "working", turn: 2 })).toBe(true);
+  expect(pending[0].sawCoreWorking).toBe(true);
+  expect(sync.pruneSettledPendingPrompts(pending, { status: "working", turn: 2 }, t0 + 400, { allowSettled: true })).toHaveLength(1);
+
+  // If the command produced no JSONL user message and core transitions working -> done, pollTerminal prunes it cleanly.
+  expect(sync.pruneSettledPendingPrompts(pending, { status: "done", turn: 3 }, t0 + 1500, { allowSettled: true })).toHaveLength(0);
+});
+
+test("reconcilePendingPrompts handles repeated short messages, attachments, and rapid consecutive sends", () => {
+  const t0 = 1_700_000_000_000;
+  const existing = [
+    { id: "tu-1", role: "user", text: "ok", at: t0 - 3000 },
+    { id: "ta-2", role: "assistant", text: "done", at: t0 - 1000 },
+  ];
+
+  // Sending "ok" again 3 seconds later must NOT falsely match turn 1's "ok".
+  const p1 = {
+    id: "p-1",
+    text: "ok",
+    formattedText: "ok",
+    at: t0,
+    baseMsgCount: existing.length,
+    baseLastMsgId: "ta-2",
+  };
+  const p2 = {
+    id: "p-2",
+    text: "check this",
+    formattedText: "[Attached image: /tmp/a.png]\n\ncheck this",
+    at: t0 + 50,
+    baseMsgCount: existing.length,
+    baseLastMsgId: "ta-2",
+  };
+  expect(sync.reconcilePendingPrompts([p1, p2], existing).map((p: any) => p.id)).toEqual(["p-1", "p-2"]);
+
+  // Once the new "ok" lands in the transcript, only p1 is reconciled while p2 stays visible.
+  const afterFirst = [...existing, { id: "tu-3", role: "user", text: "ok", at: t0 + 200 }];
+  expect(sync.reconcilePendingPrompts([p1, p2], afterFirst).map((p: any) => p.id)).toEqual(["p-2"]);
+
+  // Once the attachment message lands with formattedText, p2 reconciles cleanly too.
+  const afterSecond = [...afterFirst, { id: "tu-4", role: "user", text: "[Attached image: /tmp/a.png]\n\ncheck this", at: t0 + 400 }];
+  expect(sync.reconcilePendingPrompts([p1, p2], afterSecond)).toEqual([]);
+});
+
+test("optimistic pending prompt sent while working survives brief gap before steered turn starts", () => {
+  const t0 = 1_700_000_000_000;
+  const pending = [{
+    id: "u-steer",
+    text: "顺便改一下测试",
+    formattedText: "顺便改一下测试",
+    at: t0,
+    sentAt: t0 + 50,
+    sentStatus: "working",
+    sentTurn: 4,
+    sawCoreWorking: false,
+    sawNonWorkingAfterSend: false,
+    baseMsgCount: 8,
+    baseLastMsgId: "ta-8",
+  }];
+
+  // Previous turn briefly finishes 200ms after send: must NOT immediately drop steered message.
+  sync.observePendingPromptsStatus(pending, { status: "done", turn: 5 });
+  expect(sync.pruneSettledPendingPrompts(pending, { status: "done", turn: 5 }, t0 + 250, { allowSettled: true })).toHaveLength(1);
+
+  // If still not working 2.5s after send and transcript never got it (e.g. TUI command), prune it.
+  expect(sync.pruneSettledPendingPrompts(pending, { status: "done", turn: 5 }, t0 + 2500, { allowSettled: true })).toHaveLength(0);
+});
+

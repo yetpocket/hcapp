@@ -235,6 +235,13 @@ function cleanUserText(raw) {
   return s.trim();
 }
 
+function cleanRecapText(raw) {
+  let s = String(raw ?? "").trim();
+  // Hide the trailing CLI config hint in Chat UI.
+  s = s.replace(/\s*\(turn off recaps in \/config\)\s*$/i, "");
+  return s.trim();
+}
+
 function extractUserAttachments(raw) {
   const attachments = [];
   const kept = [];
@@ -465,6 +472,25 @@ export function appendClaudeTranscriptLines(state, chunk) {
         });
         state._assistant = null;
         changed = true;
+      } else if (obj.subtype === "away_summary") {
+        const raw = typeof obj.content === "string"
+          ? obj.content
+          : Array.isArray(obj.content)
+            ? obj.content.map(b => (typeof b === "string" ? b : b?.text ?? "")).join("\n")
+            : "";
+        const text = cleanRecapText(raw);
+        if (text) {
+          state.messages.push({
+            id: obj.uuid || `sys-${++state._seq}`,
+            role: "system",
+            kind: "recap",
+            title: "Recap",
+            text,
+            at,
+          });
+          state._assistant = null;
+          changed = true;
+        }
       } else if (obj.subtype === "turn_duration" && typeof obj.durationMs === "number" && state._assistant) {
         state._assistant.durationMs = obj.durationMs;
         changed = true;
@@ -1132,7 +1158,7 @@ def project_claude(o):
     if t == "permission-mode":
         return {"type": "permission-mode", "permissionMode": o.get("permissionMode")}, False
     if t == "system":
-        if o.get("subtype") in ("compact_boundary", "turn_duration", "api_error"):
+        if o.get("subtype") in ("compact_boundary", "turn_duration", "api_error", "away_summary"):
             return o, False
         return None, False
     if t not in ("user", "assistant"):
@@ -1310,6 +1336,103 @@ fi
 
 printf 'EMPTY\\t0\\t0\\n'
 `;
+
+const normPromptText = s => String(s ?? "").replace(/\r\n/g, "\n").trim();
+
+function candidateStartIndex(messages, pending) {
+  if (!Array.isArray(messages) || !messages.length) return 0;
+  if (pending?.baseLastMsgId) {
+    const idx = messages.findIndex(m => m && m.id === pending.baseLastMsgId);
+    if (idx >= 0) return idx + 1;
+  }
+  if (typeof pending?.baseMsgCount === "number" && pending.baseMsgCount >= 0 && pending.baseMsgCount <= messages.length) {
+    return pending.baseMsgCount;
+  }
+  return -1;
+}
+
+// Filters out optimistic prompts that have already appeared in the synced transcript.
+// Each transcript user message can satisfy at most one pending prompt, and only
+// messages recorded after the prompt's baseline (`baseLastMsgId` / `baseMsgCount`)
+// are eligible — so repeating a short message ("ok") never falsely matches an older turn.
+export function reconcilePendingPrompts(pendingPrompts, transcriptMessages) {
+  if (!Array.isArray(pendingPrompts) || !pendingPrompts.length) return [];
+  const messages = Array.isArray(transcriptMessages) ? transcriptMessages : [];
+  if (!messages.length) return pendingPrompts.slice();
+
+  const consumed = new Set();
+  const remaining = [];
+  for (const p of pendingPrompts) {
+    if (!p) continue;
+    const pText = normPromptText(p.text);
+    const pFormatted = normPromptText(p.formattedText);
+    const startIdx = candidateStartIndex(messages, p);
+    let matchedIdx = -1;
+    for (let i = startIdx >= 0 ? startIdx : 0; i < messages.length; i++) {
+      if (consumed.has(i)) continue;
+      const m = messages[i];
+      if (!m || m.role !== "user") continue;
+      if (startIdx < 0 && (m.at ?? 0) < (p.at ?? 0) - 10000) continue;
+      const mText = normPromptText(m.text);
+      if ((pText.length > 0 && mText === pText) || (pFormatted.length > 0 && mText === pFormatted)) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx >= 0) {
+      consumed.add(matchedIdx);
+    } else {
+      remaining.push(p);
+    }
+  }
+  return remaining;
+}
+
+// Tracks status transitions for optimistic prompts after they were submitted.
+// Returns true when herdr-core is actively reporting `working` for the new turn
+// (so the temporary `chat.working` hint can be cleared).
+export function observePendingPromptsStatus(pendingPrompts, termInfo) {
+  if (!Array.isArray(pendingPrompts) || !pendingPrompts.length) return false;
+  const st = termInfo?.status ?? null;
+  let coreWorking = false;
+  for (const p of pendingPrompts) {
+    if (!p) continue;
+    if (st === "working") {
+      coreWorking = true;
+      if (p.sentStatus !== "working" || (p.sentAt !== null && p.sawNonWorkingAfterSend)) {
+        p.sawCoreWorking = true;
+      }
+    } else if (p.sentAt !== null) {
+      p.sawNonWorkingAfterSend = true;
+    }
+  }
+  return coreWorking;
+}
+
+// Drops optimistic prompts that can no longer be expected to appear in JSONL
+// (e.g. TUI-only slash commands like `/compact` that finish a turn without writing
+// a normal user record) or timed out. Never clears a prompt merely because the
+// terminal still carries its pre-send status (such as `"done"` from the previous turn).
+export function pruneSettledPendingPrompts(pendingPrompts, termInfo, now = Date.now(), { allowSettled = false } = {}) {
+  if (!Array.isArray(pendingPrompts) || !pendingPrompts.length) return [];
+  const st = termInfo?.status ?? null;
+  const curTurn = typeof termInfo?.turn === "number" ? termInfo.turn : null;
+  return pendingPrompts.filter(p => {
+    if (!p) return false;
+    if (now - (p.at ?? 0) > 20000 && st !== "working") return false;
+    if (!allowSettled || p.sentAt === null || p.sentAt === undefined) return true;
+    if (p.sentStatus === "working") {
+      const settledAfterSteer = st !== "working" && (p.sawCoreWorking || now - p.sentAt >= 2000);
+      return !settledAfterSteer;
+    }
+    const turnAdvanced = p.sentTurn !== null && curTurn !== null && curTurn > p.sentTurn;
+    const newlyDone = st === "done" && p.sentStatus !== "done";
+    const newlyBlocked = st === "blocked" && p.sentStatus !== "blocked";
+    const finishedWorking = Boolean(p.sawCoreWorking && st !== "working");
+    return !(turnAdvanced || newlyDone || newlyBlocked || finishedWorking);
+  });
+}
+
 
 // POSIX shell script run via `exec("sh", ["-c", SESSION_POLL_SCRIPT, "sh", pid, cwd, hintPath, byteOffset, providerHint], { on: machine })`.
 // Resolves the live Claude Code or Codex transcript file for a terminal PID and returns only new bytes.
