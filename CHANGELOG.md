@@ -1,5 +1,17 @@
 # Herdr changelog
 
+## [0.1.22] - 2026-12-28
+
+### New
+- Chat and New Agent discover the gateway's current models, including newly added models, on local and remote machines. (`8fb58d3`)
+- Select terminal menu options directly in Chat, including choices below a divider and custom answers. (`122e039`)
+- Clicking a file in Files opens its preview in a center tab, like Changes. (`2c6a898`)
+- Stop and remove agents directly from Needs you rows. (`ede28e4`)
+
+### Fixed
+- Chat's timeline indicator follows scrolling, and scrolling upward after Jump to latest stays near the latest message, even in long conversations. (`8fb58d3`, `122e039`)
+- Removed Chat's draft-stash button, command and shortcut; existing saved stash data is left untouched. (`122e039`)
+
 ## [0.1.21] - 2026-12-25
 
 ### New
