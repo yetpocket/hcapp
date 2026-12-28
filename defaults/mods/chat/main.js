@@ -3537,16 +3537,21 @@ export default class Chat extends View {
   renderWorkLog(t, msg) {
     const items = Array.isArray(msg.work) ? msg.work : [];
     if (!items.length) return null;
+    const oneLine = (text, max = 140) => {
+      const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+      return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+    };
     const expanded = this.expandedWork.has(msg.id);
     const running = items.find(w => w.status === "running");
     const totalAdded = items.reduce((acc, w) => acc + (w.diff?.added ?? 0), 0);
     const totalRemoved = items.reduce((acc, w) => acc + (w.diff?.removed ?? 0), 0);
+    const runningDetail = running?.detail ? oneLine(running.detail, 120) : "";
     const summary = running
-      ? `${running.title}${running.detail ? `: ${running.detail}` : "…"}`
+      ? `${oneLine(running.title, 40)}${runningDetail ? `: ${runningDetail}` : "…"}`
       : `${items.length} ${items.length === 1 ? "step" : "steps"}${msg.durationMs ? ` · ${formatDuration(msg.durationMs)}` : ""}`;
 
     return v_flex().mb(8).gap(4)
-      .child(h_flex().id(`work-toggle-${msg.id}`).h(24).px(8).gap(6).self_start().items_center().rounded(6).cursor_pointer()
+      .child(h_flex().id(`work-toggle-${msg.id}`).h(24).max_w_full().overflow_hidden().px(8).gap(6).self_start().items_center().rounded(6).cursor_pointer()
         .bg(alpha(t.raised, "88")).hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (expanded) this.expandedWork.delete(msg.id);
@@ -3554,25 +3559,27 @@ export default class Chat extends View {
           cx.notify();
         })
         .child(running
-          ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)
-          : svg("mods/chat/wrench.svg").size(12).text_color(t.dim))
-        .child(div().max_w(460).truncate().text_size(11.5).text_color(t.muted).child(summary))
+          ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)
+          : svg("mods/chat/wrench.svg").size(12).flex_none().text_color(t.dim))
+        .child(div().max_w(460).min_w(0).truncate().whitespace_nowrap().text_size(11.5).text_color(t.muted).child(summary))
         .when(totalAdded > 0 || totalRemoved > 0, el => el.child(
-          h_flex().gap(4).items_center().text_size(10.5).font_medium()
+          h_flex().gap(4).flex_none().items_center().text_size(10.5).font_medium()
             .when(totalAdded > 0, b => b.child(div().text_color(t.done).child(`+${totalAdded}`)))
             .when(totalRemoved > 0, b => b.child(div().text_color(t.blocked).child(`-${totalRemoved}`)))
         ))
-        .child(svg(`mods/workspace-chrome/chevron-${expanded ? "down" : "right"}.svg`).size(12).text_color(t.dim)))
+        .child(svg(`mods/workspace-chrome/chevron-${expanded ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim)))
       .when(expanded, el => el.child(
         v_flex().id(`work-body-${msg.id}`).pl(10).gap(6).border_l(2).border_color(t.border)
           .children(items.map((w, idx) => {
             const stepKey = `${msg.id}:${idx}`;
-            const hasExpandable = Boolean(w.output || w.diff?.preview || (w.kind === "thinking" && w.detail));
+            const multilineCommand = Boolean(w.command && String(w.command).includes("\n"));
+            const hasExpandable = Boolean(w.output || w.diff?.preview || multilineCommand || (w.kind === "thinking" && w.detail));
             const stepOpen = this.expandedSteps.has(stepKey) || items.length <= 3;
             const stepText = [w.title, w.command || w.filePath || w.detail, w.diff?.preview, w.output].filter(Boolean).join("\n");
+            const headerDetail = w.kind !== "thinking" ? oneLine(w.filePath || w.command || w.detail || "", 160) : "";
             return v_flex().id(`work-${msg.id}-${idx}`).p(8).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.border)
               .hover(s => s.border_color(t.input))
-              .child(h_flex().gap(6).items_center().text_size(11.5)
+              .child(h_flex().gap(6).min_w(0).items_center().text_size(11.5)
                 .when(hasExpandable, b => b.cursor_pointer().on_click((_e, cx) => {
                   cx.stop_propagation();
                   if (this.expandedSteps.has(stepKey)) this.expandedSteps.delete(stepKey);
@@ -3580,20 +3587,24 @@ export default class Chat extends View {
                   cx.notify();
                 }))
                 .child(this.workItemIcon(w, t))
-                .child(div().font_medium().text_color(t.foreground).child(w.title))
-                .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
-                  .child(w.kind !== "thinking" ? (w.filePath || w.command || w.detail || "") : ""))
+                .child(div().flex_none().whitespace_nowrap().font_medium().text_color(t.foreground).child(oneLine(w.title, 48)))
+                .child(div().flex_1().min_w(0).truncate().whitespace_nowrap().text_color(t.muted)
+                  .child(headerDetail))
                 .when(Boolean(w.diff && (w.diff.added || w.diff.removed)), b => b.child(
                   h_flex().gap(4).flex_none().items_center().text_size(10.5).font_medium()
                     .when(w.diff.added > 0, d => d.child(div().text_color(t.done).child(`+${w.diff.added}`)))
                     .when(w.diff.removed > 0, d => d.child(div().text_color(t.blocked).child(`-${w.diff.removed}`)))
                 ))
                 .when(typeof w.exitCode === "number" && w.exitCode !== 0, b => b.child(
-                  div().px(4).rounded(4).bg(alpha(t.blocked, "20")).text_size(10).text_color(t.blocked).child(`exit ${w.exitCode}`)
+                  div().flex_none().px(4).rounded(4).bg(alpha(t.blocked, "20")).text_size(10).text_color(t.blocked).child(`exit ${w.exitCode}`)
                 ))
                 .when(Boolean(stepText), b => b.child(this.copyButton(t, `work-${msg.id}-${idx}`, stepText, "Copy step"))))
               .when(stepOpen && Boolean(w.detail && w.kind === "thinking"), el => el.child(
                 div().text_size(11.5).text_color(t.muted).child(w.detail)
+              ))
+              .when(stepOpen && multilineCommand, el => el.child(
+                div().mt(2).p(6).rounded(6).bg(t.background).text_size(11).text_color(t.muted)
+                  .child(TextView.html(`work-cmd-${msg.id}-${idx}`, preTextHtml(w.command)).selectable(true).on_selection_change(s => this.trackSelection(s)))
               ))
               .when(stepOpen && Boolean(w.diff?.preview), el => el.child(
                 v_flex().mt(2).p(6).gap(1).rounded(6).bg(t.background).border(1).border_color(t.border).text_size(11)

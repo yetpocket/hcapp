@@ -257,4 +257,24 @@ test("fresh New Agent launch prompt honors extended launchTimeoutMs while CLI bo
   expect(sync.pruneSettledPendingPrompts(launchPending, { status: "idle" }, t0 + 61000, { allowSettled: true })).toHaveLength(0);
 });
 
+test("multi-line Bash tool commands collapse to a single-line summary detail without newlines", () => {
+  const state = sync.createTranscriptState("claude");
+  const cmd = "python3 - <<'EOF'\nimport json,os,glob,time\np=os.path.expanduser('~/.botmux/data/sessions.json')\nd=json.load(open(p))\nEOF";
+  sync.appendClaudeTranscriptLines(state, JSON.stringify({
+    type: "assistant",
+    uuid: "a-bash",
+    message: {
+      id: "m-bash",
+      model: "claude-sonnet-4-6",
+      content: [{ type: "tool_use", id: "tool-1", name: "Bash", input: { command: cmd } }],
+    },
+  }) + "\n");
+  const work = state.messages[0]?.work?.[0];
+  expect(work).toBeDefined();
+  expect(work.title).toBe("Bash");
+  expect(work.detail).not.toContain("\n");
+  expect(work.detail).toContain("python3 - <<'EOF' import json,os,glob,time");
+  expect(work.command).toBe(cmd);
+});
+
 

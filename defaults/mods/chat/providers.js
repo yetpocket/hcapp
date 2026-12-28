@@ -637,17 +637,22 @@ function extractTodosFromToolInput(name, input) {
   return null;
 }
 
+function singleLineSummary(text, max = 120) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
 function summarizeToolInput(name, input) {
   if (!input || typeof input !== "object") return "";
-  if (typeof input.command === "string") return input.command.slice(0, 120);
-  if (typeof input.file_path === "string") return input.file_path;
-  if (typeof input.path === "string") return input.path;
-  if (typeof input.pattern === "string") return input.pattern;
-  if (typeof input.query === "string") return input.query;
-  if (typeof input.url === "string") return input.url;
-  if (typeof input.description === "string") return input.description.slice(0, 100);
+  if (typeof input.command === "string") return singleLineSummary(input.command, 120);
+  if (typeof input.file_path === "string") return singleLineSummary(input.file_path, 140);
+  if (typeof input.path === "string") return singleLineSummary(input.path, 140);
+  if (typeof input.pattern === "string") return singleLineSummary(input.pattern, 120);
+  if (typeof input.query === "string") return singleLineSummary(input.query, 120);
+  if (typeof input.url === "string") return singleLineSummary(input.url, 140);
+  if (typeof input.description === "string") return singleLineSummary(input.description, 100);
   const firstStr = Object.values(input).find(v => typeof v === "string" && v.trim());
-  return typeof firstStr === "string" ? firstStr.slice(0, 100) : "";
+  return typeof firstStr === "string" ? singleLineSummary(firstStr, 100) : "";
 }
 
 function truncateText(text, max = 1600) {
@@ -1047,7 +1052,7 @@ function applyCodexEvent(state, ev) {
         toolCategory: "command",
         title: "Shell",
         command: String(item.command ?? ""),
-        detail: String(item.command ?? "").slice(0, 160),
+        detail: singleLineSummary(item.command ?? "", 160),
         output: truncateText(item.aggregated_output ?? "", 1600),
         exitCode: typeof item.exit_code === "number" ? item.exit_code : null,
         status: done ? (failed ? "error" : "done") : "running",
@@ -1239,7 +1244,7 @@ export function applyCodexAppServerNotification(state, method, params) {
         toolCategory: "command",
         title: "Shell",
         command: String(item.command ?? ""),
-        detail: String(item.command ?? "").slice(0, 160),
+        detail: singleLineSummary(item.command ?? "", 160),
         output: truncateText(item.aggregatedOutput ?? "", 1600),
         exitCode,
         status: status === "done" && failed ? "error" : status,

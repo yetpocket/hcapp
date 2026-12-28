@@ -193,17 +193,22 @@ function truncateText(text, max = 1200) {
   return s.length > max ? `${s.slice(0, max)}\n…` : s;
 }
 
+function singleLineSummary(text, max = 120) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
 function summarizeToolInput(name, input) {
   if (!input || typeof input !== "object") return "";
-  if (typeof input.command === "string") return input.command.slice(0, 120);
-  if (typeof input.file_path === "string") return input.file_path;
-  if (typeof input.path === "string") return input.path;
-  if (typeof input.pattern === "string") return input.pattern;
-  if (typeof input.query === "string") return input.query;
-  if (typeof input.url === "string") return input.url;
-  if (typeof input.description === "string") return input.description.slice(0, 100);
+  if (typeof input.command === "string") return singleLineSummary(input.command, 120);
+  if (typeof input.file_path === "string") return singleLineSummary(input.file_path, 140);
+  if (typeof input.path === "string") return singleLineSummary(input.path, 140);
+  if (typeof input.pattern === "string") return singleLineSummary(input.pattern, 120);
+  if (typeof input.query === "string") return singleLineSummary(input.query, 120);
+  if (typeof input.url === "string") return singleLineSummary(input.url, 140);
+  if (typeof input.description === "string") return singleLineSummary(input.description, 100);
   const firstStr = Object.values(input).find(v => typeof v === "string" && v.trim());
-  return typeof firstStr === "string" ? firstStr.slice(0, 100) : "";
+  return typeof firstStr === "string" ? singleLineSummary(firstStr, 100) : "";
 }
 
 function extractTextContent(content) {
@@ -969,7 +974,7 @@ export function appendCodexTranscriptLines(state, chunk) {
         parsedArgs = typeof p.arguments === "string" ? JSON.parse(p.arguments) : (p.arguments ?? p.input);
         detail = summarizeToolInput(p.name, parsedArgs);
       } catch {
-        detail = String(p.arguments ?? p.input ?? "").slice(0, 120);
+        detail = singleLineSummary(p.arguments ?? p.input ?? "", 120);
       }
       const details = extractToolDetails(p.name, parsedArgs);
       if (String(p.name ?? "").toLowerCase() === "apply_patch") {
