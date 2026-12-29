@@ -235,6 +235,11 @@ function cleanUserText(raw) {
   s = s.replace(/<local-command-stderr>[\s\S]*?<\/local-command-stderr>/g, "");
   s = s.replace(/<command-name>[\s\S]*?<\/command-name>/g, "");
   s = s.replace(/<command-message>[\s\S]*?<\/command-message>/g, "");
+  // Some Claude Code setups wrap typed/pasted prompts in a pasted_content tag
+  // in the transcript that the terminal never shows. Unwrap it so Chat matches
+  // the terminal and optimistic prompts reconcile with the transcript entry.
+  s = s.replace(/<pasted_content\b[^>]*>/g, "");
+  s = s.replace(/<\/pasted_content\b[^>]*>/g, "");
   s = s.replace(/<command-args>[\s\S]*?<\/command-args>/g, "");
   return s.trim();
 }

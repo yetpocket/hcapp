@@ -397,6 +397,34 @@ test("reconcilePendingPrompts handles repeated short messages, attachments, and 
   expect(sync.reconcilePendingPrompts([p1, p2], afterSecond)).toEqual([]);
 });
 
+test("pasted_content wrappers in the transcript are unwrapped so the prompt reconciles once", () => {
+  const t0 = 1_700_000_000_000;
+  const text = "1. merge feat/gm_opt然后push\n2. 修复TestPickerNext\n3. 只在ip场景使用";
+  const state = sync.createTranscriptState("claude");
+  const line = JSON.stringify({
+    type: "user",
+    uuid: "tu-pasted",
+    timestamp: new Date(t0).toISOString(),
+    message: {
+      role: "user",
+      content: `\n\n<pasted_content id="4be3">\n${text}\n</pasted_content id="4be3">\n`,
+    },
+  });
+  expect(sync.appendClaudeTranscriptLines(state, `${line}\n`)).toBe(true);
+  expect(state.messages).toHaveLength(1);
+  expect(state.messages[0].text).toBe(text);
+
+  const pending = {
+    id: "u-1",
+    text,
+    formattedText: text,
+    at: t0,
+    baseMsgCount: 0,
+    baseLastMsgId: null,
+  };
+  expect(sync.reconcilePendingPrompts([pending], state.messages)).toEqual([]);
+});
+
 test("optimistic pending prompt sent while working survives brief gap before steered turn starts", () => {
   const t0 = 1_700_000_000_000;
   const pending = [{
