@@ -94,6 +94,87 @@ export function lastMeaningfulTerminalLine(rawScreen) {
   return lines[lines.length - 1]?.trim() || "";
 }
 
+/**
+ * Text currently sitting in the bottom composer box (draft restored by an
+ * interrupt, or typed directly in the TUI), or "" when the composer is empty.
+ * Only reads the box between the last two horizontal dividers above the
+ * status bar, so echoed prompts in the transcript above are ignored.
+ */
+export function terminalComposerDraft(rawScreen) {
+  const lines = normalizeScreenLines(rawScreen);
+  if (!lines.length) return "";
+  const tail = lines.slice(-40);
+
+  let bottom = -1;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const t = tail[i].trim();
+    if (!t || STATUS_CHROME_RE.test(t)) continue;
+    if (BOX_BORDER_RE.test(t)) { bottom = i; break; }
+    return "";
+  }
+  if (bottom < 0) return "";
+
+  let top = -1;
+  for (let i = bottom - 1; i >= Math.max(0, bottom - 12); i--) {
+    if (BOX_BORDER_RE.test(tail[i].trim())) { top = i; break; }
+  }
+  if (top < 0) return "";
+
+  const box = tail.slice(top + 1, bottom);
+  const firstIdx = box.findIndex(l => l.trim());
+  if (firstIdx < 0) return "";
+  const m = box[firstIdx].match(CURSOR_RE);
+  if (!m) return "";
+  const parts = [m[2].trim()];
+  for (let i = firstIdx + 1; i < box.length; i++) {
+    const t = box[i].trim();
+    if (t) parts.push(t);
+  }
+  const text = parts.filter(Boolean).join("\n").trim();
+  if (!text) return "";
+  if (/^Press up to edit queued messages$/i.test(text)) return "";
+  if (/^Ask Codex to do anything$/i.test(text)) return "";
+  return text;
+}
+
+/**
+ * Keys that clear a restored or typed TUI composer draft, or null when the
+ * composer is empty. Claude Code clears its draft on a double Esc, but a
+ * double Esc on an empty composer opens the rewind menu, so callers must
+ * send these only when a draft is present.
+ */
+export function buildComposerDraftClearKeys(rawScreen) {
+  return terminalComposerDraft(rawScreen) ? ["esc", "esc"] : null;
+}
+
+function compactDraftText(text) {
+  return String(text ?? "").replace(/\s+/g, "").trim();
+}
+
+/**
+ * Whether the composer draft is the prompt an interrupt restored (or the
+ * collapsed "[Pasted text #N +M lines]" stand-in for a long one), rather than
+ * something the person typed directly in the terminal TUI.
+ */
+export function isStoppedPromptDraft(draft, stoppedTexts = []) {
+  const raw = String(draft ?? "").trim();
+  if (!raw) return false;
+  const candidates = Array.isArray(stoppedTexts) ? stoppedTexts : [];
+  if (!candidates.length) return false;
+  if (/^\[Pasted text #\d+(?:\s+\+\d+ lines?)?\]$/.test(raw)) return true;
+  const compact = compactDraftText(raw);
+  if (!compact) return false;
+  return candidates.some(t => {
+    const c = compactDraftText(t);
+    if (!c) return false;
+    if (c === compact) return true;
+    // Attachment lines are stripped from the transcript copy of a prompt but
+    // stay in the TUI composer, so a draft that adds "[Attached ...]" lines
+    // still counts as the restored prompt.
+    return c.length >= 4 && compact.includes(c) && /\[Attached\s/.test(raw);
+  });
+}
+
 function stripBoxEdges(line) {
   return line
     .replace(/^\s*[│┃║]\s?/, "")

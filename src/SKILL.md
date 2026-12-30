@@ -136,7 +136,8 @@ from its live process tree (`~/.claude/sessions/<pid>.json` →
 `~/.claude/projects/.../<sessionId>.jsonl`, or Codex rollout `.jsonl`) on local
 and remote machines, renders structured replies, thinking, tool calls, diffs,
 todos and context usage, sends prompts via `hc send`, interrupts via
-`hc interrupt`, and parses live TUI approval/question/plan/trust prompts from
+`hc interrupt` (also clearing the prompt Claude restores into its TUI composer
+after a stop, so an edited resend is not pasted onto the old draft), and parses live TUI approval/question/plan/trust prompts from
 `terminalRows` / `hc read` to answer them via `hc keys`. Numbered menus, including
 choices separated by a divider, can be selected directly in Chat; custom answers
 select the terminal's “Type something” option before being sent. Each tab remembers its

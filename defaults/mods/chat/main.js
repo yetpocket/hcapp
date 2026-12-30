@@ -28,6 +28,7 @@ import {
 import {
   rowsToPlainText, parseTerminalScreenPrompt, extractTerminalScreenError,
   mergeTerminalPrompt, buildTerminalPromptResponseActions, lastMeaningfulTerminalLine,
+  terminalComposerDraft, buildComposerDraftClearKeys, isStoppedPromptDraft,
 } from "./terminal-prompt.js";
 import {
   BUILTIN_COMMANDS, detectTrigger, applyCompletion, filterItems,
@@ -2270,6 +2271,7 @@ export default class Chat extends View {
     cx.spawn(async cx => {
       try {
         const cmd = provider === "codex" ? `/model ${model}` : `/model ${model}`;
+        await this.clearStoppedComposerDraft(ctx.terminalId, provider, cx);
         await hc(["send", "--force", "--", ctx.terminalId, cmd]);
         this.pickerOpen = false;
         this.pollActiveTerminal(cx, true);
@@ -2318,7 +2320,10 @@ export default class Chat extends View {
         }
         if (runningProvider === "claude" || runningProvider === "codex") {
           cx.spawn(async cx => {
-            try { await hc(["send", "--force", "--", ctx.terminalId, "/clear"]); } catch {}
+            try {
+              await this.clearStoppedComposerDraft(ctx.terminalId, runningProvider, cx);
+              await hc(["send", "--force", "--", ctx.terminalId, "/clear"]);
+            } catch {}
             this.pollActiveTerminal(cx, true);
           });
         }
@@ -2364,7 +2369,10 @@ export default class Chat extends View {
         const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
         if (runningProvider === "claude") {
           cx.spawn(async cx => {
-            try { await hc(["send", "--force", "--", ctx.terminalId, "/plan"]); } catch {}
+            try {
+              await this.clearStoppedComposerDraft(ctx.terminalId, runningProvider, cx);
+              await hc(["send", "--force", "--", ctx.terminalId, "/plan"]);
+            } catch {}
             this.pollActiveTerminal(cx, true);
           });
         }
@@ -2378,7 +2386,10 @@ export default class Chat extends View {
         const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
         if (runningProvider === "claude" || runningProvider === "codex") {
           cx.spawn(async cx => {
-            try { await hc(["send", "--force", "--", ctx.terminalId, "/compact"]); } catch {}
+            try {
+              await this.clearStoppedComposerDraft(ctx.terminalId, runningProvider, cx);
+              await hc(["send", "--force", "--", ctx.terminalId, "/compact"]);
+            } catch {}
             this.pollActiveTerminal(cx, true);
           });
           return;
@@ -2510,6 +2521,95 @@ export default class Chat extends View {
     cx.notify();
   }
 
+  // Claude Code restores the interrupted prompt into its TUI composer after
+  // Esc. If it is left there, the next hc send pastes the new message onto the
+  // old draft and both go out as one turn. Clear only a detected draft: a
+  // double Esc on an empty composer opens Claude's rewind menu. Interrupts and
+  // clears are chained per terminal so a send waits for them and two callers
+  // never press Esc on an empty composer.
+  enqueueComposerOp(terminalId, op) {
+    const sync = this.ensureTermSync(terminalId);
+    const previous = sync.composerClearPromise ?? Promise.resolve();
+    const run = previous.catch(() => {}).then(op);
+    sync.composerClearPromise = run.catch(() => false);
+    return run;
+  }
+
+  clearTerminalComposerDraft(terminalId, provider, stoppedTexts = [], cx = null) {
+    if (!terminalId || provider === "codex") return Promise.resolve(false);
+    return this.enqueueComposerOp(terminalId, () =>
+      this.clearTerminalComposerDraftNow(terminalId, stoppedTexts, cx, false));
+  }
+
+  clearStoppedComposerDraft(terminalId, provider, cx = null) {
+    if (!terminalId || provider === "codex") return Promise.resolve(false);
+    const sync = this.termSync.get(terminalId);
+    const stoppedTexts = sync?.stoppedDraftTexts?.length
+      ? sync.stoppedDraftTexts
+      : this.stoppedPromptTexts(sync);
+    return this.clearTerminalComposerDraft(terminalId, provider, stoppedTexts, cx);
+  }
+
+  async clearTerminalComposerDraftNow(terminalId, stoppedTexts = [], cx = null, waitForRestore = false) {
+    const readScreen = async () => {
+      const live = this.readLiveTerminalRows(terminalId);
+      if (typeof live === "string") return live;
+      try {
+        const r = await hc(["read", terminalId]);
+        if (r.code === 0) return stripAnsi(r.stdout ?? "").replace(/\r/g, "");
+      } catch {}
+      return null;
+    };
+    let screen = await readScreen();
+    if (screen === null) return false;
+    let draft = terminalComposerDraft(screen);
+    for (let attempt = 0; !draft && waitForRestore && attempt < 3 && cx && typeof cx.sleep === "function"; attempt++) {
+      // Claude restores the interrupted draft asynchronously after Esc.
+      await cx.sleep(150);
+      screen = await readScreen();
+      if (screen === null) return false;
+      draft = terminalComposerDraft(screen);
+    }
+    if (!draft || !isStoppedPromptDraft(draft, stoppedTexts)) return false;
+    const keys = buildComposerDraftClearKeys(screen);
+    if (!keys) return false;
+    try {
+      await hc(["keys", terminalId, ...keys]);
+      const sync = this.termSync.get(terminalId);
+      if (sync) sync.stoppedDraftTexts = [];
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Prompt texts that could be sitting restored in the TUI composer: the
+  // in-flight sends, the awaited turn, or the last user message in the
+  // transcript (when a turn was already running before polling settled).
+  stoppedPromptTexts(sync) {
+    const out = [];
+    const add = (t) => { if (t && !out.includes(t)) out.push(t); };
+    for (const p of sync?.pendingPrompts ?? []) {
+      add(p?.formattedText);
+      add(p?.text);
+    }
+    const awaitingId = sync?.awaitingReply?.userMsgId;
+    if (awaitingId) {
+      const awaited = (sync.transcript?.messages ?? []).find(m => m.id === awaitingId);
+      add(awaited?.text);
+    }
+    if (!out.length) {
+      const msgs = sync?.transcript?.messages ?? [];
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i]?.role === "user" && msgs[i]?.text) {
+          add(msgs[i].text);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
   stopThread(threadId, cx) {
     const thread = this.threads.find(t => t.id === threadId);
     const scopeKey = thread ? threadScopeKey(thread) : null;
@@ -2523,21 +2623,32 @@ export default class Chat extends View {
       const termInfo = this.getTerminalInfo(terminalId);
       const hasInFlight = Boolean(sync?.pendingPrompts?.length || sync?.awaitingReply || (sync?.inFlightSends ?? 0) > 0);
       if (hasInFlight || termInfo?.status === "working") {
+        const stoppedTexts = this.stoppedPromptTexts(sync);
         if (sync) {
           sync.stopEpoch = (sync.stopEpoch ?? 0) + 1;
           sync.pendingPrompts = [];
           sync.awaitingReply = null;
           sync.inFlightSends = 0;
+          sync.stoppedDraftTexts = stoppedTexts;
           this.setWorkingHint(terminalId, false);
         }
+        const provider = sync?.provider || detectTerminalProvider(termInfo);
+        // Enqueue synchronously so a send right after Stop waits for the
+        // interrupt and its draft clear before pasting anything.
+        const interrupted = this.enqueueComposerOp(terminalId, async () => {
+          try { await hc(["interrupt", terminalId]); } catch {}
+          if (provider !== "codex") {
+            await this.clearTerminalComposerDraftNow(terminalId, stoppedTexts, cx, true);
+          }
+        });
         if (cx) {
           cx.spawn(async cx => {
-            try { await hc(["interrupt", terminalId]); } catch {}
+            await interrupted.catch(() => {});
             this.pollActiveTerminal(cx, true);
           });
           cx.notify();
         } else {
-          hc(["interrupt", terminalId]).catch(() => {});
+          interrupted.catch(() => {});
         }
       }
     }
@@ -2674,6 +2785,11 @@ export default class Chat extends View {
         if (!sync.pendingPrompts.length && !sync.awaitingReply) this.setWorkingHint(terminalId, false);
       };
       if (!Array.isArray(sync.pendingPrompts)) sync.pendingPrompts = [];
+      // Capture before pushing this prompt: a draft restored by an interrupt
+      // (even one stopped from the terminal directly) matches an earlier turn.
+      const stoppedTextsForSend = sync.stoppedDraftTexts?.length
+        ? sync.stoppedDraftTexts
+        : this.stoppedPromptTexts(sync);
       sync.awaitingReply = null;
       sync.pendingPrompts.push(pending);
       sync.inFlightSends = (sync.inFlightSends ?? 0) + 1;
@@ -2706,6 +2822,20 @@ export default class Chat extends View {
                 attachments: resolvedFiles,
                 isFish: isFishShell(termInfo),
               });
+          // A stopped turn leaves its prompt restored in Claude's TUI composer;
+          // sending now would paste the new message onto that old draft.
+          if (runningProvider) {
+            await this.clearTerminalComposerDraft(
+              terminalId,
+              runningProvider,
+              stoppedTextsForSend,
+              cx,
+            );
+          }
+          // Re-check after awaiting the clear queue: a Stop during the wait
+          // bumped stopEpoch and already owns the interrupt.
+          if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
+          if (!sync.pendingPrompts.includes(pending)) return;
           const r = await hc(["send", "--force", "--", terminalId, toSend]);
           if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
           if (!sync.pendingPrompts.includes(pending)) return;
@@ -2718,6 +2848,7 @@ export default class Chat extends View {
             return;
           }
           pending.sentAt = Date.now();
+          sync.stoppedDraftTexts = [];
           // While Claude Code is working, the Enter above only queues the text
           // for the end of the turn. Every send steers, so press the agent's
           // send-now key (Ctrl+Enter) once the text is queued. With nothing

@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
-import { parseTerminalScreenPrompt, buildTerminalPromptResponseActions } from "../defaults/mods/chat/terminal-prompt.js";
+import {
+  parseTerminalScreenPrompt,
+  buildTerminalPromptResponseActions,
+  terminalComposerDraft,
+  buildComposerDraftClearKeys,
+  isStoppedPromptDraft,
+} from "../defaults/mods/chat/terminal-prompt.js";
 
 const providersSrc = (await readFile(new URL("../defaults/mods/chat/providers.js", import.meta.url), "utf8"))
   .replace(/^export /gm, "");
@@ -635,4 +641,92 @@ test("fetchClaudeGatewayModels queries local fetch with apiKeyHelper and remote 
   expect(execCalls[0].args[2]).toBe("herdr-gw");
   expect(execCalls[0].args[4]).toBe("echo remote-key");
   expect(execCalls[0].opts).toEqual({ on: "devbox", timeout: 6000 });
+});
+
+test("stopping then editing and sending clears Claude's restored draft instead of resending it", async () => {
+  const main = (await readFile(new URL("../defaults/mods/chat/main.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace("export default class Chat", "class Chat");
+  const hcCalls: any[] = [];
+  let screen = "";
+  const Chat = new Function(
+    "View", "div", "svg", "h_flex", "v_flex", "TextView",
+    "parseTerminalScreenPrompt", "extractTerminalScreenError", "mergeTerminalPrompt",
+    "buildTerminalPromptResponseActions", "terminalComposerDraft", "buildComposerDraftClearKeys",
+    "isStoppedPromptDraft", "detectTerminalProvider", "formatPromptForTerminal", "buildInteractiveLaunchCommand",
+    "isFishShell", "makeId", "deriveThreadTitle", "threadScopeKey", "normalizeAttachment", "hc",
+    main + "\nreturn Chat;",
+  )(
+    class {}, () => ({}), () => ({}), () => ({}), () => ({}), { html: () => ({}) },
+    () => null, () => null, () => null, buildTerminalPromptResponseActions,
+    terminalComposerDraft, buildComposerDraftClearKeys, isStoppedPromptDraft,
+    () => "claude", (t: string) => t, () => "", () => false,
+    () => "u-1", (t: string) => t, (t: any) => `terminal:${t.terminalId}`, (a: any) => a,
+    async (argv: any) => {
+      hcCalls.push(argv);
+      if (argv[0] === "interrupt") {
+        // Claude restores the interrupted prompt asynchronously after Esc.
+        screen = [
+          "∷ Interrupted · What should Claude do instead?",
+          "────────────────────────────────────────",
+          '❯ - addr: "10.13.140.5:8000"',
+          "  enable: false",
+          "  enable改成false后，存量连接会关闭吗",
+          "────────────────────────────────────────",
+          "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ].join("\n");
+      }
+      if (argv[0] === "keys") screen = "";
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  );
+  const chat = new Chat();
+  chat.termSync = new Map();
+  chat.threads = [{ id: "th-1", scopeKey: "terminal:t1", terminalId: "t1", messages: [], title: "New chat" }];
+  chat.activeMap = { "terminal:t1": "th-1" };
+  chat.draft = "";
+  chat.attachments = [];
+  chat.citations = [];
+  chat.prefs = { provider: "claude", model: "", effort: "high", permissionMode: "acceptEdits" };
+  chat.ensureTermSync = (id: string) => {
+    let sync = chat.termSync.get(id);
+    if (!sync) {
+      sync = {
+        provider: "claude", pendingPrompts: [], awaitingReply: null, inFlightSends: 0,
+        transcript: { messages: [{ id: "m1", role: "user", text: 'old prompt' }] },
+      };
+      chat.termSync.set(id, sync);
+    }
+    return sync;
+  };
+  chat.currentContext = () => ({ terminalId: "t1", scopeKey: "terminal:t1", spaceId: "s1", cwd: "/tmp" });
+  chat.getTerminalInfo = () => ({ status: "working" });
+  chat.isTerminalBusy = () => true;
+  chat.readLiveTerminalRows = () => screen;
+  chat.pollActiveTerminal = () => {};
+  chat.setWorkingHint = () => {};
+  chat.persist = () => {};
+  chat.clearComposer = () => { chat.draft = ""; };
+  chat.effectivePrefs = () => chat.prefs;
+  chat.formatCitationsPrefix = () => "";
+  const tasks: Promise<any>[] = [];
+  const cx = {
+    notify() {},
+    sleep: () => Promise.resolve(),
+    spawn: (fn: Function) => tasks.push(fn(cx)),
+  };
+  const sync = chat.ensureTermSync("t1");
+  const stopped = '- addr: "10.13.140.5:8000"\nenable: false\nenable改成false后，存量连接会关闭吗';
+  sync.pendingPrompts.push({ id: "u-old", text: stopped, formattedText: stopped });
+  chat.stopThread("th-1", cx);
+  await Promise.all(tasks.splice(0));
+  expect(hcCalls[0]).toEqual(["interrupt", "t1"]);
+  expect(hcCalls[1]).toEqual(["keys", "t1", "esc", "esc"]);
+  expect(screen).toBe("");
+
+  // Sending the edited message afterwards does not clear again or resend the old draft.
+  chat.draft = "好的";
+  chat.sendCurrent(cx);
+  await Promise.all(tasks.splice(0));
+  expect(hcCalls[2]).toEqual(["send", "--force", "--", "t1", "好的"]);
 });

@@ -263,7 +263,9 @@ text (ignoring subagent sidechains and honoring `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
 and explicit model context windows). Prompts are sent directly into the live
 TUI via `hc send` (launching interactive `claude`/`codex` in the tab's shell
 when none is running, or opening a new `hc` space when no tab exists), turns
-interrupt via `hc interrupt`, and live TUI approvals, trust prompts,
+interrupt via `hc interrupt` (stopping a Claude turn also clears the prompt
+Claude restores into its TUI composer, so an edited resend is not pasted onto
+the old draft), and live TUI approvals, trust prompts,
 `AskUserQuestion` forms and `ExitPlanMode` cards are parsed from `terminalRows`
 / `hc read` and answered via `hc keys` / `hc send` (1-9 picks options, Enter
 sends/steers, Esc cancels/stops). Numbered terminal menus appear as clickable

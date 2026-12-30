@@ -7,6 +7,9 @@ import {
   mergeTerminalPrompt,
   buildTerminalPromptResponseActions,
   lastMeaningfulTerminalLine,
+  terminalComposerDraft,
+  buildComposerDraftClearKeys,
+  isStoppedPromptDraft,
 } from "../defaults/mods/chat/terminal-prompt.js";
 import {
   createTranscriptState,
@@ -850,4 +853,64 @@ test("parses Claude Code away_summary recap into system recap message and hides 
   expect(deriveMinimapItems(claude.messages)).toHaveLength(1);
   expect(SESSION_POLL_SCRIPT).toContain('"away_summary"');
   expect(SESSION_PAGE_SCRIPT).toContain('"away_summary"');
+});
+
+test("detects and clears a prompt restored into Claude's TUI composer after stop", () => {
+  const claudeBox = (composer: string[]) => [
+    "⏺ The answer is in the previous turn.",
+    "",
+    "∷ Interrupted · What should Claude do instead?",
+    "",
+    "────────────────────────────────────────────────────────",
+    ...composer,
+    "────────────────────────────────────────────────────────",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+  ].join("\n");
+
+  // Restored single-line draft (the interrupted prompt) is detected.
+  const single = claudeBox(["❯ - addr: \"10.13.140.5:8000\""]);
+  expect(terminalComposerDraft(single)).toBe('- addr: "10.13.140.5:8000"');
+  expect(buildComposerDraftClearKeys(single)).toEqual(["esc", "esc"]);
+
+  // Restored multi-line draft keeps all lines.
+  const multi = claudeBox([
+    "❯ - addr: \"10.13.140.5:8000\"",
+    "  enable: false",
+    "  enable改成false后，存量连接会关闭吗",
+  ]);
+  expect(terminalComposerDraft(multi)).toBe('- addr: "10.13.140.5:8000"\nenable: false\nenable改成false后，存量连接会关闭吗');
+  expect(buildComposerDraftClearKeys(multi)).toEqual(["esc", "esc"]);
+
+  // Collapsed paste stand-in for a long restored prompt.
+  const pasted = claudeBox(["❯ [Pasted text #2 +28 lines]"]);
+  expect(terminalComposerDraft(pasted)).toBe("[Pasted text #2 +28 lines]");
+  expect(buildComposerDraftClearKeys(pasted)).toEqual(["esc", "esc"]);
+
+  // Empty composer: never send esc esc (it opens Claude's rewind menu).
+  const empty = claudeBox(["❯ "]);
+  expect(terminalComposerDraft(empty)).toBe("");
+  expect(buildComposerDraftClearKeys(empty)).toBeNull();
+
+  // Transcript echo above the composer is ignored.
+  expect(terminalComposerDraft(claudeBox(["❯ ", ""]).replace("⏺ The answer is in the previous turn.", "❯ earlier prompt"))).toBe("");
+
+  // Codex placeholder and queued-message hint are not drafts.
+  const codex = [
+    "› Ask Codex to do anything",
+    "",
+    "  DeepSeek-Flash high · /tmp/proj",
+    "  ← for agents · ? for shortcuts",
+  ].join("\n");
+  expect(terminalComposerDraft(codex)).toBe("");
+  expect(terminalComposerDraft(claudeBox(["❯ Press up to edit queued messages"]))).toBe("");
+
+  // Only the stopped prompt (or its pasted stand-in) is cleared, not text the
+  // person typed directly in the terminal TUI.
+  const stopped = '- addr: "10.13.140.5:8000"\nenable: false\nenable改成false后，存量连接会关闭吗';
+  expect(isStoppedPromptDraft('- addr: "10.13.140.5:8000"\nenable: false\nenable改成false后，存量连接会关闭吗', [stopped])).toBe(true);
+  expect(isStoppedPromptDraft("[Pasted text #2 +28 lines]", [stopped])).toBe(true);
+  expect(isStoppedPromptDraft("好的", [stopped])).toBe(false);
+  expect(isStoppedPromptDraft(stopped, [])).toBe(false);
+  // Attachment lines stripped from the transcript copy still match the composer.
+  expect(isStoppedPromptDraft("[Attached file: /tmp/a.txt]\nfix the bug", ["fix the bug"])).toBe(true);
 });
