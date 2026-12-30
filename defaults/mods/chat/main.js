@@ -892,7 +892,7 @@ export default class Chat extends View {
               break;
             }
           } else if (action.type === "send") {
-            const r = await hc(["send", "--force", terminalId, action.text ?? ""]);
+            const r = await hc(["send", "--force", "--", terminalId, action.text ?? ""]);
             if (r.code !== 0) {
               const thread = this.activeThread(ctx);
               thread.bannerError = (r.stderr || r.stdout || `Failed to send reply to ${terminalId}`).trim();
@@ -2270,7 +2270,7 @@ export default class Chat extends View {
     cx.spawn(async cx => {
       try {
         const cmd = provider === "codex" ? `/model ${model}` : `/model ${model}`;
-        await hc(["send", "--force", ctx.terminalId, cmd]);
+        await hc(["send", "--force", "--", ctx.terminalId, cmd]);
         this.pickerOpen = false;
         this.pollActiveTerminal(cx, true);
       } catch {}
@@ -2318,7 +2318,7 @@ export default class Chat extends View {
         }
         if (runningProvider === "claude" || runningProvider === "codex") {
           cx.spawn(async cx => {
-            try { await hc(["send", "--force", ctx.terminalId, "/clear"]); } catch {}
+            try { await hc(["send", "--force", "--", ctx.terminalId, "/clear"]); } catch {}
             this.pollActiveTerminal(cx, true);
           });
         }
@@ -2364,7 +2364,7 @@ export default class Chat extends View {
         const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
         if (runningProvider === "claude") {
           cx.spawn(async cx => {
-            try { await hc(["send", "--force", ctx.terminalId, "/plan"]); } catch {}
+            try { await hc(["send", "--force", "--", ctx.terminalId, "/plan"]); } catch {}
             this.pollActiveTerminal(cx, true);
           });
         }
@@ -2378,7 +2378,7 @@ export default class Chat extends View {
         const runningProvider = sync?.provider || detectTerminalProvider(termInfo);
         if (runningProvider === "claude" || runningProvider === "codex") {
           cx.spawn(async cx => {
-            try { await hc(["send", "--force", ctx.terminalId, "/compact"]); } catch {}
+            try { await hc(["send", "--force", "--", ctx.terminalId, "/compact"]); } catch {}
             this.pollActiveTerminal(cx, true);
           });
           return;
@@ -2706,7 +2706,7 @@ export default class Chat extends View {
                 attachments: resolvedFiles,
                 isFish: isFishShell(termInfo),
               });
-          const r = await hc(["send", "--force", terminalId, toSend]);
+          const r = await hc(["send", "--force", "--", terminalId, toSend]);
           if ((sync.stopEpoch ?? 0) !== sendEpoch) return;
           if (!sync.pendingPrompts.includes(pending)) return;
           if (r.code !== 0) {
@@ -2889,7 +2889,7 @@ export default class Chat extends View {
   async uploadRemoteAttachments(terminalId, files) {
     const out = [];
     for (const att of files) {
-      const r = await hc(["put", "--json", terminalId, att.path]);
+      const r = await hc(["put", "--json", "--", terminalId, att.path]);
       let remotePath = "";
       if (r.code === 0) {
         try {

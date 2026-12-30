@@ -42,7 +42,7 @@ test("Chat keeps only native hc execution while retaining voice streams", async 
   for (const oldEntry of ["buildTurnInvocation", "createTurnState", "applyStreamLine", "applyCodexAppServerNotification", "finalizeTurnState"]) {
     expect(providersSrc).not.toContain(oldEntry);
   }
-  expect(main).toContain('hc(["send", "--force", terminalId, toSend])');
+  expect(main).toContain('hc(["send", "--force", "--", terminalId, toSend])');
   expect(main).toContain('run("space.new", {');
   expect(main).toContain("this.voiceStreamId");
   expect(main).toContain("this.ttsStreamId");
@@ -169,7 +169,7 @@ test("Chat renders separated terminal choices and sends selection to the linked 
   await Promise.all(tasks.splice(0));
   expect(sent.slice(2)).toEqual([
     ["keys", "devbox/t1", "down", "down", "enter"],
-    ["send", "--force", "devbox/t1", "仅提交"],
+    ["send", "--force", "--", "devbox/t1", "仅提交"],
   ]);
 });
 
